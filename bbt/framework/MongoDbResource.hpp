@@ -116,8 +116,9 @@ public:
      * @brief 是否已开始关闭组件。此标志变为 true 时，工作线程未必已经退出。
      */
     bool IsClosed() const noexcept;
+
     /**
-     * @brief 主集合句柄是否已关闭；这不表示数据库工作线程已经退出。
+     * @brief 主集合已关闭且客户端物理回收已确认。
      */
     bool coll_closed() const noexcept;
 
@@ -129,7 +130,7 @@ public:
 
 protected:
     /**
-     * 析构时也会关闭资源；重复关闭无效。
+     * 析构时也会尝试关闭尚未收口的资源。
      */
     ~MongoDbResource() noexcept override;
     MongoDbResource(const MongoDbResource&) = delete;
@@ -142,7 +143,7 @@ protected:
 
     /**
      * @brief 先关闭集合句柄，再关闭客户端并等待工作线程退出。
-     * 等待超期返回错误；停止成功不代表在途写入在服务端已有确定结果。
+     * 等待超期返回错误并保留客户端供重试；停止成功不代表在途写入在服务端已有确定结果。
      */
     result<void> OnStop() override;
 
@@ -155,8 +156,12 @@ private:
         std::shared_ptr<bbt::infra::mongo::Collection> coll;
     };
     std::shared_ptr<Handles> m_handles;
+
+    /* Lifecycle hooks are serialized; keep the close owner separate from published handles. */
+    std::shared_ptr<bbt::infra::mongo::MongoClient> m_closing_client;
     enum class Closure {
         Open,
+        Closing,
         NoCollection,
         CollectionClosed
     };

@@ -150,16 +150,24 @@ result<void> MongoDbResource::OnStop() {
 }
 
 result<void> MongoDbResource::Close() {
-    if (IsClosed())
-        return result<void>::ok();
-    auto handles = std::atomic_exchange(&m_handles, decltype(m_handles){});
-    if (!handles) {
-        m_closure.store(Closure::NoCollection);
-        return result<void>::ok();
+    if (m_closure.load() == Closure::Open) {
+        auto handles = std::atomic_exchange(&m_handles, decltype(m_handles){});
+        if (!handles) {
+            m_closure.store(Closure::NoCollection);
+            return result<void>::ok();
+        }
+        m_closing_client = handles->client;
+        m_closure.store(Closure::Closing);
+        handles->coll->Close();
     }
-    handles->coll->Close();
+    if (!m_closing_client)
+        return result<void>::ok();
+    auto closed = CloseClient(*m_closing_client, m_options.Config());
+    if (!closed)
+        return closed;
+    m_closing_client.reset();
     m_closure.store(Closure::CollectionClosed);
-    return CloseClient(*handles->client, m_options.Config());
+    return closed;
 }
 
 } // namespace bbt::framework

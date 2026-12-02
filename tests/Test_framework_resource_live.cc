@@ -90,6 +90,41 @@ namespace co = bbt::coroutine;
 namespace inf = bbt::infra;
 using Clock = std::chrono::steady_clock;
 
+#ifdef BBT_LIVE_HAS_MONGO
+namespace {
+struct MongoCloseProbe {
+    std::atomic<bool> enabled{false};
+    int waits{0};
+    std::weak_ptr<inf::mongo::MongoClient> owner;
+    bool released_same_owner{false};
+};
+MongoCloseProbe g_mongo_close_probe;
+}
+
+inf::result<void> RealMongoClose(inf::mongo::MongoClient*, const inf::CloseOptions&) asm("__real__ZN3bbt5infra5mongo11MongoClient5CloseERKNS0_12CloseOptionsE");
+inf::result<void> ProbeMongoClose(inf::mongo::MongoClient*, const inf::CloseOptions&) asm("__wrap__ZN3bbt5infra5mongo11MongoClient5CloseERKNS0_12CloseOptionsE");
+
+inf::result<void> ProbeMongoClose(inf::mongo::MongoClient* client, const inf::CloseOptions& options) {
+    auto& probe = g_mongo_close_probe;
+    if (!probe.enabled.load() || !options.wait_release)
+        return RealMongoClose(client, options);
+
+    /**
+     * Start real shutdown, but simulate the first caller expiring before observing release.
+     */
+    if (++probe.waits == 1) {
+        auto requested = RealMongoClose(client, {});
+        if (!requested)
+            return requested;
+        probe.owner = client->weak_from_this();
+        return inf::result<void>::err(inf::MakeError(inf::ErrorCode::TimedOut, "injected release timeout"));
+    }
+    auto closed = RealMongoClose(client, options);
+    probe.released_same_owner = closed && probe.owner.lock().get() == client;
+    return closed;
+}
+#endif
+
 namespace {
 
 constexpr std::chrono::milliseconds kWait{15000};
@@ -1253,6 +1288,56 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
             static_cast<int>((*held).error().code),
             static_cast<int>(inf::ErrorCode::Closed));
     }
+}
+BOOST_AUTO_TEST_CASE(mongo_stop_retries_physical_release) {
+    std::shared_ptr<fw::CoApp> app;
+    std::shared_ptr<fw::MongoDbResource> resource;
+    BOOST_REQUIRE(RunInManagedCoroutine([&] {
+        app = MakeApp(std::make_shared<NullNetHost>());
+        using namespace std::chrono_literals;
+        const inf::mongo::MongoClientOptions config{
+            EnvOr("BBT_TEST_MONGO_URI"), 2, 256, 5s, 5s, 5s, 5s};
+        BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<fw::MongoDbResource>(
+            "docs", fw::MongoDbResource::Options{}.SetConfig(config).SetTarget("close_probe", "docs")));
+        BOOST_REQUIRE(bbt_co_await app->CoInstallService<MongoPeek>(ConcurrentOpts()));
+        BOOST_REQUIRE(bbt_co_await app->CoStart());
+        auto handle = BindMongoPeek(*app);
+        BOOST_REQUIRE(handle);
+        resource = handle.value().lock();
+        BOOST_REQUIRE(resource);
+        BOOST_REQUIRE(resource->SiblingCollection("close_probe", "sibling"));
+    }));
+
+    auto& probe = g_mongo_close_probe;
+    struct ResetProbe {
+        ~ResetProbe() { g_mongo_close_probe.enabled.store(false); }
+    } reset_probe;
+    probe.enabled.store(true);
+    auto stop = [&] {
+        return RunInManagedCoroutine([&] {
+            BOOST_REQUIRE(bbt_co_await app->CoStop(fw::LifecycleOptions{}.SetDeadline(Clock::now() + kWait)));
+        });
+    };
+
+    BOOST_REQUIRE(stop());
+    BOOST_REQUIRE(app->State() == fw::AppState::StopIncomplete);
+    const auto failures = app->LifecycleFailures();
+    BOOST_REQUIRE(!failures.empty());
+    BOOST_CHECK(failures.back().code == inf::ErrorCode::TimedOut);
+    BOOST_CHECK(resource->IsClosed());
+    BOOST_CHECK(!resource->coll_closed());
+    auto sibling = resource->SiblingCollection("close_probe", "sibling");
+    BOOST_CHECK(!sibling && sibling.error().code == inf::ErrorCode::Closed);
+    BOOST_CHECK_EQUAL(probe.waits, 1);
+    BOOST_CHECK(!probe.owner.expired());
+
+    BOOST_REQUIRE(stop());
+    BOOST_CHECK(app->State() == fw::AppState::Stopped);
+    BOOST_CHECK(app->PendingCleanup().empty());
+    BOOST_CHECK(resource->coll_closed());
+    BOOST_CHECK_EQUAL(probe.waits, 2);
+    BOOST_CHECK(probe.released_same_owner);
+    BOOST_CHECK(probe.owner.expired());
 }
 #endif
 

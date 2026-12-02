@@ -240,6 +240,9 @@ if(TARGET bbt::infra_mongo)
         -Wall -Wextra)
     target_compile_definitions(Test_framework_resource_live_mongo PRIVATE
         BBT_LIVE_HAS_MONGO=1)
+    # Inject the wait timeout only in this executable; production keeps the real close path.
+    target_link_options(Test_framework_resource_live_mongo PRIVATE
+        "LINKER:--wrap=_ZN3bbt5infra5mongo11MongoClient5CloseERKNS0_12CloseOptionsE")
     add_test(NAME framework.resource_live_mongo
         COMMAND Test_framework_resource_live_mongo)
     set_tests_properties(framework.resource_live_mongo PROPERTIES
