@@ -90,6 +90,41 @@ namespace co = bbt::coroutine;
 namespace inf = bbt::infra;
 using Clock = std::chrono::steady_clock;
 
+#ifdef BBT_LIVE_HAS_MONGO
+namespace {
+struct MongoCloseProbe {
+    std::atomic<bool> enabled{false};
+    int waits{0};
+    std::weak_ptr<inf::mongo::MongoClient> owner;
+    bool released_same_owner{false};
+};
+MongoCloseProbe g_mongo_close_probe;
+}
+
+inf::result<void> RealMongoClose(inf::mongo::MongoClient*, const inf::CloseOptions&) asm("__real__ZN3bbt5infra5mongo11MongoClient5CloseERKNS0_12CloseOptionsE");
+inf::result<void> ProbeMongoClose(inf::mongo::MongoClient*, const inf::CloseOptions&) asm("__wrap__ZN3bbt5infra5mongo11MongoClient5CloseERKNS0_12CloseOptionsE");
+
+inf::result<void> ProbeMongoClose(inf::mongo::MongoClient* client, const inf::CloseOptions& options) {
+    auto& probe = g_mongo_close_probe;
+    if (!probe.enabled.load() || !options.wait_release)
+        return RealMongoClose(client, options);
+
+    /**
+     * Start real shutdown, but simulate the first caller expiring before observing release.
+     */
+    if (++probe.waits == 1) {
+        auto requested = RealMongoClose(client, {});
+        if (!requested)
+            return requested;
+        probe.owner = client->weak_from_this();
+        return inf::result<void>::err(inf::MakeError(inf::ErrorCode::TimedOut, "injected release timeout"));
+    }
+    auto closed = RealMongoClose(client, options);
+    probe.released_same_owner = closed && probe.owner.lock().get() == client;
+    return closed;
+}
+#endif
+
 namespace {
 
 constexpr std::chrono::milliseconds kWait{15000};
@@ -210,7 +245,7 @@ public:
 };
 
 /**
- * ── BSON 裸字节编码（MongoDocument 是 owning bytes；只编码本测试用的
+ * ── BSON 裸字节编码（Document 是 owning bytes；只编码本测试用的
  * 最小文档形态：string 与 int32 元素）。仅 BBT_LIVE_HAS_MONGO 编译。──
  */
 #ifdef BBT_LIVE_HAS_MONGO
@@ -244,7 +279,7 @@ void BsonElemI32(std::vector<std::uint8_t>& b,
     BsonPutCStr(b, key);
     BsonPutI32(b, v);
 }
-inf::mongo::MongoDocument BsonDoc(
+inf::mongo::Document BsonDoc(
     const std::vector<std::pair<std::string_view,
                                 std::pair<bool, std::pair<std::string_view, std::int32_t>>>>& elems) {
     /**
@@ -257,7 +292,7 @@ inf::mongo::MongoDocument BsonDoc(
         else
             BsonElemI32(body, k, spec.second.second);
     }
-    inf::mongo::MongoDocument doc;
+    inf::mongo::Document doc;
     const std::int32_t total =
         /**
          * len + elems + 0x00
@@ -269,11 +304,11 @@ inf::mongo::MongoDocument BsonDoc(
     doc.bytes.push_back(0x00);
     return doc;
 }
-inf::mongo::MongoDocument DocIdVal(std::string_view id, std::int32_t v) {
+inf::mongo::Document DocIdVal(std::string_view id, std::int32_t v) {
     return BsonDoc({{"_id", {true, {id, 0}}},
                     {"v", {false, {"", v}}}});
 }
-inf::mongo::MongoDocument DocId(std::string_view id) {
+inf::mongo::Document DocId(std::string_view id) {
     return BsonDoc({{"_id", {true, {id, 0}}}});
 }
 /**
@@ -281,7 +316,7 @@ inf::mongo::MongoDocument DocId(std::string_view id) {
  * UpdateMany 要求；裸 {field:value} 是替换文档而非更新算子）。
  * $set 的值是**完整嵌入文档**（len+elems+0x00），不是裸元素字节。
  */
-inf::mongo::MongoDocument DocSetV(std::int32_t v) {
+inf::mongo::Document DocSetV(std::int32_t v) {
     std::vector<std::uint8_t> inner;
     BsonElemI32(inner, "v", v);
     /**
@@ -298,7 +333,7 @@ inf::mongo::MongoDocument DocSetV(std::int32_t v) {
     body.push_back(0x03);
     BsonPutCStr(body, "$set");
     body.insert(body.end(), subdoc.begin(), subdoc.end());
-    inf::mongo::MongoDocument doc;
+    inf::mongo::Document doc;
     BsonPutI32(doc.bytes, static_cast<std::int32_t>(body.size() + 5));
     doc.bytes.insert(doc.bytes.end(), body.begin(), body.end());
     doc.bytes.push_back(0x00);
@@ -957,7 +992,7 @@ BOOST_AUTO_TEST_CASE(live_redis_resource_lifecycle) {
  */
 inline bool RunMongoCleanup(
     fw::MongoDbResource& res,
-    const inf::mongo::MongoDocument& filter,
+    const inf::mongo::Document& filter,
     const inf::CallOptions& o) {
     auto removed = bbt_co_await res.DeleteMany(filter, o);
     if (!removed)
@@ -1002,7 +1037,7 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
 
     BOOST_REQUIRE(RunInManagedCoroutine([&] {
         app = MakeApp(host);
-        inf::mongo::MongoRuntimeConfig rcfg;
+        inf::mongo::MongoClientOptions rcfg;
         rcfg.uri = EnvOr("BBT_TEST_MONGO_URI");
         rcfg.worker_threads = 2;
         rcfg.max_queue = 256;
@@ -1010,11 +1045,11 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
         rcfg.connect_timeout = std::chrono::milliseconds{5000};
         rcfg.socket_timeout = std::chrono::milliseconds{5000};
         rcfg.wait_queue_timeout = std::chrono::milliseconds{5000};
-        const inf::mongo::MongoTarget target{db_name, coll_name};
+
         BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<fw::MongoDbResource>(
             "docs", fw::MongoDbResource::Options{}
                         .SetConfig(rcfg)
-                        .SetTarget(target)));
+                        .SetTarget(db_name, coll_name)));
         BOOST_REQUIRE(bbt_co_await app->CoInstallService<DocSvc>(DocSvcOpts()));
         BOOST_REQUIRE(bbt_co_await app->CoInstallService<MongoPeek>(
             ConcurrentOpts()));
@@ -1076,7 +1111,7 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
     {
         inf::CallOptions o{Clock::now() + kWait};
         auto batch = DispatchRpc(*app, [&](fw::CoApp&) {
-            std::vector<inf::mongo::MongoDocument> docs;
+            std::vector<inf::mongo::Document> docs;
             docs.push_back(DocIdVal(coll_name + "-b1", 1));
             docs.push_back(DocIdVal(coll_name + "-b2", 2));
             docs.push_back(DocIdVal(coll_name + "-b3", 3));
@@ -1084,7 +1119,8 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
         });
         BOOST_REQUIRE(batch.has_value());
         BOOST_REQUIRE(batch.value());
-        BOOST_CHECK_EQUAL(batch.value().value().inserted, std::uint64_t{3});
+        BOOST_REQUIRE(batch.value().value().inserted_count.has_value());
+        BOOST_CHECK_EQUAL(*batch.value().value().inserted_count, std::uint64_t{3});
     }
     {
         inf::CallOptions o{Clock::now() + kWait};
@@ -1115,7 +1151,8 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
                                << " code=" << static_cast<int>(updated.value().error().code)
                                << " domain=" << updated.value().error().domain_code);
         BOOST_REQUIRE(updated.value());
-        BOOST_CHECK_EQUAL(updated.value().value().matched, std::uint64_t{1});
+        BOOST_REQUIRE(updated.value().value().matched_count.has_value());
+        BOOST_CHECK_EQUAL(*updated.value().value().matched_count, std::uint64_t{1});
     }
     {
         inf::CallOptions o{Clock::now() + kWait};
@@ -1160,7 +1197,7 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
         body.push_back(0x03);
         BsonPutCStr(body, "_id");
         body.insert(body.end(), subdoc.begin(), subdoc.end());
-        inf::mongo::MongoDocument match_all;
+        inf::mongo::Document match_all;
         BsonPutI32(match_all.bytes,
                    static_cast<std::int32_t>(body.size() + 5));
         match_all.bytes.insert(match_all.bytes.end(),
@@ -1178,10 +1215,9 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
      * （Closed）——句柄不新建线程、共享 owner worker，owner 收口即兄弟
      * 句柄不再可用。兄弟句柄为测试持有的 shared_ptr，资源销毁后仍安全。
      */
-    std::shared_ptr<inf::mongo::CoMongoColl> coll;
+    std::shared_ptr<inf::mongo::Collection> coll;
     {
-        auto sib = res->Get().SiblingCollection(
-            {db_name, "docs_sibling_probe"});
+        auto sib = res->Get().SiblingCollection(db_name, "docs_sibling_probe");
         /**
          * owner Running 时可建
          */
@@ -1240,7 +1276,7 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
      */
     {
         inf::CallOptions o{Clock::now() + kWait};
-        std::optional<fw::result<std::optional<inf::mongo::MongoDocument>>>
+        std::optional<fw::result<std::optional<inf::mongo::Document>>>
             held;
         BOOST_REQUIRE(RunInManagedCoroutine([&] {
             held.emplace(bbt_co_await strong->FindOne(DocId("x"), o));
@@ -1252,6 +1288,56 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
             static_cast<int>((*held).error().code),
             static_cast<int>(inf::ErrorCode::Closed));
     }
+}
+BOOST_AUTO_TEST_CASE(mongo_stop_retries_physical_release) {
+    std::shared_ptr<fw::CoApp> app;
+    std::shared_ptr<fw::MongoDbResource> resource;
+    BOOST_REQUIRE(RunInManagedCoroutine([&] {
+        app = MakeApp(std::make_shared<NullNetHost>());
+        using namespace std::chrono_literals;
+        const inf::mongo::MongoClientOptions config{
+            EnvOr("BBT_TEST_MONGO_URI"), 2, 256, 5s, 5s, 5s, 5s};
+        BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<fw::MongoDbResource>(
+            "docs", fw::MongoDbResource::Options{}.SetConfig(config).SetTarget("close_probe", "docs")));
+        BOOST_REQUIRE(bbt_co_await app->CoInstallService<MongoPeek>(ConcurrentOpts()));
+        BOOST_REQUIRE(bbt_co_await app->CoStart());
+        auto handle = BindMongoPeek(*app);
+        BOOST_REQUIRE(handle);
+        resource = handle.value().lock();
+        BOOST_REQUIRE(resource);
+        BOOST_REQUIRE(resource->SiblingCollection("close_probe", "sibling"));
+    }));
+
+    auto& probe = g_mongo_close_probe;
+    struct ResetProbe {
+        ~ResetProbe() { g_mongo_close_probe.enabled.store(false); }
+    } reset_probe;
+    probe.enabled.store(true);
+    auto stop = [&] {
+        return RunInManagedCoroutine([&] {
+            BOOST_REQUIRE(bbt_co_await app->CoStop(fw::LifecycleOptions{}.SetDeadline(Clock::now() + kWait)));
+        });
+    };
+
+    BOOST_REQUIRE(stop());
+    BOOST_REQUIRE(app->State() == fw::AppState::StopIncomplete);
+    const auto failures = app->LifecycleFailures();
+    BOOST_REQUIRE(!failures.empty());
+    BOOST_CHECK(failures.back().code == inf::ErrorCode::TimedOut);
+    BOOST_CHECK(resource->IsClosed());
+    BOOST_CHECK(!resource->coll_closed());
+    auto sibling = resource->SiblingCollection("close_probe", "sibling");
+    BOOST_CHECK(!sibling && sibling.error().code == inf::ErrorCode::Closed);
+    BOOST_CHECK_EQUAL(probe.waits, 1);
+    BOOST_CHECK(!probe.owner.expired());
+
+    BOOST_REQUIRE(stop());
+    BOOST_CHECK(app->State() == fw::AppState::Stopped);
+    BOOST_CHECK(app->PendingCleanup().empty());
+    BOOST_CHECK(resource->coll_closed());
+    BOOST_CHECK_EQUAL(probe.waits, 2);
+    BOOST_CHECK(probe.released_same_owner);
+    BOOST_CHECK(probe.owner.expired());
 }
 #endif
 

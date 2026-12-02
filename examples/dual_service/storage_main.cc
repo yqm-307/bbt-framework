@@ -6,7 +6,7 @@
  * bbt::infra::redis::CoRedisCli，经框架 RedisNetResource 适配进受管组件
  * 生命周期：OnStart 拉起自有 Engine Run 线程并装配 client，OnStop 同步
  * 物理收口到 Engine Phase==Stopped）与 MongoDB（"docs"，新 owner/句柄入口
- * bbt::infra::mongo::CoMongoDb + CoMongoColl，经框架 MongoDbResource 适配
+ * bbt::infra::mongo::MongoClient + Collection，经框架 MongoDbResource 适配
  * 进同一收口序列；owner Close 返回即 ops 清空 + worker 全退），handler 经
  * GetComponent + Borrow 取用。不再使用进程内 KvStore 替身：put/get/del 落
  * 到真实后端往返，两端地址由命令行显式传入（Redis 不可达 →
@@ -51,8 +51,8 @@
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
 
-#include <bbt/infra/mongo/CoMongoColl.hpp>
-#include <bbt/infra/mongo/CoMongoDb.hpp>
+#include <bbt/infra/mongo/Collection.hpp>
+#include <bbt/infra/mongo/MongoClient.hpp>
 #include <bbt/infra/mongo/MongoTypes.hpp>
 #include <bbt/infra/net/Address.hpp>
 
@@ -82,7 +82,7 @@ fw::CoRpcResp ResErr(const fw::Error& err) {
 
 /**
  * Mongo 值文档：把 string value 编进 {_id:key, v:value} 的最小 BSON。
- * MongoDocument 是 owning bytes；只编码本服务用的 string 元素。
+ * Document 是 owning bytes；只编码本服务用的 string 元素。
  */
 void BsonPutI32(std::vector<std::uint8_t>& b, std::int32_t v) {
     b.push_back(static_cast<std::uint8_t>(v & 0xFF));
@@ -105,10 +105,10 @@ void BsonElemString(std::vector<std::uint8_t>& b,
     BsonPutI32(b, static_cast<std::int32_t>(val.size() + 1));
     BsonPutCStr(b, val);
 }
-inf::mongo::MongoDocument DocKey(std::string_view key) {
+inf::mongo::Document DocKey(std::string_view key) {
     std::vector<std::uint8_t> body;
     BsonElemString(body, "_id", key);
-    inf::mongo::MongoDocument doc;
+    inf::mongo::Document doc;
     const std::int32_t total =
         static_cast<std::int32_t>(body.size() + 5);
     doc.bytes.reserve(static_cast<std::size_t>(total));
@@ -120,7 +120,7 @@ inf::mongo::MongoDocument DocKey(std::string_view key) {
 /**
  * update 文档：{$set:{v:value}}，upsert 语义由 UpdateOne 承担。
  */
-inf::mongo::MongoDocument DocSet(std::string_view val) {
+inf::mongo::Document DocSet(std::string_view val) {
     std::vector<std::uint8_t> inner;
     BsonElemString(inner, "v", val);
     std::vector<std::uint8_t> body;
@@ -132,7 +132,7 @@ inf::mongo::MongoDocument DocSet(std::string_view val) {
     BsonPutI32(body, static_cast<std::int32_t>(inner.size() + 5));
     body.insert(body.end(), inner.begin(), inner.end());
     body.push_back(0x00);
-    inf::mongo::MongoDocument doc;
+    inf::mongo::Document doc;
     const std::int32_t total =
         static_cast<std::int32_t>(body.size() + 5);
     doc.bytes.reserve(static_cast<std::size_t>(total));
@@ -463,13 +463,7 @@ int main(int argc, char** argv) {
         return 64;
     }
 
-    /**
-     * Mongo：新 owner/句柄入口——MongoRuntimeConfig 只携带连接预算，
-     * database/collection 目标值由 MongoDbResource::Options 绑定为集合
-     * 句柄（组件 OnStart 内 Validate + owner Create/Start + Collection
-     * 绑定一次完成；owner Close 是同步物理收口）。
-     */
-    inf::mongo::MongoRuntimeConfig mcfg;
+    inf::mongo::MongoClientOptions mcfg;
     mcfg.uri = mongo_uri;
     mcfg.worker_threads = 2;
     mcfg.max_queue = 256;
@@ -477,7 +471,6 @@ int main(int argc, char** argv) {
     mcfg.connect_timeout = std::chrono::milliseconds{5000};
     mcfg.socket_timeout = std::chrono::milliseconds{5000};
     mcfg.wait_queue_timeout = std::chrono::milliseconds{5000};
-    const inf::mongo::MongoTarget mtarget{"bbt_dual_service", "kv"};
 
     InstallSignals();
     g_scheduler->Start();
@@ -519,7 +512,7 @@ int main(int argc, char** argv) {
 
     bool submitted = false;
     g_scheduler->RegistCoroutineTask(
-        [options = std::move(options), redis_address, mcfg, mtarget,
+        [options = std::move(options), redis_address, mcfg,
          redis_desc, &rc_slot, &app_handle, &app_mtx, &app_done]() mutable {
             auto finish = [&](int rc) {
                 app_done.store(true, std::memory_order_release);
@@ -550,7 +543,7 @@ int main(int argc, char** argv) {
                 bbt_co_await app->CoInstallComponent<fw::MongoDbResource>(
                     "docs", fw::MongoDbResource::Options{}
                                 .SetConfig(mcfg)
-                                .SetTarget(mtarget));
+                                .SetTarget("bbt_dual_service", "kv"));
             if (!docs_install) {
                 std::fprintf(stderr,
                              "[svc_a] CoInstallComponent(docs) failed: %s\n",
