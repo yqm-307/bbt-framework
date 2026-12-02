@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-02",
+  "commit": "ee2eadddaa21e62ad2391b8979b0e273567a57e2",
+  "base": "cc19a1ec622845de9bfe08822911cd0031321f26",
+  "result": "pass",
+  "reviewer": "独立审查子代理（deleg_bfe6b2c8）",
+  "summary": "复核 framework lint 配置的公共 API、RPC v2 常量、测试值记录和语法糖例外，未发现阻塞问题。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "审查 base..commit 的 framework lint 配置，并结合公共工具审查核对 Co API、T501、测试目录排除和 fnmatch 范围。",
+      "evidence": {
+        "reviewer": "独立审查子代理（deleg_bfe6b2c8）",
+        "scope": "cc19a1ec622845de9bfe08822911cd0031321f26..ee2eadddaa21e62ad2391b8979b0e273567a57e2，覆盖 .config/lint.toml 及公共工具报告分层与配置兼容性"
+      }
+    }
+  ]
+}
