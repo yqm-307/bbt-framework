@@ -1,15 +1,21 @@
 schema_version = 2
 timeout_seconds = 60
+enforce_blocks = true
 
 [scan]
-rules = ["coroutine-sugar", "T101", "T301", "T401", "T501"]
+rules = ["coroutine-sugar", "T101", "T301", "T401", "T501", "func-naming"]
 
 [commit]
-rules = ["whitespace", "format", "comment-form", "template-layout", "new-root", "third-party-layout", "header-implementation"]
+rules = ["whitespace", "format", "comment-form", "template-layout", "new-root", "third-party-layout", "retired-symbol", "header-implementation"]
 
 # 显式列表会覆盖 pub 默认集，secrets 须写出才会运行。
 [push]
-rules = ["review-ticket", "llm-review", "format", "secrets"]
+rules = ["retired-symbol", "header-implementation", "review-ticket", "llm-review", "format", "secrets"]
+
+[[retired]]
+path = "*"
+# 旧对象模型已退役，不允许新代码恢复双轨。
+symbols = ["ICoService", "ServiceContext", "ShutdownState", "add_service", "add_resource"]
 
 [layout]
 allowed_roots = ["bbt", "tests", "examples", "docs", "scripts", ".github", ".config", "docker", "third-party"]
@@ -23,3 +29,57 @@ binary = "clang-format"
 
 [rules.header-implementation]
 level = "notice"
+
+# 公共 RPC v2 常量属于线协议兼容契约，版本号不是迁移残留。
+[[exclude]]
+rule = "T501"
+path = "tests/Test_framework_egress_request_phase.cc"
+symbol = "kRpcV2*"
+reason = "测试引用 infra 的 RPC v2 线协议公开常量"
+
+# 这些是明确的测试值记录或受 Registry 锁保护的簿记记录。
+[[exclude]]
+rule = "T101"
+path = "bbt/framework/internal/Registry.hpp"
+symbol = "RegistryEntry"
+reason = "RegistryEntry 是由 Registry mutex 保护的簿记值记录"
+
+[[exclude]]
+rule = "T101"
+path = "tests/Test_framework_coapp_lifecycle.cc"
+symbol = "StubNetHost"
+reason = "测试桩公开返回值和回调配置，不属于生产对象封装"
+
+[[exclude]]
+rule = "T101"
+path = "tests/Test_framework_inbound_http.cc"
+symbol = "ProbeState"
+reason = "测试探针共享状态容器，公开字段服务于断言和同步"
+
+# 测试文件长度来自用例矩阵，不作为职责拆分依据。
+[[exclude]]
+rule = "T301"
+path = "tests/*"
+symbol = "*"
+reason = "测试文件长度随用例规模增长，不作为职责拆分依据"
+
+# 测试必须直接验证指定 Processer 或显式栈大小路径；examples 保留候选供迁移审查。
+[[exclude]]
+rule = "coroutine-sugar"
+path = "tests/*"
+symbol = "*"
+reason = "测试需要直接验证底层调度和显式栈行为"
+
+# CoInstall*/CoStart 等是框架公开的协程 API 家族，命名由公共契约固定。
+[[exclude]]
+rule = "func-naming"
+path = "bbt/framework/CoApp.hpp"
+symbol = "Co[A-Z]*"
+reason = "框架公开协程 API 家族名称由公共契约固定"
+
+# 命名规则不约束测试场景函数和测试桩。
+[[exclude]]
+rule = "func-naming"
+path = "tests/*"
+symbol = "*"
+reason = "测试函数和 fixture 不属于产品 API 命名契约"
