@@ -6,18 +6,20 @@
  */
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include <bbt/coroutine/syntax/Async.hpp>
+#include <bbt/coroutine/coroutine.hpp>
 
 #include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/mongo/Bson.hpp>
-#include <bbt/infra/mongo/CoMongoColl.hpp>
-#include <bbt/infra/mongo/CoMongoDb.hpp>
+#include <bbt/infra/mongo/Collection.hpp>
+#include <bbt/infra/mongo/MongoClient.hpp>
 #include <bbt/infra/mongo/MongoTypes.hpp>
 
 #include <bbt/framework/Component.hpp>
@@ -34,35 +36,36 @@ public:
     class Options {
     public:
         /**
-         * @brief 设置 runtime 配置（worker/队列等；CoMongoDb::Create 消费）。
+         * @brief 设置 runtime 配置（worker/队列等；MongoClient::Create 消费）。
          */
-        Options& SetConfig(bbt::infra::mongo::MongoRuntimeConfig config) {
+        Options& SetConfig(bbt::infra::mongo::MongoClientOptions config) {
             m_config = std::move(config);
             return *this;
         }
         /**
          * @brief 设置目标集合（database + collection）。
          */
-        Options& SetTarget(bbt::infra::mongo::MongoTarget target) {
-            m_target = std::move(target);
+        Options& SetTarget(std::string database, std::string collection) {
+            m_database = std::move(database);
+            m_collection = std::move(collection);
             return *this;
         }
         /**
          * @brief runtime 配置。
          */
-        const bbt::infra::mongo::MongoRuntimeConfig& Config() const noexcept {
+        const bbt::infra::mongo::MongoClientOptions& Config() const noexcept {
             return m_config;
         }
         /**
          * @brief 目标集合。
          */
-        const bbt::infra::mongo::MongoTarget& Target() const noexcept {
-            return m_target;
-        }
+        const std::string& DatabaseName() const noexcept { return m_database; }
+        const std::string& CollectionName() const noexcept { return m_collection; }
 
     private:
-        bbt::infra::mongo::MongoRuntimeConfig m_config;
-        bbt::infra::mongo::MongoTarget m_target;
+        bbt::infra::mongo::MongoClientOptions m_config{};
+        std::string m_database;
+        std::string m_collection;
     };
 
     /**
@@ -73,39 +76,40 @@ public:
     /**
      * @brief 在协程中用 bbt_co_await 调用已启动的集合。
      * UpdateMany 和 DeleteMany 不接受空过滤条件；Find 必须指定 limit。超过允许范围返回 InvalidArgument。
+     * DeleteOne 和 DeleteMany 缺少确认计数时返回 OutcomeUnknown，不将缺失视为零。
      */
     bbt_co_async(bbt::infra::result<void>) InsertOne(
-        const bbt::infra::mongo::MongoDocument& doc,
+        const bbt::infra::mongo::Document& doc,
         const bbt::infra::CallOptions& options);
     bbt_co_async(
-        bbt::infra::result<std::optional<bbt::infra::mongo::MongoDocument>>)
-        FindOne(const bbt::infra::mongo::MongoDocument& filter,
+        bbt::infra::result<std::optional<bbt::infra::mongo::Document>>)
+        FindOne(const bbt::infra::mongo::Document& filter,
                 const bbt::infra::CallOptions& options);
-    bbt_co_async(bbt::infra::result<bbt::infra::mongo::MongoUpdateResult>)
-        UpdateOne(const bbt::infra::mongo::MongoDocument& filter,
-                  const bbt::infra::mongo::MongoDocument& update,
+    bbt_co_async(bbt::infra::result<bbt::infra::mongo::WriteResult>)
+        UpdateOne(const bbt::infra::mongo::Document& filter,
+                  const bbt::infra::mongo::Document& update,
                   const bbt::infra::CallOptions& options);
     bbt_co_async(bbt::infra::result<std::uint64_t>) DeleteOne(
-        const bbt::infra::mongo::MongoDocument& filter,
+        const bbt::infra::mongo::Document& filter,
         const bbt::infra::CallOptions& options);
 
-    bbt_co_async(bbt::infra::result<bbt::infra::mongo::MongoInsertManyResult>)
-        InsertMany(const std::vector<bbt::infra::mongo::MongoDocument>& docs,
+    bbt_co_async(bbt::infra::result<bbt::infra::mongo::WriteResult>)
+        InsertMany(const std::vector<bbt::infra::mongo::Document>& docs,
                    const bbt::infra::CallOptions& options);
     bbt_co_async(
-        bbt::infra::result<std::vector<bbt::infra::mongo::MongoDocument>>)
-        Find(const bbt::infra::mongo::MongoDocument& filter,
+        bbt::infra::result<std::vector<bbt::infra::mongo::Document>>)
+        Find(const bbt::infra::mongo::Document& filter,
              const bbt::infra::mongo::FindOptions& find_options,
              const bbt::infra::CallOptions& options);
-    bbt_co_async(bbt::infra::result<bbt::infra::mongo::MongoUpdateResult>)
-        UpdateMany(const bbt::infra::mongo::MongoDocument& filter,
-                   const bbt::infra::mongo::MongoDocument& update,
+    bbt_co_async(bbt::infra::result<bbt::infra::mongo::WriteResult>)
+        UpdateMany(const bbt::infra::mongo::Document& filter,
+                   const bbt::infra::mongo::Document& update,
                    const bbt::infra::CallOptions& options);
     bbt_co_async(bbt::infra::result<std::uint64_t>) DeleteMany(
-        const bbt::infra::mongo::MongoDocument& filter,
+        const bbt::infra::mongo::Document& filter,
         const bbt::infra::CallOptions& options);
     bbt_co_async(bbt::infra::result<std::uint64_t>) CountDocuments(
-        const bbt::infra::mongo::MongoDocument& filter,
+        const bbt::infra::mongo::Document& filter,
         const bbt::infra::CallOptions& options);
 
     /**
@@ -120,8 +124,8 @@ public:
     /**
      * @brief 从已启动的数据库取得另一个集合句柄；这些句柄共用工作线程，关闭一个不影响其他句柄。
      */
-    bbt::infra::result<std::shared_ptr<bbt::infra::mongo::CoMongoColl>>
-    SiblingCollection(bbt::infra::mongo::MongoTarget target);
+    bbt::infra::result<std::shared_ptr<bbt::infra::mongo::Collection>>
+    SiblingCollection(std::string database, std::string collection);
 
 protected:
     /**
@@ -137,18 +141,18 @@ protected:
     result<void> OnStart() override;
 
     /**
-     * @brief 先关闭集合句柄，再关闭数据库并等待工作线程退出。
-     * 停止完成不表示已经提交的写操作在数据库端一定成功或失败。
+     * @brief 先关闭集合句柄，再关闭客户端并等待工作线程退出。
+     * 等待超期返回错误；停止成功不代表在途写入在服务端已有确定结果。
      */
     result<void> OnStop() override;
 
 private:
-    void Close() noexcept;
+    result<void> Close();
 
     const Options m_options;
     struct Handles {
-        std::shared_ptr<bbt::infra::mongo::CoMongoDb> db;
-        std::shared_ptr<bbt::infra::mongo::CoMongoColl> coll;
+        std::shared_ptr<bbt::infra::mongo::MongoClient> client;
+        std::shared_ptr<bbt::infra::mongo::Collection> coll;
     };
     std::shared_ptr<Handles> m_handles;
     enum class Closure {

@@ -35,7 +35,7 @@ void StorageHop(const char* service, const char* method,
     std::fflush(stdout);
 }
 #ifdef EC_STORAGE_AVAILABLE
-using bbt::infra::mongo::MongoDocument;
+using bbt::infra::mongo::Document;
 result<bbt::infra::CallOptions> StorageBudget() {
     auto ctx = CurrentRequestContext();
     if (!ctx)
@@ -57,7 +57,7 @@ std::string Encode(const v1::Record& r) {
     }
     return out;
 }
-result<v1::Record> Decode(const MongoDocument& d) {
+result<v1::Record> Decode(const Document& d) {
     auto value = d.GetString("record");
     if (!value)
         return result<v1::Record>::err(value.error());
@@ -78,10 +78,10 @@ result<v1::Record> Decode(const MongoDocument& d) {
         return result<v1::Record>::err(MakeError(ErrorCode::ProtocolError, "corrupt persisted record"));
     return result<v1::Record>::ok(std::move(record));
 }
-result<MongoDocument> Filter(const std::string& id) {
+result<Document> Filter(const std::string& id) {
     if (!SafeToken(id))
-        return result<MongoDocument>::err(MakeError(ErrorCode::InvalidArgument, "invalid order id"));
-    return MongoDocument::FromJson("{\"_id\":\"" + id + "\"}");
+        return result<Document>::err(MakeError(ErrorCode::InvalidArgument, "invalid order id"));
+    return Document::FromJson("{\"_id\":\"" + id + "\"}");
 }
 } // namespace
 result<v1::Record> ReadRecord(MongoDbResource& db, const std::string& id,
@@ -101,8 +101,8 @@ result<v1::Record> InsertRecord(MongoDbResource& db, const v1::Record& r,
     auto filter = Filter(r.order_id());
     if (!filter)
         return result<v1::Record>::err(filter.error());
-    auto doc = MongoDocument::FromJson("{\"_id\":\"" + r.order_id() + "\",\"state\":\"" + r.state() +
-                                       "\",\"record\":\"" + Encode(r) + "\"}");
+    auto doc = Document::FromJson("{\"_id\":\"" + r.order_id() + "\",\"state\":\"" + r.state() +
+                                  "\",\"record\":\"" + Encode(r) + "\"}");
     if (!doc)
         return result<v1::Record>::err(doc.error());
     auto inserted = bbt_co_await db.InsertOne(doc.value(), options);
@@ -120,13 +120,16 @@ result<void> MarkSettled(MongoDbResource& db, const v1::Record& r,
     auto filter = Filter(r.order_id());
     if (!filter)
         return result<void>::err(filter.error());
-    auto update = MongoDocument::FromJson("{\"$set\":{\"state\":\"settled\",\"record\":\"" + Encode(r) + "\"}}");
+    auto update = Document::FromJson("{\"$set\":{\"state\":\"settled\",\"record\":\"" + Encode(r) + "\"}}");
     if (!update)
         return result<void>::err(update.error());
     auto changed = bbt_co_await db.UpdateOne(filter.value(), update.value(), options);
     if (!changed)
         return result<void>::err(changed.error());
-    if (changed.value().matched != 1)
+    const auto& matched = changed.value().matched_count;
+    if (!matched)
+        return result<void>::err(MakeError(ErrorCode::OutcomeUnknown, "mongo update count unavailable"));
+    if (*matched != 1)
         return result<void>::err(MakeError(ErrorCode::NotFound, "pending order missing"));
     return result<void>::ok();
 }

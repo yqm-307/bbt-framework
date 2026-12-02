@@ -29,7 +29,7 @@ result<void> OrderService::OnStart() {
     auto borrow = db.value().Borrow();
     if (!borrow)
         return result<void>::err(std::move(borrow.error()));
-    auto filter = bbt::infra::mongo::MongoDocument::FromJson("{}");
+    auto filter = bbt::infra::mongo::Document::FromJson("{}");
     if (!filter)
         return result<void>::err(std::move(filter.error()));
     auto read = bbt_co_await borrow.value().Get().FindOne(

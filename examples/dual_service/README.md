@@ -24,14 +24,14 @@ driver ──wire──> svc_b(gateway) ──wire──> svc_a(storage)
   失败即服务 `Failed` 并参与启动失败回退，否则 handler 首个命令会得到
   `RuntimeUnavailable "redis: not connected"`。地址只接受数值
   IPv4/IPv6，主机名在装配期如实 `EX_USAGE`。
-  Mongo 侧消费 infra 新 owner/句柄入口（`bbt::infra::mongo::CoMongoDb`
-  + `CoMongoColl`），经框架 `MongoDbResource` 适配进同一收口序列：
-  `MongoRuntimeConfig` 只携带连接预算（uri/worker_threads/max_queue/
+  Mongo 侧使用 infra 的 `MongoClient`、`Database` 和 `Collection`，
+  经框架 `MongoDbResource` 适配进同一收口序列：
+  `MongoClientOptions` 只携带连接预算（uri/worker_threads/max_queue/
   四个 driver 超时），`database`/`collection` 目标值由
   `MongoDbResource::Options::SetTarget` 绑定为集合句柄——组件 `OnStart`
-  内 `Validate` + owner `Create`/`Start` + `Collection` 一次完成。
-  `OnStop` 先句柄门禁（只封该集合接纳）再 owner 同步物理收口（返回即
-  ops 清空 + worker 全退）；命令面经 `bbt_co_await` 消费，含多文档入口
+  内启动客户端，再获取数据库和集合句柄。
+  `OnStop` 先封集合句柄，再关闭客户端并显式等待物理回收；超期返回错误。
+  命令面经 `bbt_co_await` 消费，含多文档入口
   `InsertMany`/`Find`/`UpdateMany`/`DeleteMany`/`CountDocuments`
   （本示例只用 `UpdateOne`/`FindOne`/`DeleteOne` 的 upsert/find/delete）。
 - `svc_b` 托管 `gateway` 服务，`AddRoute` 把 `storage` 显式指到

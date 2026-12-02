@@ -209,7 +209,7 @@ endif()
 # CTest Skipped——缺后端必须显式 skipped 或非零失败，不得记为 Passed。
 # Redis 用例消费新 net 入口（bbt/framework/RedisNetResource.hpp），不再走旧
 # bbt::infra::CoRedisCli 栈；Mongo 用例消费新 owner/句柄入口
-# （bbt/framework/MongoDbResource.hpp），不再走旧 bbt::infra::CoMongoCli 栈。
+# （bbt/framework/MongoDbResource.hpp），通过 Mongo 客户端和集合句柄访问。
 if(TARGET bbt::infra_redis_net)
     add_executable(Test_framework_resource_live_redis
         Test_framework_resource_live.cc)

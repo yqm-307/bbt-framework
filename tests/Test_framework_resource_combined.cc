@@ -409,7 +409,7 @@ void RegisterResources(const std::shared_ptr<fw::CoApp>& app) {
     BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<fw::RedisNetResource>(
         "cache", fw::RedisNetResource::Options{}.SetAddress(address)));
 
-    inf::mongo::MongoRuntimeConfig rcfg;
+    inf::mongo::MongoClientOptions rcfg;
     rcfg.uri = EnvOr("BBT_TEST_MONGO_URI");
     rcfg.worker_threads = 2;
     rcfg.max_queue = 256;
@@ -417,11 +417,11 @@ void RegisterResources(const std::shared_ptr<fw::CoApp>& app) {
     rcfg.connect_timeout = std::chrono::milliseconds{5000};
     rcfg.socket_timeout = std::chrono::milliseconds{5000};
     rcfg.wait_queue_timeout = std::chrono::milliseconds{5000};
-    const inf::mongo::MongoTarget target{"bbt_f8_combined", "kv"};
+
     BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<fw::MongoDbResource>(
         "docs", fw::MongoDbResource::Options{}
                     .SetConfig(rcfg)
-                    .SetTarget(target)));
+                    .SetTarget("bbt_f8_combined", "kv")));
 }
 
 /**

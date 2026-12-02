@@ -50,8 +50,8 @@
 #ifdef EC_STORAGE_AVAILABLE
 #include <bbt/framework/RedisNetResource.hpp>
 #include <bbt/framework/MongoDbResource.hpp>
-#include <bbt/infra/mongo/CoMongoColl.hpp>
-#include <bbt/infra/mongo/CoMongoDb.hpp>
+#include <bbt/infra/mongo/Collection.hpp>
+#include <bbt/infra/mongo/MongoClient.hpp>
 #include <bbt/infra/mongo/MongoTypes.hpp>
 #include <bbt/infra/net/Address.hpp>
 #endif
@@ -263,8 +263,7 @@ int main(int argc, char* argv[]) {
             return 65;
         redis_address = std::move(address);
     }
-    bbt::infra::mongo::MongoRuntimeConfig mongo_config;
-    bbt::infra::mongo::MongoTarget mongo_target;
+    bbt::infra::mongo::MongoClientOptions mongo_config{};
     std::string mongo_collection;
     if (args.storage && (args.mode == "order" || args.mode == "settlement")) {
         mongo_collection = args.mode == "order" ? "orders" : "bills";
@@ -275,8 +274,6 @@ int main(int argc, char* argv[]) {
         mongo_config.connect_timeout = std::chrono::milliseconds{2000};
         mongo_config.socket_timeout = std::chrono::milliseconds{2000};
         mongo_config.wait_queue_timeout = std::chrono::milliseconds{2000};
-        mongo_target.database = args.database;
-        mongo_target.collection = mongo_collection;
     }
 #endif
 
@@ -313,7 +310,7 @@ int main(int argc, char* argv[]) {
                        .SetDynamicRoutes(table),
          discovery, mode = args.mode, service, register_as, pid,
 #ifdef EC_STORAGE_AVAILABLE
-         redis_address, mongo_config, mongo_target, mongo_collection,
+         redis_address, mongo_config, database = args.database, mongo_collection,
 #endif
          &bound_ep, &rc_slot, &app_handle, &app_mtx,
          &register_failed]() mutable {
@@ -345,7 +342,7 @@ int main(int argc, char* argv[]) {
             if (!mongo_collection.empty()) {
                 auto installed = bbt_co_await app->CoInstallComponent<MongoDbResource>(
                     mongo_collection,
-                    MongoDbResource::Options{}.SetConfig(mongo_config).SetTarget(mongo_target));
+                    MongoDbResource::Options{}.SetConfig(mongo_config).SetTarget(database, mongo_collection));
                 if (!installed) {
                     std::fprintf(stderr, "ecommerce_cluster: CoInstallComponent(%s) failed: %s\n",
                                  mongo_collection.c_str(), installed.error().message.c_str());
