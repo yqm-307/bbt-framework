@@ -19,6 +19,7 @@
 |---|---|
 | 架构与契约（architect） | `docs/architecture/distributed-framework-baseline.md`、同目录验收矩阵、`docs/architecture/framework-contract.md` |
 | 编码约定与构建入口（engineer） | `docs/conventions.md`（源码布局、API 与格式本仓取值）、`README.md` |
+| 为已提交的 C++ 或 CMake 改动选测 | 先按 `third-party/bbtools-pub/docs/cpp/build-and-test.md` 的「用改动影响简报选测」确定范围，再按 `docs/guides/testing.md` 执行。 |
 | 测试、审查、开发与 CI（qa / reviewer / workflow） | `docs/guides/testing.md`、`docs/guides/development.md`、`docs/guides/ci.md`（普通 PR 跑 smoke 与命中的 focused；本地门禁配置 `.config/lint.toml`、`.config/bbt-git-hooks`） |
 | 协议与依赖政策 | 按消费版本读 `bbtools-infra` 的 `AGENTS.md` 与决策记录 |
 
