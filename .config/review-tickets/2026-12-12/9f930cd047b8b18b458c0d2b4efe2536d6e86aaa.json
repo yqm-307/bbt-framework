@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-12",
+  "commit": "9f930cd047b8b18b458c0d2b4efe2536d6e86aaa",
+  "base": "ed4cedf8e661a71332923948a5bd08796e674de6",
+  "result": "pass",
+  "reviewer": "independent-reviewer (run_id: dd0072ec-a88a-4079-9fdb-df2c46a9c2bc)",
+  "summary": "独立只读复审 PASS（0 P0/P1/P2/P3）：覆盖 origin/main..9f930cd047b8 的 third-party/bbtools-pub 升级至 1649a93 与 AGENTS.md B 方案瘦身及主干合入边界对齐；check_docs.py、check-bbtools-docs.py、check_lint.py 及单测全通过。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "首轮 1 P1/2 P2/1 P3 全部修复闭合，定向复审 PASS（0 问题）",
+      "evidence": {
+        "reviewer": "independent-reviewer (dd0072ec-a88a-4079-9fdb-df2c46a9c2bc)",
+        "scope": "origin/main..9f930cd047b8b18b458c0d2b4efe2536d6e86aaa (third-party/bbtools-pub, AGENTS.md)"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": []
+  }
+}
