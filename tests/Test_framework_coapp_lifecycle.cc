@@ -937,9 +937,9 @@ CO_TEST_CASE(unconfigured_route_target_rejected) {
     auto send = [sends](std::string_view,
                         const bbt::infra::rpc::Request&,
                         const bbt::infra::CallOptions&)
-        -> bbt_co_async(fw::result<bbt::infra::rpc::Response>) {
+        -> fw::result<bbt::infra::rpc::Response> {
         sends->fetch_add(1, std::memory_order_acq_rel);
-        bbt_co_return fw::result<bbt::infra::rpc::Response>::err(fw::MakeError(
+        return fw::result<bbt::infra::rpc::Response>::err(fw::MakeError(
             fw::ErrorCode::RuntimeUnavailable, "test seam send"));
     };
     auto app = MakeApp(

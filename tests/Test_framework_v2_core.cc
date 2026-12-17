@@ -2051,16 +2051,13 @@ BOOST_AUTO_TEST_CASE(non_co_rejected_before_registry_or_hook_side_effects) {
         BOOST_CHECK_EQUAL(reg->CountBindingsLocked(), 0U);
     }
     int events = 0;
-    /**
-     * 非 Co 上下文的两层既定事实分开断言：
-     * (a) bbt_co_await 前置协议——native 线程 await 抛 std::logic_error，
-     * 产品函数体未执行（既定协议，catch 即验证）；
-     * (b) 产品侧零副作用——不经 await 直接调用（同一 _CheckCoContext gate
-     * 返回 InvalidContext result），随后断言 Registry/创建统计/事件
-     * 全部不变。两组覆盖同一面，互不代替。
+
+    /*
+     * bbt_co_await 仅作标记，CoApp 自己拒绝原生线程调用。
+     * 核对登记、生命周期和订阅返回 InvalidContext，并验证 Registry、创建统计和事件不变。
      */
-    BOOST_CHECK_THROW(bbt_co_await app->CoStart(), std::logic_error);
-    (void)app->CoInstallService<FailInstallService>();
+    const auto installed = app->CoInstallService<FailInstallService>();
+    BOOST_CHECK(!installed && installed.error().code == ErrorCode::InvalidContext);
     (void)app->CoInstallComponent<CounterComponent>(
         "other", CounterComponent::Options{});
     (void)app->CoInstallActor<WorkerActor>();
@@ -2071,33 +2068,15 @@ BOOST_AUTO_TEST_CASE(non_co_rejected_before_registry_or_hook_side_effects) {
     (void)app->CoUnbindComponent<CounterComponent>(service, "counter");
     (void)app->CoBindObject(service, component);
     (void)app->CoUnbindObject(service, component);
-    (void)app->CoObserve(service, component,
-                         [&](const fw::ObjectStateEvent&) { ++events; });
-    (void)app->CoStart();
+    const auto observed = app->CoObserve(service, component,
+                                         [&](const fw::ObjectStateEvent&) { ++events; });
+    BOOST_CHECK(!observed && observed.error().code == ErrorCode::InvalidContext);
+    const auto started = app->CoStart();
+    BOOST_CHECK(!started && started.error().code == ErrorCode::InvalidContext);
     (void)app->CoPause();
     (void)app->CoResume();
     (void)app->CoStop();
     (void)app->CoWaitShutdownRequest();
-    /**
-     * 返回域：函数体已在 native 域真实执行，结果由 AsyncReturn 携带；
-     * 在受管协程里解包只过 AwaitHelper 的环境检查、不重跑产品函数，
-     * 因此可直接断言入口给出 InvalidContext，而非默默成功或换错误码。
-     * 三类代表路径（登记、生命周期、订阅）共用同一 _CheckCoContext。
-     */
-    auto install_pending = app->CoInstallService<FailInstallService>();
-    auto start_pending = app->CoStart();
-    auto observe_pending = app->CoObserve(
-        service, component, [](const fw::ObjectStateEvent&) {});
-    BOOST_REQUIRE(RunInManagedCoroutine([&] {
-        auto installed = bbt_co_await std::move(install_pending);
-        auto started = bbt_co_await std::move(start_pending);
-        auto observed = bbt_co_await std::move(observe_pending);
-        BOOST_CHECK(!installed &&
-                    installed.error().code == ErrorCode::InvalidContext);
-        BOOST_CHECK(!started && started.error().code == ErrorCode::InvalidContext);
-        BOOST_CHECK(!observed &&
-                    observed.error().code == ErrorCode::InvalidContext);
-    }));
     BOOST_CHECK(app->State() == fw::AppState::Created);
     BOOST_CHECK_EQUAL(events, 0);
     BOOST_CHECK(!app->FindComponent<CounterComponent>("other"));

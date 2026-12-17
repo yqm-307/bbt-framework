@@ -1,16 +1,16 @@
 #pragma once
+
 /**
  * Framework 网络宿主：同一 Engine 承担入站接纳与出站会话。
  * Create 在 Idle 装配；Start 在 native Run 线程监听后启动 server。
- * StopAccepting 先关闭业务门；WaitHandlersDone 等业务与回复写终态，再以
- * 统一 Close 封口入站（HTTP 优雅排空并等物理回收，RPC Immediate 逻辑封口，
- * 物理回收由 Engine 收口证明）。Close 立即发布原因、以 Close(Immediate) 封
- * server/client、Close 并 join 自有 Engine 线程（不 detach）；
+ * StopAccepting 先关闭业务门；WaitHandlersDone 等业务与回复写终态，
+ * 再用 HTTP Shutdown 限时等待服务任务与 handler 逻辑结算，或用 RPC Close 逻辑封口。
+ * socket/fd 物理回收由 Engine owner 在 Run() 返回且状态为 Stopped 时确认。
+ * Close 立即发布原因并封口 server/client，再 Close 自有 Engine 并回收线程（不 detach）；
  * 它不等 handler、也不再自带 5s 等待。
  * HandlerState 自持；业务对象寿命由运行时状态 shared_ptr（AppRuntimeState）
  * 保证——handler 闭包复制该指针，CoApp 先析构也不影响在途请求。
  */
-
 #include <chrono>
 #include <cstddef>
 #include <condition_variable>
@@ -24,6 +24,7 @@
 #include <system_error>
 #include <thread>
 #include <utility>
+#include <bbt/coroutine/sync/CoWaiter.hpp>
 #include <bbt/infra/http/Server.hpp>
 #include <bbt/infra/http/Client.hpp>
 #include <bbt/infra/net/Engine.hpp>
@@ -85,6 +86,10 @@ private:
         bbt::infra::http::ServerHandler http;
         RpcDispatch rpc;
         std::deque<bbt::infra::rpc::AdmissionItem> queue;
+
+        /* One unclaimed worker submission per newly admitted item, under mtx. */
+        std::size_t pending_rpc_submissions{0};
+        bbt::coroutine::sync::CoWaiter rpc_work;
         std::size_t max_inflight{0};
     };
     static result<bbt::infra::http::Response> _InvokeHttp(
@@ -92,7 +97,8 @@ private:
         bbt::infra::http::IncomingRequest);
     static result<void> _AdmitRpc(const std::shared_ptr<HandlerState>&,
                                   bbt::infra::rpc::AdmissionItem&&);
-    static void _RunRpc(const std::shared_ptr<HandlerState>&);
+    static void _SubmitRpcWorkers(const std::shared_ptr<HandlerState>&);
+    static void _RunRpc(const std::shared_ptr<HandlerState>&, bool submit_failed = false);
     void _Close(bbt::infra::Error reason) noexcept;
     bool _JoinEngine(const std::shared_ptr<bbt::infra::net::Engine>&,
                      std::thread&, std::shared_future<std::error_code>&);

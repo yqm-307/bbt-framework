@@ -109,19 +109,19 @@ private:
      * schema、预算继承父请求、路由门、发送由框架完成）→ 回填 callee 响应。
      * 转发本身协程可挂起，经 bbt_co_await 消费。
      */
-    bbt_co_async(bbt::framework::CoRpcResp) _ForwardTo(
+    bbt_co_async bbt::framework::CoRpcResp _ForwardTo(
         bbt::framework::CoRpcReq req, std::string_view target,
         const bbt::framework::CallOptions& opt) {
         using bbt::framework::CoRpcResp;
         auto parsed = req.ParseProto<bbt::example::v1::GetValueRequest>();
         if (!parsed)
-            bbt_co_return CoRpcResp::Error(parsed.error());
+            return CoRpcResp::Error(parsed.error());
         auto reply = bbt_co_await call<bbt::example::v1::GetValueRequest,
                                        bbt::example::v1::GetValueResponse>(
             target, "GetValue", parsed.value(), {}, opt);
         if (!reply)
-            bbt_co_return CoRpcResp::Error(reply.error());
-        bbt_co_return CoRpcResp::FromProto(reply.value());
+            return CoRpcResp::Error(reply.error());
+        return CoRpcResp::FromProto(reply.value());
     }
 };
 

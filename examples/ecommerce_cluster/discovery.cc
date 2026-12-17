@@ -21,6 +21,7 @@
 
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/coroutine/syntax/SyntaxMacro.hpp>
+#include <bbt/infra/net/TcpClient.hpp>
 
 namespace ecommerce {
 
@@ -124,7 +125,8 @@ result<void> ConsulDiscoveryComponent::_StartEngine() {
     http_options.limits.max_connections = 8;
     http_options.limits.max_keepalive_connections = 4;
     http_options.SetTimeout(std::chrono::milliseconds{5000});
-    auto http = bbt::infra::http::Client::Create(m_engine, http_options);
+    auto http = bbt::infra::http::Client::Create(
+        std::make_shared<bbt::infra::net::TcpClient>(m_engine), http_options);
     if (!http)
         return result<void>::err(std::move(http.error()));
     m_http = std::move(http).value();
@@ -193,7 +195,7 @@ result<void> ConsulDiscoveryComponent::Start() {
     return result<void>::ok();
 }
 
-bbt_co_async(void) ConsulDiscoveryComponent::_WatchLoop(std::size_t index) {
+bbt_co_async void ConsulDiscoveryComponent::_WatchLoop(std::size_t index) {
     /**
      * m_watches 在 Start 之后不再增删，引用稳定。
      */
@@ -286,10 +288,10 @@ bbt_co_async(void) ConsulDiscoveryComponent::_WatchLoop(std::size_t index) {
             --m_watchers_active;
     }
     m_cv.notify_all();
-    return {};
+    return;
 }
 
-bbt_co_async(bbt::infra::result<void>) ConsulDiscoveryComponent::RegisterSelf(
+bbt_co_async bbt::infra::result<void> ConsulDiscoveryComponent::RegisterSelf(
     std::string service, std::string instance_id, std::string address,
     std::uint16_t port) {
     if (m_closed.load())
@@ -325,7 +327,7 @@ bbt_co_async(bbt::infra::result<void>) ConsulDiscoveryComponent::RegisterSelf(
     return result<void>::ok();
 }
 
-bbt_co_async(bbt::infra::result<void>) ConsulDiscoveryComponent::DeregisterSelf() {
+bbt_co_async bbt::infra::result<void> ConsulDiscoveryComponent::DeregisterSelf() {
     std::string id;
     {
         std::lock_guard<std::mutex> lk(m_mtx);
@@ -370,7 +372,9 @@ void ConsulDiscoveryComponent::Close() noexcept {
                       [this] { return m_watchers_active == 0; });
     }
     if (m_consul)
-        m_consul->Close();
+        (void)m_consul->Close();
+    if (m_http)
+        (void)m_http->Close();
     if (m_engine) {
         m_engine->Close();
         if (m_engine_thread.joinable())

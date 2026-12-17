@@ -66,12 +66,9 @@ else()
     endif()
 endif()
 
-# bbt_co_async/bbt_co_await 的误用默认只有编译器警告兜底，对本仓代码必须当作错误：
-#   - return-type：bbt_co_async(void) 函数走到末尾不写 `return {};` 是未定义行为；
-#   - unused-result：漏写 bbt_co_await 时函数体仍会执行，只有 AsyncReturn 的
-#     [[nodiscard]] 报 -Wunused-result。
-# 放在 infra/coroutine 接入之后：directory 级 COMPILE_OPTIONS 只作用于之后创建的
-# 目标，不改变上游源码。依据见 bbtools-coroutine 的 bbt/coroutine/syntax/Async.hpp。
+# bbt_co_async 和 bbt_co_await 只标记函数和调用点；返回与求值遵循普通 C++ 规则。
+# 本仓禁止遗漏非 void 函数的返回值或忽略 [[nodiscard]] 结果。放在依赖接入之后，
+# 使这些编译选项只作用于本仓目标。
 add_compile_options(-Werror=return-type -Werror=unused-result)
 
 # bbt::infra_common 就绪后定义框架库目标（STATIC + bbt::framework 别名）

@@ -349,10 +349,10 @@ CO_TEST_CASE(runtime_send_uses_live_dynamic_view_before_policy) {
     state.seam_send = [&](std::string_view target,
                           const bbt::infra::rpc::Request& env,
                           const bbt::infra::CallOptions&)
-        -> bbt_co_async(fw::result<bbt::infra::rpc::Response>) {
+        -> fw::result<bbt::infra::rpc::Response> {
         BOOST_CHECK_EQUAL(policy->endpoint, std::string(target));
         sent.push_back(std::string(target));
-        bbt_co_return fw::result<bbt::infra::rpc::Response>::ok(
+        return fw::result<bbt::infra::rpc::Response>::ok(
             bbt::infra::rpc::Response::FromRequest(env));
     };
     bbt::infra::rpc::Request env;

@@ -17,26 +17,21 @@ driver ──wire──> svc_b(gateway) ──wire──> svc_a(storage)
   组件，服务经 `ServiceOptions::BindComponent<C>(name)` 声明绑定，handler
   经 `GetComponent<C>(name)->Borrow()` 借用；无 KvStore 替身。
   Redis 侧消费 infra 新 net 入口（`bbt::infra::redis::CoRedisCli`，
-  `net::Engine` + 数值 `net::Address`），经框架 `RedisNetResource` 适配进
+  `net::TcpClient` 包装自有 `net::Engine`，并传入数值 `net::Address`），经框架 `RedisNetResource` 适配进
   受管组件生命周期：组件 `OnStart` 拉起自有 Engine Run 线程 + 等 Running +
   `CoRedisCli::Create`（只装配不拨号），`Connect` 只允许在协程上下文调用——
   `StorageSvc::OnStart` 在受管协程内借 "cache" **显式 Connect**（5s 预算），
   失败即服务 `Failed` 并参与启动失败回退，否则 handler 首个命令会得到
   `RuntimeUnavailable "redis: not connected"`。地址只接受数值
   IPv4/IPv6，主机名在装配期如实 `EX_USAGE`。
-  Mongo 侧消费 infra 新 owner/句柄入口（`bbt::infra::mongo::CoMongoDb`
-  + `CoMongoColl`），经框架 `MongoDbResource` 适配进同一收口序列：
-  `MongoRuntimeConfig` 只携带连接预算（uri/worker_threads/max_queue/
-  四个 driver 超时），`database`/`collection` 目标值由
-  `MongoDbResource::Options::SetTarget` 绑定为集合句柄——组件 `OnStart`
-  内 `Validate` + owner `Create`/`Start` + `Collection` 一次完成。
-  `OnStop` 先句柄门禁（只封该集合接纳）再 owner 同步物理收口（返回即
-  ops 清空 + worker 全退）；命令面经 `bbt_co_await` 消费，含多文档入口
-  `InsertMany`/`Find`/`UpdateMany`/`DeleteMany`/`CountDocuments`
-  （本示例只用 `UpdateOne`/`FindOne`/`DeleteOne` 的 upsert/find/delete）。
+  Mongo 侧由 `MongoDbResource` 持有 `MongoClient` 和 `Collection`。
+  `MongoClientOptions` 配置连接与 worker 预算，`SetDatabase` 和 `SetCollection`
+  选定集合。`OnStart` 启动客户端再取得集合；`OnStop` 先封口该句柄，
+  再关闭客户端并限时等待回收。命令调用用 `bbt_co_await` 标记；本示例使用
+  `UpdateOne`、`FindOne` 和 `DeleteOne`。
 - `svc_b` 托管 `gateway` 服务，`AddRoute` 把 `storage` 显式指到
   `svc_a` 的真实 `host:port`——未配置目标一律 `NotFound`，无自动发现。
-- `driver` 是第三个进程：`net::Engine + rpc::CoRpcClient`，用 infra 公开头
+- `driver` 是第三个进程：`net::TcpClient` 包装自有 Engine 后传给 `rpc::CoRpcClient`，用 infra 公开头
   （`rpc/CoRpcClient.hpp`、`rpc/Request.hpp`、`rpc/Response.hpp`）发真实 V2 Call
   （不引用 framework internal 头，也不手写第二套 SessionFrame/握手 codec）。
 

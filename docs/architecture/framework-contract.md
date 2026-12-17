@@ -165,10 +165,10 @@ public:
     result<void> Pause(const LifecycleOptions& life = {});
     result<void> Resume(const LifecycleOptions& life = {});
     result<void> Stop(const LifecycleOptions& life = {});
-    bbt_co_async(result<void>) CoStart(const LifecycleOptions& life = {});
-    bbt_co_async(result<void>) CoPause(const LifecycleOptions& life = {});
-    bbt_co_async(result<void>) CoResume(const LifecycleOptions& life = {});
-    bbt_co_async(result<void>) CoStop(const LifecycleOptions& life = {});
+    bbt_co_async result<void> CoStart(const LifecycleOptions& life = {});
+    bbt_co_async result<void> CoPause(const LifecycleOptions& life = {});
+    bbt_co_async result<void> CoResume(const LifecycleOptions& life = {});
+    bbt_co_async result<void> CoStop(const LifecycleOptions& life = {});
     int Run();
     void RequestShutdown() noexcept;
     AppState State() const noexcept;
@@ -213,13 +213,13 @@ protected:
     virtual ~Service() noexcept = default;
     template<class C> result<ComponentHandle<C>> GetComponent(std::string_view name) const;
     template<class Resp = Payload, class Req>
-    bbt_co_async(result<Resp>) CoCall(const AppObjectAddress& target,
+    bbt_co_async result<Resp> CoCall(const AppObjectAddress& target,
         std::string_view method, const Req& request, const CallOptions& options = {});
-    bbt_co_async(result<void>) CoTell(const AppObjectAddress& target,
+    bbt_co_async result<void> CoTell(const AppObjectAddress& target,
         std::string_view method, const Payload& message, const TellOptions& options = {});
-    template<class A> bbt_co_async(result<MailBox>) CoCreateActor(
+    template<class A> bbt_co_async result<MailBox> CoCreateActor(
         std::string key = {}, const CreateOptions& options = {});
-    bbt_co_async(result<void>) CoDestroyActor(const MailBox&, const LifecycleOptions& life = {});
+    bbt_co_async result<void> CoDestroyActor(const MailBox&, const LifecycleOptions& life = {});
     std::vector<ActorInfo> ListActors(std::string_view type) const;
     virtual result<void> OnInstall() { return {}; }  // 宿主，无 I/O
     virtual result<void> OnStart() { return {}; }    // 协程，可 bbt_co_await
@@ -244,14 +244,14 @@ protected:
     virtual ~Actor() noexcept = default;
     template<class C> result<ComponentHandle<C>> GetComponent(std::string_view name) const;
     template<class Resp = Payload, class Req>
-    bbt_co_async(result<Resp>) CoCall(const AppObjectAddress& target,
+    bbt_co_async result<Resp> CoCall(const AppObjectAddress& target,
         std::string_view method, const Req& request, const CallOptions& options = {});
-    bbt_co_async(result<void>) CoTell(const AppObjectAddress& target,
+    bbt_co_async result<void> CoTell(const AppObjectAddress& target,
         std::string_view method, const Payload& message, const TellOptions& options = {});
-    template<class A> bbt_co_async(result<MailBox>) CoCreateActor(
+    template<class A> bbt_co_async result<MailBox> CoCreateActor(
         std::string key = {}, const CreateOptions& options = {});
-    bbt_co_async(result<void>) CoDestroyActor(const MailBox&, const LifecycleOptions& life = {});
-    bbt_co_async(result<void>) CoDestroySelf(); // 当前消息终态后安排，不等待自身
+    bbt_co_async result<void> CoDestroyActor(const MailBox&, const LifecycleOptions& life = {});
+    bbt_co_async result<void> CoDestroySelf(); // 当前消息终态后安排，不等待自身
     virtual result<void> OnCreate() { return {}; } // 协程，第一条业务消息前
     virtual void OnDestroy() {}                    // 协程，业务排空后
     virtual void OnMonitorCollect(MonitorWriter&) {}
@@ -392,14 +392,14 @@ public:
 | ADR 0014 章节 | framework 唯一映射/责任 | 实施验收依据（不是本文档的通过证据） |
 |---|---|---|
 | ADR 0014 §1–2.1 | infra 类型不含 App/Actor；AppObjectAddress 映射到 Request Service/Method/Metadata/Payload；Traffic 由 target kind 唯一决定，Reply 由 CoCall/CoTell 唯一决定；Context 只读 | 稳定头独立 include，禁旧 transport/Socket/AppLink 泄漏；四种消息方向。 |
-| ADR 0014 §2.2 | CoRpcClient::Create(engine, options)，CoCall → Call(target,Request,infra CallOptions)，CoTell → Send(target,Request,SendOptions)；剩余预算只收紧；HTTP Send 为 UnsupportedRoute | 顶层无 deadline、本地满、HTTP Tell 拒绝；无自动 retry。 |
-| ADR 0014 §2.3–2.4 | CoRpcServer::Create(engine,同一个CoRpcClient,AdmissionHandler,options)；同步 handler 只校验/授权/有界转移 owning AdmissionItem，不挂起、不执行业务 | Call/Send 单 FIFO，queue 满立即 Overloaded；不得在 reader 上跑 hook/Resolver I/O。 |
+| ADR 0014 §2.2 | CoRpcClient::Create(dialer, options)，CoCall → Call(target,Request,infra CallOptions)，CoTell → Send(target,Request,SendOptions)；剩余预算只收紧；HTTP Send 为 UnsupportedRoute | 顶层无 deadline、本地满、HTTP Tell 拒绝；无自动 retry。 |
+| ADR 0014 §2.3–2.4 | CoRpcServer::Create(acceptor,同一个CoRpcClient,AdmissionHandler,options)；同步 handler 只校验/授权/有界转移 owning AdmissionItem，不挂起、不执行业务 | Call/Send 单 FIFO，queue 满立即 Overloaded；不得在 reader 上跑 hook/Resolver I/O。 |
 | ADR 0014 §4.2 | Call 在独立协程填相同 correlation 字段，经 ReplyCompletion::Complete/Fail 写终态后 Release AdmissionLease；Send 成功入队后 infra 收投递 lease，framework 自有 lease 留到 Tell 执行终态 | 请求各一次终态，lease 各一次释放；infra 会话责任结清不能冒充框架 Tell 排空。 |
 | ADR 0014 §3 | 本地 id 来自 AppNetworkOptions；endpoint 只是位置；自报 identity/epoch 非授权凭据；同时拨号/握手/fencing 归 infra，App 不另实现 | 默认双进程单 link、同时拨号、旧 epoch 不 admission；跨重启/迁移顺序不承诺。 |
 | ADR 0014 §4.1、§4.3 | RequireRemoteAcceptance 对应 SendOptions 同名值及 wire acceptance_requested，不把 SendAccepted 当业务结果；mailbox 满计 dead-letter/drop，确认式投递 Overloaded | 满一 Actor 不阻塞共享 reader/System/Service/其他 Actor；发送方不自动补发。 |
 | ADR 0014 §5 | Codec/正式 v2 proto 与 u32be 归 infra；framework 只做 Payload/schema、route/fw 字段和 opaque ordering_key/sequence。metadata 仅 fw/route/trace，32项、key64/value256字节且无重复 | Call1→Tell2→Call3 同目标按序接纳；字段/长度/过期/关联拒绝；默认 frame8MiB，硬上限1GiB，握手≤64KiB。 |
 | ADR 0014 §5.3–§6 | 同发送方/目标以发送队列接纳为序；旧 epoch 不能复用新代额度；已 mailbox 接纳的不回滚。OutcomeUnknown 保留 request_phase，不推断未执行 | 部分写退役、不重放；旧 callback 只能结算既有责任，不捕获 framework 裸指针。 |
-| ADR 0014 §2.3、§6 | 宿主 StopAccepting 关闭业务门 → WaitHandlersDone 等宿主在途责任归零 → RPC `CloseImmediate(CloseOptions::Immediate())` 逻辑封口、HTTP `Close(Graceful+wait_release)` 排空并等物理回收 → 宿主 Close 对 RPC server/client `CloseImmediate(Immediate(reason))`、HTTP server/client `Close(Immediate(reason))` 并收口 Engine | RPC CloseImmediate/IsClosed 不证明物理释放；尚未结束的驱动线程仍由宿主持有并最终 join，StopIncomplete 可追踪。 |
+| ADR 0014 §2.3、§6 | 宿主 StopAccepting 关闭业务门 → WaitHandlersDone 等宿主在途责任归零 → RPC `Close()` 逻辑封口、HTTP `Shutdown(deadline)` 等服务任务与 handler 逻辑结算 → 宿主 Close 对 HTTP/RPC server/client 调用 `Close(reason)` 再收口 Engine | socket/fd 物理回收由 Engine 的 `Run()` 返回且状态为 `Stopped` 确认；尚未结束的驱动线程仍由宿主持有并最终 join，StopIncomplete 可追踪。 |
 | ADR 0014 §8 | 仅消费稳定 net/http/rpc/redis/mongo 面；HTTP Router/Request/Response/stream/pool、Redis Acquire/AUTH/SELECT、Mongo Collection/Document/worker 语义原样保留；Payload codec 归 framework | 模块 owner 实施对应 api/include/真实后端回归；不把本轮文档当作上述模块完成。 |
 | ADR 0014 §8 | HttpComponent Freeze 前结构注册，token owner 为注册 Service；Revoke 先封新 dispatch，再等 handler lease；运行时新 path Busy | 并发撤销/Uninstall 不悬空；不偷偷重建 Router 或增加 route。 |
 | ADR 0014 §9–§11 | 授权/Resolver/mailbox/重试/业务 idempotency 归 framework；Monitor 只读、显式、opt-in；删除 LegacyHeaders/x-bbt-*、旧 envelope/transport/WaitStopped 稳定入口 | examples/API consumer、正反向 include、Monitor/schema、真实两 App 和关闭验收。 |
@@ -413,14 +413,14 @@ RPC 只按 V2 会话消费：`LegacyHeaders`/`ProtoWireV1`/`TcpV1` 模式选择�
 |---|---|---|
 | `CoAppOptions::inbound_bridge`（`RpcInboundBridge`） | 删除；`CoAppOptions::local_identity`（映射 `rpc::ClientOptions::SetLocalIdentity`） | framework 装配 |
 | `InstallRpcHttpBridge` / `InstallRpcWireBridge` | `InstallRpcAdmission(InfraHttpHost&, shared_ptr<AppRuntimeState>)` | framework 入站 |
-| `InfraHttpHost::InstallRpcHandler` + `SetRpcInboundTransport` | `rpc::CoRpcServer::Create(engine, client, AdmissionHandler, ServerOptions)` | framework 宿主 |
+| `InfraHttpHost::InstallRpcHandler` + `SetRpcInboundTransport` | `rpc::CoRpcServer::Create(acceptor, client, AdmissionHandler, ServerOptions)` | framework 宿主 |
 | `IncomingCallContext` + `RpcEnvelope`（入站） | `rpc::AdmissionItem`（`request` + `reply` + `lease`） | infra → framework |
 | `RpcAddress{transport,endpoint}` | `std::string target`（`"tcp://host:port"`）；路由表存 endpoint 字符串 | framework 路由 |
 | `HttpEgress` + `RpcEgressProfile` | `RpcEgress`：`CoRpcClient::Call(target, Request, CallOptions)` / `CoRpcClient::Send(target, Request, SendOptions)` | framework 出站 |
-| `AppRuntimeState::Send(const RpcEnvelope&, ...)` | `Send(const rpc::Request&, const bbt::infra::CallOptions&) -> bbt_co_async(result<rpc::Response>)` | framework 路由门 + 策略 |
+| `AppRuntimeState::Send(const RpcEnvelope&, ...)` | `bbt_co_async result<rpc::Response> Send(const rpc::Request&, const bbt::infra::CallOptions&)` | framework 路由门 + 策略 |
 | `InboundDispatcher::Dispatch(ctx, RpcEnvelope)` | `Dispatch(const rpc::Request&) -> result<rpc::Response>` | framework 分发 |
 | `RpcCallView{target: RpcAddress, request: RpcEnvelope}` | `RpcCallView{target: std::string, request: rpc::Request}` | framework 策略 |
-| `RpcSendAppFn(RpcAddress, RpcEnvelope, CallOptions)` | `RpcSendAppFn(std::string_view, const rpc::Request&, const bbt::infra::CallOptions&) -> bbt_co_async(result<rpc::Response>)` | 测试缝 |
+| `RpcSendAppFn(RpcAddress, RpcEnvelope, CallOptions)` | `RpcSendAppFn(std::string_view, const rpc::Request&, const bbt::infra::CallOptions&) -> result<rpc::Response>` | 测试缝 |
 
 不变量：framework **不注册** `Server::RegisterRpc`——注册路由会为每帧派生独立协程并绕过单 FIFO admission 与 `OrderedIngress` 的唯一按序接纳（ADR 0014 §4.2）；全部入站（Call 与 Send）走 admission handler。入站 `Traffic=Service`，出站 `Call` 为 `Required`、`Tell` 为 `None`；V2 `OrderingKey`/`Sequence` 不填（`sequence=0` 即 infra 不启用顺序检查），业务有序票据继续走 `fw.*` 元数据。`peer_principal` 在明文 trusted-network 下恒空，授权仍由 `RpcPolicy` 与业务层承担。
 
@@ -453,10 +453,10 @@ class MonitorService : public Service<HttpComponent> {
 public:
     using Options = MonitorOptions;
     static constexpr std::string_view kServiceName = "__builtin.monitor";
-    bbt_co_async(result<AppMonitorSnapshot>) CoGetSnapshot(const MonitorSnapshotOptions& = {});
-    bbt_co_async(result<std::string>) CoGetSnapshotJson(const MonitorSnapshotOptions& = {});
-    bbt_co_async(result<AppMonitorHealth>) CoGetHealth();
-    bbt_co_async(result<AppMonitorMetrics>) CoGetMetrics(const MonitorQuery& = {});
+    bbt_co_async result<AppMonitorSnapshot> CoGetSnapshot(const MonitorSnapshotOptions& = {});
+    bbt_co_async result<std::string> CoGetSnapshotJson(const MonitorSnapshotOptions& = {});
+    bbt_co_async result<AppMonitorHealth> CoGetHealth();
+    bbt_co_async result<AppMonitorMetrics> CoGetMetrics(const MonitorQuery& = {});
 protected:
     explicit MonitorService(ConstructKey key);
     ~MonitorService() noexcept override;

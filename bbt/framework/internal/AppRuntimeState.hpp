@@ -74,7 +74,7 @@ struct AppRuntimeState {
      * 测试缝发送。回调复制本对象的 shared_ptr，不捕获 CoApp this。
      * 真实出站可挂起当前协程，消费端经 bbt_co_await 解包。
      */
-    bbt_co_async(result<bbt::infra::rpc::Response>) Send(
+    bbt_co_async result<bbt::infra::rpc::Response> Send(
         const bbt::infra::rpc::Request& env,
         const bbt::infra::CallOptions& options) const;
 

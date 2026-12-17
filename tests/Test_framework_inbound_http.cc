@@ -1004,7 +1004,7 @@ AppBox StartApp(std::chrono::milliseconds incoming_timeout,
         [host, egress = box.egress](std::string_view target,
                                     const inf::rpc::Request& env,
                                     const inf::CallOptions& o)
-        -> bbt_co_async(fw::result<inf::rpc::Response>) {
+        -> fw::result<inf::rpc::Response> {
         if (g_probe) {
             g_probe->egress_calls.fetch_add(1, std::memory_order_acq_rel);
             g_probe->SetEgressDeadline(o.deadline);
@@ -1016,10 +1016,10 @@ AppBox StartApp(std::chrono::milliseconds incoming_timeout,
         if (ep == "self")
             ep = host->bound_endpoint();
         if (ep.empty())
-            bbt_co_return fw::result<inf::rpc::Response>::err(fw::MakeError(
+            return fw::result<inf::rpc::Response>::err(fw::MakeError(
                 fw::ErrorCode::RuntimeUnavailable,
                 "egress self endpoint not installed"));
-        bbt_co_return bbt_co_await egress->Call("tcp://" + ep, env, o);
+        return bbt_co_await egress->Call("tcp://" + ep, env, o);
     };
 
     /**

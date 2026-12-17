@@ -46,7 +46,7 @@ CoServiceBase::RpcSendFn CoApp::_MakeEgress() {
     auto state = m_runtime;
     return [state = std::move(state)](const bbt::infra::rpc::Request& env,
                                       const bbt::infra::CallOptions& options)
-               -> bbt_co_async(result<bbt::infra::rpc::Response>) {
+               -> result<bbt::infra::rpc::Response> {
         return state->Send(env, options);
     };
 }

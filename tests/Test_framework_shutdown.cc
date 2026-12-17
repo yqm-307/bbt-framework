@@ -829,7 +829,7 @@ AppBox PrepareApp(std::chrono::milliseconds incoming_timeout,
                     [eps, egress](std::string_view target,
                                   const inf::rpc::Request& env,
                                   const inf::CallOptions& o)
-                    -> bbt_co_async(fw::result<inf::rpc::Response>) {
+                    -> fw::result<inf::rpc::Response> {
                     std::string ep(target);
                     constexpr std::string_view kScheme = "tcp://";
                     if (ep.rfind(kScheme, 0) == 0)
@@ -837,10 +837,10 @@ AppBox PrepareApp(std::chrono::milliseconds incoming_timeout,
                     if (ep == "peer" || ep == "self")
                         ep = eps->Get();
                     if (ep.empty())
-                        bbt_co_return fw::result<inf::rpc::Response>::err(fw::MakeError(
+                        return fw::result<inf::rpc::Response>::err(fw::MakeError(
                             fw::ErrorCode::RuntimeUnavailable,
                             "egress peer endpoint not installed"));
-                    bbt_co_return bbt_co_await egress->Call("tcp://" + ep, env, o);
+                    return bbt_co_await egress->Call("tcp://" + ep, env, o);
                 };
                 try {
                     *app_slot = fw::MakeCoAppForTest(
@@ -2047,7 +2047,7 @@ fw::RpcSendAppFn HopSeamSend(std::shared_ptr<EndpointSlot> eps,
     return [eps, egress](std::string_view target,
                          const inf::rpc::Request& env,
                          const inf::CallOptions& o)
-               -> bbt_co_async(fw::result<inf::rpc::Response>) {
+               -> fw::result<inf::rpc::Response> {
         if (g_hop)
             g_hop->SetAdapted(o.deadline);
         std::string ep(target);
@@ -2057,9 +2057,9 @@ fw::RpcSendAppFn HopSeamSend(std::shared_ptr<EndpointSlot> eps,
         if (ep == "self" || ep == "peer")
             ep = eps->Get();
         if (ep.empty())
-            bbt_co_return fw::result<inf::rpc::Response>::err(
+            return fw::result<inf::rpc::Response>::err(
                 fw::MakeError(fw::ErrorCode::RuntimeUnavailable, "hop egress self endpoint not installed"));
-        bbt_co_return bbt_co_await egress->Call("tcp://" + ep, env, o);
+        return bbt_co_await egress->Call("tcp://" + ep, env, o);
     };
 }
 

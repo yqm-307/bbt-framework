@@ -1,6 +1,6 @@
 /**
  * 联合 live 验收的业务 Service 实现——独立 TU，只 include 公开头 + stdlib。
- * 本文件的 include 闭包必须不含 bbt/framework/internal/* 与第三方 driver；
+ * 本文件的 include 闭包必须不含框架内部头与第三方 driver；
  * runner 以编译器 -H 记录并断言（logs/service-include-closure.txt）。
  */
 #include "framework_resource_service.hpp"
@@ -11,6 +11,8 @@
 #include <string_view>
 #include <vector>
 
+#include <bbt/infra/mongo/Bson.hpp>
+
 namespace fw8test {
 
 namespace {
@@ -18,7 +20,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 /**
- * ── BSON 裸字节编解码（MongoDocument 是 owning bytes；只处理本业务用到的
+ * ── BSON 裸字节编解码（Document 是 owning bytes；只处理本业务用到的
  * 最小元素：string 与 int32，含一层 $set 嵌入文档）──
  */
 void PutI32(std::vector<std::uint8_t>& b, std::int32_t v) {
@@ -56,29 +58,29 @@ struct BsonBuilder {
         m_body.push_back(0x03);
         _Key(k);
         const auto d = sub.Finish();
-        m_body.insert(m_body.end(), d.bytes.begin(), d.bytes.end());
+        m_body.insert(m_body.end(), d.Bytes().begin(), d.Bytes().end());
     }
-    inf::mongo::MongoDocument Finish() const {
-        inf::mongo::MongoDocument d;
-        PutI32(d.bytes, static_cast<std::int32_t>(m_body.size() + 5));
-        d.bytes.insert(d.bytes.end(), m_body.begin(), m_body.end());
-        d.bytes.push_back(0x00);
-        return d;
+    inf::mongo::Document Finish() const {
+        std::vector<std::uint8_t> bytes;
+        PutI32(bytes, static_cast<std::int32_t>(m_body.size() + 5));
+        bytes.insert(bytes.end(), m_body.begin(), m_body.end());
+        bytes.push_back(0x00);
+        return inf::mongo::Document{std::move(bytes)};
     }
 };
 
-inf::mongo::MongoDocument DocId(std::string_view id) {
+inf::mongo::Document DocId(std::string_view id) {
     BsonBuilder b;
     b.Str("_id", id);
     return b.Finish();
 }
-inf::mongo::MongoDocument DocIdV(std::string_view id, std::string_view v) {
+inf::mongo::Document DocIdV(std::string_view id, std::string_view v) {
     BsonBuilder b;
     b.Str("_id", id);
     b.Str("v", v);
     return b.Finish();
 }
-inf::mongo::MongoDocument DocSetV(std::string_view v) {
+inf::mongo::Document DocSetV(std::string_view v) {
     BsonBuilder inner;
     inner.Str("v", v);
     BsonBuilder b;
@@ -90,8 +92,8 @@ inf::mongo::MongoDocument DocSetV(std::string_view v) {
  * 读取顶层 string 字段（本业务只写入 string/int32；其他类型不出现）。
  */
 std::optional<std::string> ReadStrField(
-    const inf::mongo::MongoDocument& d, std::string_view key) {
-    const auto& b = d.bytes;
+    const inf::mongo::Document& d, std::string_view key) {
+    const auto& b = d.Bytes();
     if (b.size() < 5)
         return std::nullopt;
     std::size_t pos = 4;
@@ -240,6 +242,8 @@ fw::CoRpcResp KvSvc::Update(fw::CoRpcReq req) {
     auto u = bbt_co_await docs_r.value().Get().UpdateOne(DocId(id), DocSetV(v), o);
     if (!u)
         return fw::CoRpcResp::Error(u.error());
+    if (!u.value().acknowledged || !u.value().matched_count.has_value())
+        return fw::CoRpcResp::Error(fw::MakeError(fw::ErrorCode::OutcomeUnknown, "kv: mongo match count unknown"));
     /**
      * 失效
      */
@@ -252,7 +256,7 @@ fw::CoRpcResp KvSvc::Update(fw::CoRpcReq req) {
     auto w = bbt_co_await cache_r.value().Get().Set(key, v, o);
     if (!w)
         return fw::CoRpcResp::Error(w.error());
-    return _Reply(static_cast<std::int32_t>(u.value().matched), v);
+    return _Reply(static_cast<std::int32_t>(*u.value().matched_count), v);
 }
 
 fw::CoRpcResp KvSvc::Exists(fw::CoRpcReq req) {

@@ -48,8 +48,8 @@
 
 #include <bbt/coroutine/coroutine.hpp>
 
-#include <bbt/infra/CloseOptions.hpp>
 #include <bbt/infra/net/Engine.hpp>
+#include <bbt/infra/net/TcpClient.hpp>
 #include <bbt/infra/rpc/CoRpcClient.hpp>
 #include <bbt/infra/rpc/Options.hpp>
 #include <bbt/infra/rpc/Request.hpp>
@@ -191,7 +191,7 @@ bool StartRuntime() {
         .SetTrustedNetworkPlaintext(true)
         .SetMaxSessions(8)
         .SetMaxFrameBytes(65536);
-    auto client = rpc::CoRpcClient::Create(rt->engine, std::move(options));
+    auto client = rpc::CoRpcClient::Create(std::make_shared<net::TcpClient>(rt->engine), std::move(options));
     if (!client) {
         std::fprintf(stderr, "[driver] rpc client create failed: %s\n",
                      client.error().message.c_str());
@@ -209,11 +209,10 @@ void StopRuntime() {
         return;
 
     /**
-     * 控制线程不在协程域：RPC 的 Close 是须 await 的惰性操作，这里用同步的
-     * CloseImmediate 立即封口；连接物理回收由 Engine Close 后 Run 返回收口。
+     * 控制线程用 Client Close 立即封口；Engine Close 后等待 Run 返回，确认物理回收。
      */
     if (g_runtime->client)
-        (void)g_runtime->client->CloseImmediate(bbt::infra::CloseOptions::Immediate());
+        (void)g_runtime->client->Close();
     if (g_runtime->engine)
         g_runtime->engine->Close();
     if (g_runtime->runner.joinable())
@@ -463,7 +462,7 @@ int main(int argc, char** argv) {
     std::fflush(stdout);
 
     /**
-     * 收口：Client CloseImmediate 后 Engine Close，Run 返回才表示本代网络资源
+     * 收口：Client Close 后 Engine Close，Run 返回才表示本代网络资源
      * 收口；显式 reset 后于 Close 即可（coroutine Scheduler 无 Stop）。
      */
     StopRuntime();

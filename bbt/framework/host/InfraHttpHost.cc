@@ -8,13 +8,15 @@
 #include <boost/scope/scope_exit.hpp>
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/framework/internal/ErrorDomainRule.hpp>
-#include <bbt/infra/CloseOptions.hpp>
+#include <bbt/infra/net/TcpClient.hpp>
+#include <bbt/infra/net/TcpServer.hpp>
 #include <bbt/infra/rpc/Options.hpp>
 
 namespace bbt::framework {
 namespace {
 namespace net = bbt::infra::net;
 constexpr std::chrono::milliseconds kEngineRunWait{5000};
+constexpr std::size_t kRpcTaskStackBytes = 256 * 1024;
 bbt::infra::Error EngineError(std::error_code ec, const char* what) {
     return MakeError(ErrorCode::RuntimeUnavailable,
                      std::string(what) + ": " + (ec ? ec.message() : "invalid engine phase"));
@@ -64,9 +66,16 @@ result<void> InfraHttpHost::Create() {
         return result<void>::err(MakeError(ErrorCode::InvalidArgument,
                                            "host: HTTP and RPC cannot share a listener"));
     auto engine = net::Engine::Create(std::shared_ptr<net::RawHandler>{});
+    auto dialer = std::make_shared<net::TcpClient>(engine);
+    std::shared_ptr<net::TcpServer> acceptor;
+    if (m_state->http || m_state->rpc) {
+        acceptor = std::make_shared<net::TcpServer>(engine);
+        if (auto ec = acceptor->EnableAcceptHandoff(std::min<std::size_t>(m_limits.max_connections, 64)))
+            return result<void>::err(EngineError(ec, "EnableAcceptHandoff failed"));
+    }
     rpc::ClientOptions rpc_options;
     rpc_options.SetLocalIdentity(m_local_identity).SetTrustedNetworkPlaintext(true).SetMaxSessions(std::min(m_limits.max_connections, rpc::kMaxMaxSessions)).SetMaxFrameBytes(m_limits.max_body_bytes);
-    auto rpc_client = rpc::CoRpcClient::Create(engine, rpc_options);
+    auto rpc_client = rpc::CoRpcClient::Create(dialer, rpc_options);
     if (!rpc_client)
         return result<void>::err(std::move(rpc_client.error()));
     bbt::infra::http::ClientOptions client_options;
@@ -78,7 +87,7 @@ result<void> InfraHttpHost::Create() {
     client_options.max_request_body_bytes = m_limits.max_body_bytes;
     client_options.max_header_bytes = m_limits.max_header_bytes;
     client_options.SetTimeout(m_limits.incoming_timeout);
-    auto client = bbt::infra::http::Client::Create(engine, client_options);
+    auto client = bbt::infra::http::Client::Create(dialer, client_options);
     if (!client)
         return result<void>::err(std::move(client.error()));
     std::shared_ptr<bbt::infra::http::Server> http_server;
@@ -87,7 +96,7 @@ result<void> InfraHttpHost::Create() {
         bbt::infra::http::ServerOptions options;
         options.limits = m_limits;
         options.max_target_bytes = std::min(options.max_target_bytes, m_limits.max_header_bytes);
-        auto server = bbt::infra::http::Server::Create(engine, [state = m_state](bbt::infra::IncomingCallContext ctx, bbt::infra::http::IncomingRequest req) { return _InvokeHttp(state, std::move(ctx), std::move(req)); }, options);
+        auto server = bbt::infra::http::Server::Create(acceptor, [state = m_state](bbt::infra::IncomingCallContext ctx, bbt::infra::http::IncomingRequest req) { return _InvokeHttp(state, std::move(ctx), std::move(req)); }, options);
         if (!server)
             return result<void>::err(std::move(server.error()));
         http_server = std::move(server).value();
@@ -98,7 +107,7 @@ result<void> InfraHttpHost::Create() {
             return result<void>::err(EngineError(ec, "invalid listen address"));
         rpc::ServerOptions options;
         options.SetListenAddress(address).SetMaxFrameBytes(m_limits.max_body_bytes).SetMaxConnections(m_limits.max_connections).SetMaxInflight(m_limits.max_inflight).SetMaxHandlerBytes(m_limits.max_body_bytes).SetIncomingTimeout(m_limits.incoming_timeout);
-        auto server = rpc::CoRpcServer::Create(engine, rpc_client.value(), [state = m_state](rpc::AdmissionItem&& item) { return _AdmitRpc(state, std::move(item)); }, options);
+        auto server = rpc::CoRpcServer::Create(acceptor, rpc_client.value(), [state = m_state](rpc::AdmissionItem&& item) { return _AdmitRpc(state, std::move(item)); }, options);
         if (!server)
             return result<void>::err(std::move(server.error()));
         rpc_server = std::move(server).value();
@@ -137,33 +146,77 @@ result<bbt::infra::http::Response> InfraHttpHost::_InvokeHttp(
 }
 result<void> InfraHttpHost::_AdmitRpc(const std::shared_ptr<HandlerState>& state,
                                       bbt::infra::rpc::AdmissionItem&& item) {
-    /**
-     * 同步回调只转移拥有权，不运行业务，也不等待回复写终态。
-     */
-    std::lock_guard<std::mutex> lock(state->mtx);
-    if (!state->open)
-        return result<void>::err(state->close_reason.value_or(
-            MakeError(ErrorCode::Closed, "inbound rpc: host sealed")));
-    if (state->inflight >= state->max_inflight)
-        return result<void>::err(MakeError(ErrorCode::Overloaded, "inbound rpc: queue full"));
-    state->queue.push_back(std::move(item));
-    bool registered = false;
-    // NOLINTNEXTLINE(coroutine-sugar) 保留 RPC worker 的 256 KiB 栈；语法糖尚不支持显式栈大小。
-    g_scheduler->RegistCoroutineTask(256 * 1024, [state] { _RunRpc(state); }, registered);
-    if (!registered) {
-        /**
-         * 回滚转移；infra 仍负责拒绝终态和 lease，不留下孤儿项。
-         */
-        item = std::move(state->queue.back());
-        state->queue.pop_back();
-        return result<void>::err(MakeError(ErrorCode::RuntimeUnavailable,
-                                           "inbound rpc: scheduler unavailable"));
+    {
+        std::lock_guard<std::mutex> lock(state->mtx);
+        if (!state->open)
+            return result<void>::err(state->close_reason.value_or(
+                MakeError(ErrorCode::Closed, "inbound rpc: host sealed")));
+        if (state->inflight >= state->max_inflight)
+            return result<void>::err(MakeError(ErrorCode::Overloaded, "inbound rpc: queue full"));
+        state->queue.push_back(std::move(item));
+        ++state->pending_rpc_submissions;
+        ++state->inflight;
     }
-    ++state->inflight;
+    state->rpc_work.Notify();
     return result<void>::ok();
 }
 
-void InfraHttpHost::_RunRpc(const std::shared_ptr<HandlerState>& state) {
+void InfraHttpHost::_SubmitRpcWorkers(const std::shared_ptr<HandlerState>& state) {
+    for (;;) {
+        bool pending;
+        bool closed;
+        {
+            std::lock_guard<std::mutex> lock(state->mtx);
+            pending = state->pending_rpc_submissions != 0;
+            closed = state->close_reason.has_value();
+            if (pending)
+                --state->pending_rpc_submissions;
+            else if (!state->open)
+                return;
+        }
+        if (!pending) {
+            try {
+                if (state->rpc_work.WaitWithCallback({}, [state] {
+                        bool ready;
+                        {
+                            std::lock_guard<std::mutex> lock(state->mtx);
+                            ready = state->pending_rpc_submissions != 0 || !state->open;
+                        }
+                        if (ready)
+                            state->rpc_work.Notify();
+                        return true;
+                    }) == bbt::coroutine::WaitStatus::Completed)
+                    continue;
+            } catch (...) {
+                (void)0;
+            }
+            {
+                std::lock_guard<std::mutex> lock(state->mtx);
+                state->open = false;
+                if (!state->close_reason)
+                    state->close_reason = MakeError(ErrorCode::RuntimeUnavailable, "inbound rpc: submitter wait failed");
+            }
+            state->cv.notify_all();
+            continue;
+        }
+
+        /**
+         * A cold stack can suspend registration. Never do this in AdmissionHandler or with a host lock held.
+         */
+        if (!closed) {
+            try {
+                // NOLINTNEXTLINE(coroutine-sugar) -- RPC workers require the explicit stack size.
+                g_scheduler->RegistCoroutineTask(kRpcTaskStackBytes, [state] { _RunRpc(state); });
+                continue;
+            } catch (...) {
+                (void)0;
+            }
+        }
+        _RunRpc(state, true);
+    }
+}
+
+void InfraHttpHost::_RunRpc(const std::shared_ptr<HandlerState>& state, bool submit_failed) {
     namespace rpc = bbt::infra::rpc;
     /**
      * 取队列与同步派发共用门，避免多 worker 把同一有序流的后项先入邮箱。
@@ -200,6 +253,9 @@ void InfraHttpHost::_RunRpc(const std::shared_ptr<HandlerState>& state) {
     try {
         if (closed)
             reply = result<rpc::Response>::err(*closed);
+        else if (submit_failed)
+            reply = result<rpc::Response>::err(MakeError(ErrorCode::RuntimeUnavailable,
+                                                         "inbound rpc: scheduler unavailable"));
         else if (item.request.Context().deadline <= std::chrono::steady_clock::now())
             reply = result<rpc::Response>::err(MakeError(ErrorCode::TimedOut,
                                                          "inbound rpc: expired while queued"));
@@ -254,8 +310,16 @@ result<void> InfraHttpHost::Start() {
             return r;
     }
     if (m_rpc_server) {
-        if (auto r = m_rpc_server->Start(); !r)
+        try {
+            // NOLINTNEXTLINE(coroutine-sugar) -- The submitter can settle RPC failures inline.
+            g_scheduler->RegistCoroutineTask(kRpcTaskStackBytes, [state = m_state] { _SubmitRpcWorkers(state); });
+        } catch (...) {
+            return result<void>::err(MakeError(ErrorCode::RuntimeUnavailable, "inbound rpc: cannot start submitter"));
+        }
+        if (auto r = m_rpc_server->Start(); !r) {
+            StopAccepting();
             return r;
+        }
     }
     std::lock_guard<std::mutex> lock(m_mtx);
     if (!addresses.empty()) {
@@ -270,6 +334,7 @@ void InfraHttpHost::StopAccepting() noexcept {
         std::lock_guard<std::mutex> lock(m_state->mtx);
         m_state->open = false;
     }
+    m_state->rpc_work.Notify();
     /**
      * RPC 会话层的新契约没有独立的 StopAccepting 阶段：业务门关闭后
      * 新入站由 _AdmitRpc 同步拒绝；会话/监听封口只在 WaitHandlersDone 的
@@ -305,26 +370,26 @@ result<void> InfraHttpHost::WaitHandlersDone(bbt::coroutine::Deadline deadline) 
          */
         m_state->open = false;
     }
+    m_state->rpc_work.Notify();
+
     /**
-     * 排空被证实：HTTP 用统一 Close 优雅排空已授权请求并在同一期限等物理回收。
+     * HTTP Shutdown 在同一期限等待服务任务与 handler 逻辑结算；socket/fd
+     * 物理回收由 Engine owner 在 Run() 返回且状态为 Stopped 时确认。
      * 本入口在 native 宿主控制线程（非协程、非 reactor worker），属合法等待域；
-     * Close 打断时返回其关闭原因，不再继续物理收口。
+     * Close 打断排空时返回其关闭原因。
      */
     if (auto server = http_server()) {
-        auto options = bbt::infra::CloseOptions::Graceful(deadline);
-        options.wait_release = true;
-        if (auto r = server->Close(options); !r) {
+        if (auto r = server->Shutdown(deadline); !r) {
             return r;
         }
     }
 
     /**
      * RPC 立即逻辑封口：业务 handler 与 reply 写终态已由 inflight 归零证明，
-     * 剩余只是会话/连接责任；物理回收由下面 Engine 收口统一证明。CoRpcServer::Close
-     * 返回须 bbt_co_await 的惰性操作，丢弃即不执行，原生控制线程用 CloseImmediate。
+     * 剩余只是会话/连接责任；物理回收由 Engine 收口统一证明。
      */
     if (auto server = rpc_server()) {
-        (void)server->CloseImmediate(bbt::infra::CloseOptions::Immediate());
+        (void)server->Close();
     }
     return result<void>::ok();
 }
@@ -359,12 +424,12 @@ void InfraHttpHost::Close() noexcept {
     Close(MakeError(ErrorCode::Closed, "framework host: closed by owner"));
 }
 
+/**
+ * call_once：并发/重复关闭阻塞到首次完成，析构再调为空操作——不会留下
+ * 仍 joinable 的 std::thread 让析构 terminate。Close 本身不等待业务
+ * handler：只封口、发原因、Close 并 join 自有驱动线程。
+ */
 void InfraHttpHost::Close(bbt::infra::Error reason) noexcept {
-    /**
-     * call_once：并发/重复关闭阻塞到首次完成，析构再调为空操作——不会留下
-     * 仍 joinable 的 std::thread 让析构 terminate。Close 本身不等待业务
-     * handler：只封口、发原因、Close(Immediate) 并 join 自有驱动线程。
-     */
     std::call_once(m_close_once, [this, reason = std::move(reason)]() mutable {
         _Close(std::move(reason));
     });
@@ -391,21 +456,20 @@ void InfraHttpHost::_Close(bbt::infra::Error reason) noexcept {
         }
         StopAccepting();
         if (auto server = http_server()) {
-            server->Close(bbt::infra::CloseOptions::Immediate(reason));
+            (void)server->Close(reason);
         }
 
         /**
-         * RPC 立即封口：幂等、不等 handler。RPC 的 Close 是惰性操作，丢弃即不执行，
-         * 这里用同步的 CloseImmediate。业务完成后的物理回收由下面的 Engine 收口统一证明。
+         * RPC Close 立即封口，不等待 handler。物理回收由 Engine 收口统一证明。
          */
         if (auto server = rpc_server()) {
-            (void)server->CloseImmediate(bbt::infra::CloseOptions::Immediate(reason));
+            (void)server->Close(reason);
         }
         if (auto client = http_client()) {
-            client->Close(bbt::infra::CloseOptions::Immediate(reason));
+            (void)client->Close(reason);
         }
         if (auto client = rpc_client()) {
-            (void)client->CloseImmediate(bbt::infra::CloseOptions::Immediate(reason));
+            (void)client->Close(reason);
         }
         /**
          * 无条件 join：旧路径失败即 return 会保留 joinable 线程，析构时

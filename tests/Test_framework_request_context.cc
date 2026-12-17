@@ -124,16 +124,16 @@ struct SendProbe {
         return [this](std::string_view,
                       const bbt::infra::rpc::Request& env,
                       const bbt::infra::CallOptions& o)
-                   -> bbt_co_async(fw::result<bbt::infra::rpc::Response>) {
+                   -> fw::result<bbt::infra::rpc::Response> {
             ++sends;
             last_deadline = o.deadline;
             for (const auto& [k, v] : env.Metadata())
                 if (k == "fw.sequence")
                     last_sequence = v;
             if (!reply_ok)
-                bbt_co_return fw::result<bbt::infra::rpc::Response>::err(fw::MakeError(
+                return fw::result<bbt::infra::rpc::Response>::err(fw::MakeError(
                     fw::ErrorCode::TransportError, "probe seam send failed"));
-            bbt_co_return fw::result<bbt::infra::rpc::Response>::ok(ReplyFor(env));
+            return fw::result<bbt::infra::rpc::Response>::ok(ReplyFor(env));
         };
     }
 };

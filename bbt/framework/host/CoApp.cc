@@ -215,12 +215,12 @@ result<ObjectHandle> CoApp::_FindComponentImpl(
     return result<ObjectHandle>::ok(m_registry->MakeHandleLocked(*e));
 }
 
-bbt_co_async(result<ObserverToken>) CoApp::CoObserve(const ObjectHandle& observer,
-                                                     const ObjectHandle& target,
-                                                     ObjectObserver callback) {
+bbt_co_async result<ObserverToken> CoApp::CoObserve(const ObjectHandle& observer,
+                                                    const ObjectHandle& target,
+                                                    ObjectObserver callback) {
     if (auto ctx = _CheckCoContext(); !ctx)
-        bbt_co_return result<ObserverToken>::err(std::move(ctx.error()));
-    bbt_co_return m_registry->Observe(observer, target, std::move(callback));
+        return result<ObserverToken>::err(std::move(ctx.error()));
+    return m_registry->Observe(observer, target, std::move(callback));
 }
 
 ObjectHandle CoApp::Handle() const {
@@ -405,10 +405,10 @@ struct LifecycleActiveGuard {
     ~LifecycleActiveGuard() { active.store(false, std::memory_order_release); }
 };
 
-bbt_co_async(result<void>) CoApp::CoStart(const LifecycleOptions& life) {
+bbt_co_async result<void> CoApp::CoStart(const LifecycleOptions& life) {
     if (auto ctx = _CheckCoContext(); !ctx)
-        bbt_co_return result<void>::err(std::move(ctx.error()));
-    bbt_co_return _StartImpl(life);
+        return result<void>::err(std::move(ctx.error()));
+    return _StartImpl(life);
 }
 
 result<void> CoApp::_StartImpl(const LifecycleOptions& life) {
@@ -551,10 +551,10 @@ result<void> CoApp::_StartImpl(const LifecycleOptions& life) {
     return result<void>::ok();
 }
 
-bbt_co_async(result<void>) CoApp::CoPause(const LifecycleOptions& life) {
+bbt_co_async result<void> CoApp::CoPause(const LifecycleOptions& life) {
     if (auto ctx = _CheckCoContext(); !ctx)
-        bbt_co_return result<void>::err(std::move(ctx.error()));
-    bbt_co_return _PauseImpl(life);
+        return result<void>::err(std::move(ctx.error()));
+    return _PauseImpl(life);
 }
 
 result<void> CoApp::_PauseImpl(const LifecycleOptions& life) {
@@ -589,10 +589,10 @@ result<void> CoApp::_PauseImpl(const LifecycleOptions& life) {
     return result<void>::ok();
 }
 
-bbt_co_async(result<void>) CoApp::CoResume(const LifecycleOptions& life) {
+bbt_co_async result<void> CoApp::CoResume(const LifecycleOptions& life) {
     if (auto ctx = _CheckCoContext(); !ctx)
-        bbt_co_return result<void>::err(std::move(ctx.error()));
-    bbt_co_return _ResumeImpl(life);
+        return result<void>::err(std::move(ctx.error()));
+    return _ResumeImpl(life);
 }
 
 result<void> CoApp::_ResumeImpl(const LifecycleOptions& life) {
@@ -627,10 +627,10 @@ result<void> CoApp::_ResumeImpl(const LifecycleOptions& life) {
     return result<void>::ok();
 }
 
-bbt_co_async(result<void>) CoApp::CoStop(const LifecycleOptions& life) {
+bbt_co_async result<void> CoApp::CoStop(const LifecycleOptions& life) {
     if (auto ctx = _CheckCoContext(); !ctx)
-        bbt_co_return result<void>::err(std::move(ctx.error()));
-    bbt_co_return _StopImpl(life);
+        return result<void>::err(std::move(ctx.error()));
+    return _StopImpl(life);
 }
 
 result<void> CoApp::_StopImpl(const LifecycleOptions& life) {
@@ -709,18 +709,18 @@ void CoApp::RequestShutdown() noexcept {
         waiter->Notify();
 }
 
-bbt_co_async(result<void>) CoApp::CoWaitShutdownRequest(
+bbt_co_async result<void> CoApp::CoWaitShutdownRequest(
     const bbt::coroutine::WaitOptions& wait) {
     if (auto ctx = _CheckCoContext(); !ctx)
-        bbt_co_return ctx;
+        return ctx;
     auto waiter = bbt::coroutine::sync::CoWaiter::Create();
     {
         std::lock_guard<std::mutex> lk(m_run_mtx);
         if (m_shutdown_waiter)
-            bbt_co_return result<void>::err(MakeError(ErrorCode::Overloaded,
-                                                      "shutdown request already has a waiter"));
+            return result<void>::err(MakeError(ErrorCode::Overloaded,
+                                               "shutdown request already has a waiter"));
         if (m_shutdown_req.load(std::memory_order_acquire))
-            bbt_co_return result<void>::ok();
+            return result<void>::ok();
         m_shutdown_waiter = waiter;
     }
     const auto status = waiter->WaitWithCallback(wait, [this, waiter] {
@@ -733,13 +733,13 @@ bbt_co_async(result<void>) CoApp::CoWaitShutdownRequest(
         m_shutdown_waiter.reset();
     }
     if (status == bbt::coroutine::WaitStatus::Completed)
-        bbt_co_return result<void>::ok();
+        return result<void>::ok();
     if (status == bbt::coroutine::WaitStatus::TimedOut)
-        bbt_co_return result<void>::err(MakeError(ErrorCode::TimedOut, "shutdown request timed out"));
+        return result<void>::err(MakeError(ErrorCode::TimedOut, "shutdown request timed out"));
     if (status == bbt::coroutine::WaitStatus::Cancelled)
-        bbt_co_return result<void>::err(MakeError(ErrorCode::Cancelled, "shutdown request cancelled"));
-    bbt_co_return result<void>::err(MakeError(ErrorCode::RuntimeUnavailable,
-                                              "shutdown request wait unavailable"));
+        return result<void>::err(MakeError(ErrorCode::Cancelled, "shutdown request cancelled"));
+    return result<void>::err(MakeError(ErrorCode::RuntimeUnavailable,
+                                       "shutdown request wait unavailable"));
 }
 
 namespace {
@@ -2075,24 +2075,24 @@ result<void> CoApp::_UnbindComponentImpl(
     return result<void>::ok();
 }
 
-bbt_co_async(result<void>) CoApp::CoBindObject(const ObjectHandle& subject,
-                                               const ObjectHandle& target) {
+bbt_co_async result<void> CoApp::CoBindObject(const ObjectHandle& subject,
+                                              const ObjectHandle& target) {
     if (auto ctx = _CheckCoContext(); !ctx)
-        bbt_co_return result<void>::err(std::move(ctx.error()));
+        return result<void>::err(std::move(ctx.error()));
     (void)subject;
     (void)target;
-    bbt_co_return result<void>::err(MakeError(ErrorCode::UnsupportedRoute,
-                                              "BindObject: non-owning relationship edges are not supported"));
+    return result<void>::err(MakeError(ErrorCode::UnsupportedRoute,
+                                       "BindObject: non-owning relationship edges are not supported"));
 }
 
-bbt_co_async(result<void>) CoApp::CoUnbindObject(const ObjectHandle& subject,
-                                                 const ObjectHandle& target) {
+bbt_co_async result<void> CoApp::CoUnbindObject(const ObjectHandle& subject,
+                                                const ObjectHandle& target) {
     if (auto ctx = _CheckCoContext(); !ctx)
-        bbt_co_return result<void>::err(std::move(ctx.error()));
+        return result<void>::err(std::move(ctx.error()));
     (void)subject;
     (void)target;
-    bbt_co_return result<void>::err(MakeError(ErrorCode::UnsupportedRoute,
-                                              "UnbindObject: non-owning relationship edges are not supported"));
+    return result<void>::err(MakeError(ErrorCode::UnsupportedRoute,
+                                       "UnbindObject: non-owning relationship edges are not supported"));
 }
 
 result<void> CoApp::_RunNetworkTask(std::function<result<void>()> task,

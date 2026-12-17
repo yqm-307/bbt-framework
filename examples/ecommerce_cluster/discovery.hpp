@@ -75,14 +75,14 @@ public:
     /**
      * 自注册（受管协程上下文）：成功后记住 instance id 供 DeregisterSelf 使用。
      */
-    bbt_co_async(bbt::infra::result<void>) RegisterSelf(
+    bbt_co_async bbt::infra::result<void> RegisterSelf(
         std::string service, std::string instance_id, std::string address,
         std::uint16_t port);
 
     /**
      * 注销本进程的登记（受管协程上下文，幂等）。
      */
-    bbt_co_async(bbt::infra::result<void>) DeregisterSelf();
+    bbt_co_async bbt::infra::result<void> DeregisterSelf();
 
     void Close() noexcept;
     bool IsClosed() const noexcept;
@@ -117,7 +117,7 @@ private:
                              std::shared_ptr<bbt::framework::DynamicRouteTable> table);
 
     bbt::infra::result<void> _StartEngine();
-    bbt_co_async(void) _WatchLoop(std::size_t watch_index);
+    bbt_co_async void _WatchLoop(std::size_t watch_index);
     void _SetLastError(std::string message);
     void _SleepWhileActive(std::chrono::milliseconds budget);
 

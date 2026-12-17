@@ -71,20 +71,20 @@ public:
     /**
      * @brief 已启动时在协程中用 bbt_co_await 执行 Redis 命令，客户端错误原样返回。
      */
-    bbt_co_async(bbt::infra::result<void>) Connect(
+    bbt_co_async bbt::infra::result<void> Connect(
         const bbt::infra::CallOptions& options);
-    bbt_co_async(bbt::infra::result<void>) Ping(
+    bbt_co_async bbt::infra::result<void> Ping(
         const bbt::infra::CallOptions& options);
-    bbt_co_async(bbt::infra::result<std::optional<std::string>>) Get(
+    bbt_co_async bbt::infra::result<std::optional<std::string>> Get(
         std::string_view key,
         const bbt::infra::CallOptions& options);
-    bbt_co_async(bbt::infra::result<void>) Set(
+    bbt_co_async bbt::infra::result<void> Set(
         std::string_view key, std::string_view value,
         const bbt::infra::CallOptions& options);
-    bbt_co_async(bbt::infra::result<bool>) Exists(
+    bbt_co_async bbt::infra::result<bool> Exists(
         std::string_view key,
         const bbt::infra::CallOptions& options);
-    bbt_co_async(bbt::infra::result<std::uint64_t>) Delete(
+    bbt_co_async bbt::infra::result<std::uint64_t> Delete(
         std::vector<std::string> keys,
         const bbt::infra::CallOptions& options);
 

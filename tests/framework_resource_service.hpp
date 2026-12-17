@@ -1,11 +1,12 @@
 #pragma once
+
 /**
  * 联合 live 验收的业务 Service——只依赖 framework/infra/coroutine **公开头**。
  *
  * 本头与其实现 framework_resource_service.cc 构成独立编译单元，用于提供
  * 「干净消费者 Service 只 include framework/infra 公共头即可经声明式绑定
  * + Borrow 使用资源」的真实编译证据：实现 .cc 只 include 公开头 + stdlib，
- * 编译产生的 include 闭包中不得出现 bbt/framework/internal/* 或任何第三方
+ * 编译产生的 include 闭包中不得出现框架内部头或任何第三方
  * driver（hiredis/mongocxx/bsoncxx）。测试宿主（真实 HTTP 装配、线桥编码）
  * 在 Test_framework_resource_combined.cc 中另持 internal；二者分属不同 TU，
  * 不得以「同一 TU 先 include 公共头」替代隔离证据。
@@ -15,7 +16,6 @@
  * 展开）与 CurrentRequestContext() 读请求上下文；不接触连接/线程/连接池，
  * 也不持有全局测试状态。
  */
-
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -29,14 +29,10 @@
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 
-#include <bbt/infra/mongo/CoMongoColl.hpp>
-#include <bbt/infra/mongo/CoMongoDb.hpp>
-#include <bbt/infra/mongo/MongoTypes.hpp>
 #include <bbt/infra/NetworkTypes.hpp>
 
 /**
- * 新 mongo owner/句柄入口：框架侧资源适配器（owner Close 是同步物理收口，
- * 句柄 Close 只封该集合接纳；公开头不泄漏 mongocxx/bsoncxx）。
+ * 框架资源管理 Mongo 客户端和集合；公开头不泄漏 mongocxx/bsoncxx。
  */
 #include <bbt/framework/MongoDbResource.hpp>
 

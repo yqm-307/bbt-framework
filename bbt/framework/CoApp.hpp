@@ -93,7 +93,7 @@ public:
      *         App 已 Running 时成功安装后继续 OnStart，失败组件进入 Failed。
      */
     template <class C>
-    bbt_co_async(result<void>) CoInstallComponent(
+    bbt_co_async result<void> CoInstallComponent(
         std::string name, typename C::Options options,
         const ComponentOptions& placement = {},
         const LifecycleOptions& life = {});
@@ -109,7 +109,7 @@ public:
      *         再次调用推进；OnStop 失败同样保留 owner 记 UninstallIncomplete。
      */
     template <class C>
-    bbt_co_async(result<void>) CoUninstallComponent(
+    bbt_co_async result<void> CoUninstallComponent(
         std::string_view name, const ComponentOptions& placement = {},
         const LifecycleOptions& life = {});
     /**
@@ -124,7 +124,7 @@ public:
      *         App 已 Running 时成功后继续 OnStart，失败服务进入 Failed。
      */
     template <class S>
-    bbt_co_async(result<void>) CoInstallService(ServiceOptions options = {});
+    bbt_co_async result<void> CoInstallService(ServiceOptions options = {});
     /**
      * @brief 卸载服务。
      * @tparam S 服务类型（以 kServiceName 定位）。
@@ -134,7 +134,7 @@ public:
      *         任一收口步超时/失败保留 owner 记 UninstallIncomplete。
      */
     template <class S>
-    bbt_co_async(result<void>) CoUninstallService(const LifecycleOptions& life = {});
+    bbt_co_async result<void> CoUninstallService(const LifecycleOptions& life = {});
     /**
      * @brief 登记 Actor 类型（不创建实例）。
      * @tparam A Actor 类型，必须继承 CoActor 并声明非空 kActorType。
@@ -143,18 +143,18 @@ public:
      *         选项无效、类型重复或缺 kActorType 返回 InvalidArgument。
      */
     template <class A>
-    bbt_co_async(result<void>) CoRegisterActorType(ActorOptions options = {});
+    bbt_co_async result<void> CoRegisterActorType(ActorOptions options = {});
 
     /** @brief CoRegisterActorType 的兼容入口。 */
     template <class A>
-    bbt_co_async(result<void>) CoInstallActor(ActorOptions options = {});
+    bbt_co_async result<void> CoInstallActor(ActorOptions options = {});
     /**
      * @brief 卸载 Actor 类型。
      * @tparam A Actor 类型。
      * @return 成功 ok；类型未注册 NotFound；仍有存活实例 Overloaded。
      */
     template <class A>
-    bbt_co_async(result<void>) CoUninstallActor(const LifecycleOptions& life = {});
+    bbt_co_async result<void> CoUninstallActor(const LifecycleOptions& life = {});
 
     /**
      * @brief 按服务名查非拥有句柄。
@@ -196,7 +196,7 @@ public:
      *         通知抛异常只记 LifecycleFailure，绑定结果保持不变。
      */
     template <class C>
-    bbt_co_async(result<ComponentHandle<C>>) CoBindComponent(
+    bbt_co_async result<ComponentHandle<C>> CoBindComponent(
         const ObjectHandle& subject, std::string_view name,
         const ComponentOptions& placement = {},
         const LifecycleOptions& life = {});
@@ -205,7 +205,7 @@ public:
      * @return 新绑定的快照；验证失败时保留原关系。
      */
     template <class C>
-    bbt_co_async(result<ComponentHandle<C>>) CoRebindComponent(
+    bbt_co_async result<ComponentHandle<C>> CoRebindComponent(
         const ObjectHandle& subject, std::string_view slot, std::string_view target_name,
         const ComponentOptions& placement = {});
     /**
@@ -213,7 +213,7 @@ public:
      * placement 匹配当前目标归属。已取得的 Borrow 可继续使用原资源。
      */
     template <class C>
-    bbt_co_async(result<void>) CoUnbindComponent(
+    bbt_co_async result<void> CoUnbindComponent(
         const ObjectHandle& subject, std::string_view slot,
         const ComponentOptions& placement = {});
     /**
@@ -221,21 +221,21 @@ public:
      * 超时保留该代以供四参数入口重试。普通 shared_ptr 不参与排空。
      */
     template <class C>
-    bbt_co_async(result<void>) CoUnbindComponent(
+    bbt_co_async result<void> CoUnbindComponent(
         const ObjectHandle& subject, std::string_view slot,
         const ComponentOptions& placement, const LifecycleOptions& life);
     /**
      * @brief 非拥有关系边（本切片未实现）。
      * @return 恒 UnsupportedRoute。
      */
-    bbt_co_async(result<void>) CoBindObject(const ObjectHandle& subject,
-                                            const ObjectHandle& target);
+    bbt_co_async result<void> CoBindObject(const ObjectHandle& subject,
+                                           const ObjectHandle& target);
     /**
      * @brief 解绑非拥有关系边（本切片未实现）。
      * @return 恒 UnsupportedRoute。
      */
-    bbt_co_async(result<void>) CoUnbindObject(const ObjectHandle& subject,
-                                              const ObjectHandle& target);
+    bbt_co_async result<void> CoUnbindObject(const ObjectHandle& subject,
+                                             const ObjectHandle& target);
 
     /**
      * @brief 订阅 target 的状态事件。
@@ -245,16 +245,16 @@ public:
      *        Revoke 后不再新派发，已派发的在途回调由 callback lease 排空）。
      * @return 成功 ObserverToken（析构即 Revoke）；额度满/对象失效返回错误。
      */
-    bbt_co_async(result<ObserverToken>) CoObserve(const ObjectHandle& observer,
-                                                  const ObjectHandle& target,
-                                                  ObjectObserver callback);
+    bbt_co_async result<ObserverToken> CoObserve(const ObjectHandle& observer,
+                                                 const ObjectHandle& target,
+                                                 ObjectObserver callback);
 
     /**
      * @brief 本 App 在 Registry 中的非拥有句柄。
      */
     ObjectHandle Handle() const;
 
-    bbt_co_async(result<void>) CoWaitShutdownRequest(
+    bbt_co_async result<void> CoWaitShutdownRequest(
         const bbt::coroutine::WaitOptions& wait = {});
 
     /**
@@ -300,15 +300,15 @@ public:
      *      本 App hook 执行中的协程再调同对象生命周期入口同样
      *      InvalidContext（自等待）。
      */
-    bbt_co_async(result<void>) CoStart(const LifecycleOptions& life = {});
+    bbt_co_async result<void> CoStart(const LifecycleOptions& life = {});
     /**
      * @brief 受管协程暂停入口（语义同 Pause；上下文约束同 CoStart）。
      */
-    bbt_co_async(result<void>) CoPause(const LifecycleOptions& life = {});
+    bbt_co_async result<void> CoPause(const LifecycleOptions& life = {});
     /**
      * @brief 受管协程恢复入口（语义同 Resume；上下文约束同 CoStart）。
      */
-    bbt_co_async(result<void>) CoResume(const LifecycleOptions& life = {});
+    bbt_co_async result<void> CoResume(const LifecycleOptions& life = {});
     /**
      * @brief 停止接收请求并等待在途请求结束，再依次清理服务、Actor、局部组件和应用级组件。
      * 服务按逆序停止，组件按依赖的逆序停止；先等待对象的借用归还，再调用停止回调。
@@ -317,7 +317,7 @@ public:
      * 返回 ok 后仍须检查 State()：Stopped 表示清理完成；网络未排空或仍有对象待清理时为 StopIncomplete，可用新期限重试。
      * 可通过 PendingCleanup 和 LifecycleFailures 查看原因。
      */
-    bbt_co_async(result<void>) CoStop(const LifecycleOptions& life = {});
+    bbt_co_async result<void> CoStop(const LifecycleOptions& life = {});
     /**
      * @brief 外部线程请求关闭（幂等、noexcept；唤醒 shutdown 等待，不执行 Stop）。
      */
