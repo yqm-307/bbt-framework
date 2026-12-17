@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-02",
+  "commit": "369a25c2e6658e0257c2bf86adfac68217e2c981",
+  "base": "cc19a1ec622845de9bfe08822911cd0031321f26",
+  "result": "pass",
+  "reviewer": "独立 reviewer 与 QA（mongo-pr-ready/review、verify）",
+  "summary": "独立审查与最终验证覆盖 framework Mongo consumer 迁移、WriteResult 映射、close timeout retry 生命周期、旧符号清理、focused build/live 测试，未发现本次迁移改动的 PR 阻塞问题。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "独立审查确认 framework adapter 保留结果语义、close owner 可重试物理释放、focused targets 和 live tests 通过。",
+      "evidence": {
+        "reviewer": "独立 reviewer 与 QA（mongo-pr-ready/review、verify）",
+        "scope": "bbt-framework cc19a1ec622845de9bfe08822911cd0031321f26..369a25c2e6658e0257c2bf86adfac68217e2c981；覆盖 bbt/framework/MongoDbResource、tests、dual/ecommerce Mongo consumers、CMake、旧符号搜索和 framework focused CTest"
+      }
+    }
+  ]
+}

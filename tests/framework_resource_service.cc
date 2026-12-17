@@ -18,7 +18,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 /**
- * ── BSON 裸字节编解码（MongoDocument 是 owning bytes；只处理本业务用到的
+ * ── BSON 裸字节编解码（Document 是 owning bytes；只处理本业务用到的
  * 最小元素：string 与 int32，含一层 $set 嵌入文档）──
  */
 void PutI32(std::vector<std::uint8_t>& b, std::int32_t v) {
@@ -58,8 +58,8 @@ struct BsonBuilder {
         const auto d = sub.Finish();
         m_body.insert(m_body.end(), d.bytes.begin(), d.bytes.end());
     }
-    inf::mongo::MongoDocument Finish() const {
-        inf::mongo::MongoDocument d;
+    inf::mongo::Document Finish() const {
+        inf::mongo::Document d;
         PutI32(d.bytes, static_cast<std::int32_t>(m_body.size() + 5));
         d.bytes.insert(d.bytes.end(), m_body.begin(), m_body.end());
         d.bytes.push_back(0x00);
@@ -67,18 +67,18 @@ struct BsonBuilder {
     }
 };
 
-inf::mongo::MongoDocument DocId(std::string_view id) {
+inf::mongo::Document DocId(std::string_view id) {
     BsonBuilder b;
     b.Str("_id", id);
     return b.Finish();
 }
-inf::mongo::MongoDocument DocIdV(std::string_view id, std::string_view v) {
+inf::mongo::Document DocIdV(std::string_view id, std::string_view v) {
     BsonBuilder b;
     b.Str("_id", id);
     b.Str("v", v);
     return b.Finish();
 }
-inf::mongo::MongoDocument DocSetV(std::string_view v) {
+inf::mongo::Document DocSetV(std::string_view v) {
     BsonBuilder inner;
     inner.Str("v", v);
     BsonBuilder b;
@@ -90,7 +90,7 @@ inf::mongo::MongoDocument DocSetV(std::string_view v) {
  * 读取顶层 string 字段（本业务只写入 string/int32；其他类型不出现）。
  */
 std::optional<std::string> ReadStrField(
-    const inf::mongo::MongoDocument& d, std::string_view key) {
+    const inf::mongo::Document& d, std::string_view key) {
     const auto& b = d.bytes;
     if (b.size() < 5)
         return std::nullopt;
@@ -240,6 +240,9 @@ fw::CoRpcResp KvSvc::Update(fw::CoRpcReq req) {
     auto u = bbt_co_await docs_r.value().Get().UpdateOne(DocId(id), DocSetV(v), o);
     if (!u)
         return fw::CoRpcResp::Error(u.error());
+    const auto& matched = u.value().matched_count;
+    if (!matched)
+        return fw::CoRpcResp::Error(fw::MakeError(fw::ErrorCode::OutcomeUnknown, "mongo update count unavailable"));
     /**
      * 失效
      */
@@ -252,7 +255,7 @@ fw::CoRpcResp KvSvc::Update(fw::CoRpcReq req) {
     auto w = bbt_co_await cache_r.value().Get().Set(key, v, o);
     if (!w)
         return fw::CoRpcResp::Error(w.error());
-    return _Reply(static_cast<std::int32_t>(u.value().matched), v);
+    return _Reply(static_cast<std::int32_t>(*matched), v);
 }
 
 fw::CoRpcResp KvSvc::Exists(fw::CoRpcReq req) {

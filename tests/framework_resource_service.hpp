@@ -29,8 +29,8 @@
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 
-#include <bbt/infra/mongo/CoMongoColl.hpp>
-#include <bbt/infra/mongo/CoMongoDb.hpp>
+#include <bbt/infra/mongo/Collection.hpp>
+#include <bbt/infra/mongo/MongoClient.hpp>
 #include <bbt/infra/mongo/MongoTypes.hpp>
 #include <bbt/infra/NetworkTypes.hpp>
 
