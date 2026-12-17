@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-17",
+  "commit": "cfbedcf8952a2b532cbc29a45c1c5dcb9ee17099",
+  "base": "5bf5b77309b5949c52acbbd23fff02bbd3638065",
+  "result": "pass",
+  "reviewer": "reviewer (GPT-6.3 Astra)",
+  "summary": "仅升级 bbtools-pub c5345ce → 8fb648c，递归指针与上游主干一致，无阻断项。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "独立核对审查规则入口迁移、lint 配置与 hooks 调用兼容性，检查器退出 0，存在部分覆盖告警。",
+      "evidence": {
+        "reviewer": "reviewer (GPT-6.3 Astra)",
+        "scope": "5bf5b77309b5949c52acbbd23fff02bbd3638065..cfbedcf8952a2b532cbc29a45c1c5dcb9ee17099: third-party/bbtools-pub"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": []
+  }
+}
