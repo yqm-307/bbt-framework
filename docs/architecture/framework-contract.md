@@ -370,7 +370,7 @@ framework 适配器对 Request 的业务映射也只有一份：Service target �
 
 ## 7. AppNetwork 与已验收 infra 的逐项映射
 
-AppNetwork 为私有装配类：一个共享 Engine、一个共享 CoRpcClient，以及注入此 CoRpcClient 的 CoRpcServer；业务不获取它的强指针。默认每个 `(remote opaque identity, profile, security context)` 一个双向 link。System 只由 infra 生成控制帧；普通健康检查/Monitor RPC 仍为 Service traffic，不借 System 绕额度。
+AppNetwork 为私有装配类：原生宿主只持有共享 Engine、监听/拨号接缝与控制状态；共享 `CoRpcClient` 与注入该 owner 的 `CoRpcServer` 均作为 `CoRuntimeOnly` 协议对象由独立受管协程 owner（`RpcProtocolOwner.cc`）在栈上创建、封口并释放，出站调用经非拥有 `rpc::RpcInvoker` 在受管协程内转发，宿主与业务均不持有协议对象强指针。`RequestScope` 同样为 `CoRuntimeOnly`，仅按当前受管协程 ID 绑定请求上下文，不再支持原生线程回落；原生线程调用 `CurrentRequestContext()` 返回 `InvalidContext`。默认每个 `(remote opaque identity, profile, security context)` 一个双向 link。System 只由 infra 生成控制帧；普通健康检查/Monitor RPC 仍为 Service traffic，不借 System 绕额度。
 
 ```cpp
 class AppSession { // AppNetwork 发出的非拥有值句柄，不能业务构造

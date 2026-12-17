@@ -341,7 +341,7 @@ struct Fixture {
         client_runtime = runtime;
         BOOST_REQUIRE(client_runtime->Create());
         BOOST_REQUIRE(client_runtime->Start());
-        BOOST_REQUIRE(client_runtime->rpc_client() != nullptr);
+        BOOST_REQUIRE(client_runtime->has_rpc_client());
         egress = std::make_shared<fw::RpcEgress>(client_runtime);
     }
 
@@ -409,7 +409,7 @@ struct Fixture {
     }
 };
 
-} // namespace
+}
 
 BOOST_AUTO_TEST_CASE(ordered_ingress_loopback_replays_and_rejects_conflicts) {
     std::atomic<int> hits{0};

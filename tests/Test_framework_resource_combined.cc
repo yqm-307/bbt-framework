@@ -499,7 +499,7 @@ CombinedBox StartCombined(std::chrono::milliseconds incoming_timeout,
     box.client_rt = crt;
     BOOST_REQUIRE(box.client_rt->Create());
     BOOST_REQUIRE(box.client_rt->Start());
-    BOOST_REQUIRE(box.client_rt->rpc_client() != nullptr);
+    BOOST_REQUIRE(box.client_rt->has_rpc_client());
     box.client = std::make_shared<fw::RpcEgress>(box.client_rt);
     return box;
 }
@@ -1311,4 +1311,4 @@ BOOST_AUTO_TEST_CASE(combined_backend_inflight_deadline) {
 }
 
 BOOST_AUTO_TEST_SUITE_END()
-} // namespace
+}

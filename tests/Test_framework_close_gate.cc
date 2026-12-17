@@ -99,6 +99,21 @@ struct ExposesHttpClient<T, std::void_t<decltype(std::declval<T&>().http_client(
 
 static_assert(!ExposesHttpClient<fw::InfraHttpHost>::value);
 
+template <typename T, typename = void>
+struct ExposesRpcServer : std::false_type {};
+
+template <typename T>
+struct ExposesRpcServer<T, std::void_t<decltype(std::declval<T&>().rpc_server())>> : std::true_type {};
+
+template <typename T, typename = void>
+struct ExposesRpcClient : std::false_type {};
+
+template <typename T>
+struct ExposesRpcClient<T, std::void_t<decltype(std::declval<T&>().rpc_client())>> : std::true_type {};
+
+static_assert(!ExposesRpcServer<fw::InfraHttpHost>::value);
+static_assert(!ExposesRpcClient<fw::InfraHttpHost>::value);
+
 /**
  * 一次性放行门（std cv 语义，非 sleep 凑时序）。
  */
@@ -248,7 +263,7 @@ struct CallerRuntime {
             Limits(), inf::ListenAddress{"127.0.0.1", 0}, std::move(identity));
         BOOST_REQUIRE(rt->Create());
         BOOST_REQUIRE(rt->Start());
-        BOOST_REQUIRE(rt->rpc_client() != nullptr);
+        BOOST_REQUIRE(rt->has_rpc_client());
         egress = std::make_shared<fw::RpcEgress>(rt);
     }
     void Stop() {
@@ -396,7 +411,7 @@ struct PauseState {
     std::atomic<bool> returned{false};
 };
 
-} // namespace
+}
 
 BOOST_AUTO_TEST_SUITE(framework_rpc_close_gate)
 
@@ -439,7 +454,7 @@ BOOST_AUTO_TEST_CASE(stop_accepting_closes_gate_rejects_late_entrant) {
     BOOST_REQUIRE(host->Start());
     const auto endpoint = host->bound_endpoint();
     BOOST_REQUIRE(!endpoint.empty());
-    BOOST_REQUIRE(host->rpc_server() != nullptr);
+    BOOST_REQUIRE(host->has_rpc_server());
 
     CallerRuntime caller;
     caller.Start("close-gate-caller");
@@ -560,11 +575,8 @@ BOOST_AUTO_TEST_CASE(direct_close_publishes_terminal_state) {
         BOOST_CHECK(drained.error().code == fw::ErrorCode::Unavailable);
         BOOST_CHECK_EQUAL(drained.error().message, "owner abort");
     }
-    /**
-     * owner 已释放
-     */
-    BOOST_CHECK(host.rpc_server() == nullptr);
-    BOOST_CHECK(host.rpc_client() == nullptr);
+    BOOST_CHECK(!host.has_rpc_server());
+    BOOST_CHECK(!host.has_rpc_client());
     /**
      * handler 从未被触达
      */
@@ -780,16 +792,9 @@ BOOST_AUTO_TEST_CASE(loopback_http_handler_exception_drains_inflight) {
 }
 
 /**
- * T6（关闭收口责任移交回归）：迟到 handler/callback 排空收口责任由
- * WaitHandlersDone 承担（业务 inflight 归零 → CoRpcServer::Shutdown 同步封口），
- * 不再由 Close 的 5s 兜底掩盖。真实判别链（全部经同一真实 V2 loopback，无 mock）：
- * 1) 已 Start 宿主上发起真实 CALL，handler 挂起（inflight>0）；
- * 2) StopAccepting → WaitHandlersDone(有界期限) 必须返回 TimedOut——此时
- * 尚未封口，CoRpcServer 不得已 IsClosed；
- * 3) 放行 handler → WaitHandlersDone(Deadline::max) 续等必须成功完成
- * （inflight 归零 → CoRpcServer::Shutdown 同步封口）；
- * 4) IsClosed() 为 true 证明封口已执行；随后宿主 Close() 释放
- * owner（rpc_server() 置空）且 close_error() 为空。
+ * T6：真实 V2 loopback 的 handler 挂起时，WaitHandlersDone 超时且 RPC Server
+ * 不得提前封口。放行后续等，RPC owner 封口 Server；Close + FinalizeNative
+ * 等到 RPC owner 释放和 Engine 回收。
  */
 BOOST_AUTO_TEST_CASE(late_handler_waitstopped_failure_then_recover) {
     if (!g_scheduler->IsInitialized()) {
@@ -824,7 +829,7 @@ BOOST_AUTO_TEST_CASE(late_handler_waitstopped_failure_then_recover) {
     BOOST_REQUIRE(host->Create());
     BOOST_REQUIRE(host->Start());
     BOOST_REQUIRE(host->bound_address().has_value());
-    BOOST_REQUIRE(host->rpc_server() != nullptr);
+    BOOST_REQUIRE(host->has_rpc_server());
 
     CallerRuntime caller;
     caller.Start("close-gate-late-caller");
@@ -857,14 +862,11 @@ BOOST_AUTO_TEST_CASE(late_handler_waitstopped_failure_then_recover) {
     BOOST_CHECK_MESSAGE(!r1, "drain must fail while handler in-flight");
     if (!r1)
         BOOST_CHECK(r1.error().code == fw::ErrorCode::TimedOut);
-    BOOST_REQUIRE(host->rpc_server() != nullptr);
-    /**
-     * 未提前逻辑封口
-     */
-    BOOST_CHECK(!host->rpc_server()->IsClosed());
+    BOOST_REQUIRE(host->has_rpc_server());
+    BOOST_CHECK(!host->rpc_server_closed());
 
     /**
-     * 放行 → Deadline::max 续等：inflight 归零 → Shutdown 封口。
+     * 放行 → Deadline::max 续等：inflight 归零后由 RPC owner 封口 Server。
      */
     st->handler_gate.Open();
     BOOST_REQUIRE(st->done.WaitFor(5s));
@@ -872,11 +874,9 @@ BOOST_AUTO_TEST_CASE(late_handler_waitstopped_failure_then_recover) {
     BOOST_CHECK_MESSAGE(
         r2, "Deadline::max retry must complete full server drain+stop chain");
 
-    /**
-     * 收口凭据：CoRpcServer 已逻辑关闭（IsClosed）。
-     */
-    BOOST_REQUIRE(host->rpc_server() != nullptr);
-    BOOST_CHECK(host->rpc_server()->IsClosed());
+    BOOST_REQUIRE(host->has_rpc_server());
+    BOOST_CHECK(host->rpc_server_closed());
+    BOOST_CHECK(!host->rpc_owner_released());
 
     /**
      * Close 封口；FinalizeNative 等 Engine 停止并释放 owner。
@@ -884,10 +884,9 @@ BOOST_AUTO_TEST_CASE(late_handler_waitstopped_failure_then_recover) {
     host->Close();
     BOOST_REQUIRE(host->FinalizeNative(Clock::now() + 2s));
     BOOST_CHECK(!host->close_error().has_value());
-    /**
-     * owner 已释放
-     */
-    BOOST_CHECK(host->rpc_server() == nullptr);
+    BOOST_CHECK(host->rpc_owner_released());
+    BOOST_CHECK(!host->has_rpc_server());
+    BOOST_CHECK(!host->has_rpc_client());
 
     caller.Stop();
 }
@@ -925,7 +924,9 @@ BOOST_AUTO_TEST_CASE(direct_close_on_started_host_releases_owners) {
     host->Close();
     BOOST_REQUIRE(host->FinalizeNative(Clock::now() + 2s));
     BOOST_CHECK(!host->close_error().has_value());
-    BOOST_CHECK(host->rpc_server() == nullptr);
+    BOOST_CHECK(host->rpc_owner_released());
+    BOOST_CHECK(!host->has_rpc_server());
+    BOOST_CHECK(!host->has_rpc_client());
     /**
      * 幂等重入安全（不重复 join/get）。
      */
@@ -1165,6 +1166,106 @@ BOOST_AUTO_TEST_CASE(lifecycle_close_during_retry_skips_redrain) {
         BOOST_CHECK(host->wait_calls.load() == 1);
         BOOST_CHECK(app->PendingCleanup().empty());
     });
+}
+
+/**
+ * T11：在途出站 RpcCall 挂起期间宿主 Close，后续出站调用被立即拒绝；
+ * 仅当在途出站调用结束并归还出站槽位后，RPC owner 才释放并允许 FinalizeNative 回收。
+ */
+BOOST_AUTO_TEST_CASE(close_seals_egress_and_drains_inflight_outbound_before_owner_release) {
+    if (!g_scheduler->IsInitialized()) {
+        g_bbt_coroutine_config->m_cfg_static_thread_num = 6;
+        g_bbt_coroutine_config->m_cfg_stack_size = 64 * 1024;
+        g_scheduler->Start();
+    }
+    BOOST_REQUIRE(g_scheduler->IsInitialized());
+
+    auto st = std::make_shared<PauseState>();
+    auto server_host = std::make_shared<fw::InfraHttpHost>(
+        Limits(), inf::ListenAddress{"127.0.0.1", 0}, "close-gate-outbound-server");
+    server_host->InstallRpcHandler(
+        [st](const inf::rpc::Request& request,
+             const std::function<void()>& dispatched)
+            -> fw::result<inf::rpc::Response> {
+            dispatched();
+            st->calls.fetch_add(1);
+            st->entered.Down();
+            st->gate.Wait(Clock::now() + 10s);
+            st->returned.store(true);
+            return fw::result<inf::rpc::Response>::ok(
+                inf::rpc::Response::FromRequest(request));
+        });
+    BOOST_REQUIRE(server_host->Create());
+    BOOST_REQUIRE(server_host->Start());
+    const auto endpoint = server_host->bound_endpoint();
+    BOOST_REQUIRE(!endpoint.empty());
+
+    auto client_host = std::make_shared<fw::InfraHttpHost>(
+        Limits(), inf::ListenAddress{"127.0.0.1", 0}, "close-gate-outbound-client");
+    BOOST_REQUIRE(client_host->Create());
+    BOOST_REQUIRE(client_host->Start());
+    BOOST_REQUIRE(client_host->has_rpc_client());
+
+    auto inflight_done = std::make_shared<std::promise<fw::result<inf::rpc::Response>>>();
+    auto inflight_future = inflight_done->get_future();
+    auto outbound_returned_before_owner_release = std::make_shared<std::atomic<bool>>(false);
+    auto outbound_settled = std::make_shared<std::atomic<bool>>(false);
+    bool submitted = false;
+    bbtco_noexcept(&submitted) [client_host, endpoint, inflight_done, outbound_returned_before_owner_release, outbound_settled]() {
+        inf::rpc::Request req("svc", "Hold");
+        req.SetRequestId("outbound-drain-1")
+            .SetReply(inf::rpc::ReplyMode::Required)
+            .SetTraffic(inf::rpc::TrafficClass::Service)
+            .SetRequestSchema("req")
+            .SetResponseSchema("resp");
+        inf::CallOptions opts;
+        opts.deadline = Clock::now() + 5s;
+        auto res = bbt_co_await client_host->RpcCall("tcp://" + endpoint, req, opts);
+        outbound_returned_before_owner_release->store(!client_host->rpc_owner_released(), std::memory_order_release);
+        outbound_settled->store(true, std::memory_order_release);
+        inflight_done->set_value(std::move(res));
+    };
+    BOOST_REQUIRE(submitted);
+    BOOST_REQUIRE(st->entered.WaitFor(3s));
+    BOOST_CHECK(!outbound_settled->load(std::memory_order_acquire));
+    BOOST_CHECK(!client_host->rpc_owner_released());
+
+    client_host->Close();
+
+    auto rejected_done = std::make_shared<std::promise<fw::result<inf::rpc::Response>>>();
+    auto rejected_future = rejected_done->get_future();
+    bool rejected_submitted = false;
+    bbtco_noexcept(&rejected_submitted) [client_host, endpoint, rejected_done]() {
+        inf::rpc::Request req("svc", "AfterClose");
+        req.SetRequestId("outbound-drain-2")
+            .SetReply(inf::rpc::ReplyMode::Required)
+            .SetTraffic(inf::rpc::TrafficClass::Service)
+            .SetRequestSchema("req")
+            .SetResponseSchema("resp");
+        inf::CallOptions opts;
+        opts.deadline = Clock::now() + 2s;
+        auto res = bbt_co_await client_host->RpcCall("tcp://" + endpoint, req, opts);
+        rejected_done->set_value(std::move(res));
+    };
+    BOOST_REQUIRE(rejected_submitted);
+    BOOST_REQUIRE(rejected_future.wait_for(2s) == std::future_status::ready);
+    const auto rejected = rejected_future.get();
+    BOOST_REQUIRE(!rejected);
+    BOOST_CHECK(rejected.error().code == fw::ErrorCode::RuntimeUnavailable);
+
+    BOOST_REQUIRE(client_host->FinalizeNative(Clock::now() + 3s));
+    BOOST_CHECK(client_host->rpc_owner_released());
+    BOOST_CHECK(!client_host->has_rpc_client());
+    BOOST_REQUIRE(inflight_future.wait_for(2s) == std::future_status::ready);
+    const auto inflight_res = inflight_future.get();
+    BOOST_CHECK(!inflight_res);
+    BOOST_CHECK(outbound_settled->load(std::memory_order_acquire));
+    BOOST_CHECK(outbound_returned_before_owner_release->load(std::memory_order_acquire));
+
+    st->gate.Open();
+    server_host->Close();
+    BOOST_REQUIRE(server_host->FinalizeNative(Clock::now() + 3s));
+    BOOST_CHECK(server_host->rpc_owner_released());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

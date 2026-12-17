@@ -927,7 +927,7 @@ void LaunchApp(AppBox& box) {
     BOOST_REQUIRE(box.App()->State() == fw::AppState::Running);
     BOOST_REQUIRE(box.egress_rt->Create());
     BOOST_REQUIRE(box.egress_rt->Start());
-    BOOST_REQUIRE_MESSAGE(box.egress_rt->rpc_client() != nullptr,
+    BOOST_REQUIRE_MESSAGE(box.egress_rt->has_rpc_client(),
                           "host rpc client unavailable");
 }
 
@@ -968,7 +968,7 @@ TestClient StartClient(inf::NetworkLimits limits) {
     c.rt = rt;
     BOOST_REQUIRE(c.rt->Create());
     BOOST_REQUIRE(c.rt->Start());
-    BOOST_REQUIRE(c.rt->rpc_client() != nullptr);
+    BOOST_REQUIRE(c.rt->has_rpc_client());
     c.egress = std::make_shared<fw::RpcEgress>(c.rt);
     return c;
 }
@@ -2017,7 +2017,7 @@ BOOST_AUTO_TEST_CASE(v2_inbound_reply_reserve_exact) {
         PrepareApp(std::chrono::milliseconds{30000}, std::chrono::milliseconds{5000},
                    /*routes*/ {}, [](fw::CoApp& app) { return bbt_co_await app.CoInstallService<BudgetSvc>(ConcurrentOpts()); }, [](AppBox& b) { InstallBudgetProbeHandler(b.host, b.app_slot); });
     LaunchApp(box);
-    BOOST_REQUIRE(box.host->rpc_server() != nullptr);
+    BOOST_REQUIRE(box.host->has_rpc_server());
     BOOST_CHECK(box.host->bound_address().has_value());
     auto tc = StartClient(Limits(std::chrono::milliseconds{30000}));
 
@@ -2100,7 +2100,7 @@ BOOST_AUTO_TEST_CASE(v2_inbound_reply_reserve_boundary) {
         PrepareApp(milliseconds{30000}, milliseconds{5000},
                    /*routes*/ {}, [](fw::CoApp& app) { return bbt_co_await app.CoInstallService<BudgetSvc>(ConcurrentOpts()); }, [](AppBox& b) { InstallBudgetProbeHandler(b.host, b.app_slot); });
     LaunchApp(box);
-    BOOST_REQUIRE(box.host->rpc_server() != nullptr);
+    BOOST_REQUIRE(box.host->has_rpc_server());
     auto tc = StartClient(Limits(milliseconds{30000}));
 
     /**
@@ -2479,7 +2479,7 @@ BOOST_AUTO_TEST_CASE(v2_multihop_budget_never_amplified) {
     /**
      * 正式 V2 入站
      */
-    BOOST_REQUIRE(box.host->rpc_server() != nullptr);
+    BOOST_REQUIRE(box.host->has_rpc_server());
     BOOST_REQUIRE(!box.endpoint.empty());
     /**
      * "self" → 本进程自身监听地址
@@ -2631,7 +2631,7 @@ BOOST_AUTO_TEST_CASE(v2_host_small_limits_start) {
      */
     BOOST_REQUIRE(host->bound_address().has_value());
     BOOST_CHECK(host->bound_address().value().port != 0);
-    BOOST_CHECK(host->rpc_server() != nullptr);
+    BOOST_CHECK(host->has_rpc_server());
 
     /**
      * 完整关闭序列；正常路径封口无失败事实。
@@ -2712,7 +2712,7 @@ BOOST_AUTO_TEST_CASE(v2_egress_body_limit_rejected_remote_untouched) {
         PrepareApp(std::chrono::milliseconds{30000}, std::chrono::milliseconds{5000},
                    /*routes*/ {}, [](fw::CoApp& app) { return bbt_co_await app.CoInstallService<BudgetSvc>(ConcurrentOpts()); }, [](AppBox& b) { InstallBudgetProbeHandler(b.host, b.app_slot); });
     LaunchApp(box);
-    BOOST_REQUIRE(box.host->rpc_server() != nullptr);
+    BOOST_REQUIRE(box.host->has_rpc_server());
 
     /**
      * 出站宿主：把 max_body_bytes 压到 V2 帧长下限（1024）。payload 本身超过
@@ -2754,4 +2754,4 @@ BOOST_AUTO_TEST_CASE(v2_egress_body_limit_rejected_remote_untouched) {
 
 BOOST_AUTO_TEST_SUITE_END()
 
-} // namespace
+}

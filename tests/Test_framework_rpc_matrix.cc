@@ -6,8 +6,8 @@
  *   `CoInstallService`/`CoInstallComponent` 装配，真实 InfraHttpHost 监听
  *   127.0.0.1:0，业务服务经公开 ProtoMethod 注册测试专用 Hold/Fast
  *   （只读 GetValue 语义，无写副作用）；
- * * 客户端：独立 `fw::InfraHttpHost`（互异 local_identity）的 `rpc_client()`
- *   owner，经公开 `RpcEgress::Call("tcp://<ep>", Request, CallOptions)` 走
+ * * 客户端：独立 `fw::InfraHttpHost`（互异 local_identity），通过
+ *   `RpcEgress::Call("tcp://<ep>", Request, CallOptions)` 走
  *   真实 TCP loopback 的 SessionFrame + Hello/HelloAck（非注入 rpc_send、
  *   非直接 dispatch、非私有身份）。
  * 未认证 principal 来自真实 transport（loopback 无认证 → 空串），测试不手造
@@ -610,7 +610,7 @@ struct ClientEnv {
             return false;
         if (auto s = rt->Start(); !s)
             return false;
-        if (!rt->rpc_client())
+        if (!rt->has_rpc_client())
             return false;
         egress = std::make_shared<fw::RpcEgress>(rt);
         return true;
@@ -705,7 +705,7 @@ int CodeOf(fw::ErrorCode c) {
     return static_cast<int>(c);
 }
 
-} // namespace
+}
 
 BOOST_AUTO_TEST_SUITE(framework_matrix_network)
 

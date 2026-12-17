@@ -41,9 +41,10 @@ struct RequestContext {
 };
 
 /**
- * @brief 读取当前请求的只读上下文。
- * @return 当前协程或线程没有绑定请求时返回 InvalidContext。
+ * @brief 读取绑定到当前受管协程的只读请求上下文；不回退到原生线程绑定。
+ *
+ * @return 不在受管协程中，或当前协程未绑定请求时，返回 InvalidContext。
  */
 result<std::shared_ptr<const RequestContext>> CurrentRequestContext();
 
-} // namespace bbt::framework
+}

@@ -1110,15 +1110,15 @@ AppBox StartApp(std::chrono::milliseconds incoming_timeout,
     box.client_rt = crt;
     BOOST_REQUIRE(box.client_rt->Create());
     BOOST_REQUIRE(box.client_rt->Start());
-    BOOST_REQUIRE(box.client_rt->rpc_client() != nullptr);
+    BOOST_REQUIRE(box.client_rt->has_rpc_client());
     box.client = std::make_shared<fw::RpcEgress>(box.client_rt);
+
     /**
-     * 出站宿主同样在调度器启动后创建：Engine/Client CoObject 需要运行中的
-     * runtime；它与 app 宿主使用互异 identity。
+     * 出站宿主同样在调度器启动后启动 RPC owner，并与 app 宿主使用不同 identity。
      */
     BOOST_REQUIRE(box.egress_rt->Create());
     BOOST_REQUIRE(box.egress_rt->Start());
-    BOOST_REQUIRE(box.egress_rt->rpc_client() != nullptr);
+    BOOST_REQUIRE(box.egress_rt->has_rpc_client());
     return box;
 }
 
@@ -2129,7 +2129,7 @@ BOOST_AUTO_TEST_CASE(listen_overflow_port_rejected_before_bind) {
         opts.SetShutdownBudget(std::chrono::milliseconds{1000});
         opts.SetLifecycleBudget(std::chrono::milliseconds{1000});
         opts.SetLocalIdentity("listen-overflow");
-        opts.Listen("127.0.0.1:70000"); // from_chars 溢出：host 留空
+        opts.Listen("127.0.0.1:70000");
         auto app = fw::CoApp::Create(opts, "listen-overflow");
         auto r = bbt_co_await app->CoStart();
         rejected = !r && r.error().code == fw::ErrorCode::InvalidArgument;
@@ -2158,7 +2158,7 @@ BOOST_AUTO_TEST_CASE(listen_trailing_chars_rejected_before_bind) {
         opts.SetShutdownBudget(std::chrono::milliseconds{1000});
         opts.SetLifecycleBudget(std::chrono::milliseconds{1000});
         opts.SetLocalIdentity("listen-trailing");
-        opts.Listen("127.0.0.1:8080x"); // from_chars 停在 'x'：host 留空
+        opts.Listen("127.0.0.1:8080x");
         auto app = fw::CoApp::Create(opts, "listen-trailing");
         auto r = bbt_co_await app->CoStart();
         rejected = !r && r.error().code == fw::ErrorCode::InvalidArgument;
@@ -2177,4 +2177,4 @@ BOOST_AUTO_TEST_CASE(listen_trailing_chars_rejected_before_bind) {
 
 BOOST_AUTO_TEST_SUITE_END()
 
-} // namespace
+}

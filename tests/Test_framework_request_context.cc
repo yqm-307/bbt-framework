@@ -14,7 +14,6 @@
 #define BOOST_TEST_MAIN
 #include <boost/test/included/unit_test.hpp>
 
-#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -24,6 +23,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <type_traits>
 
 #include <bbt/coroutine/coroutine.hpp>
@@ -41,6 +41,8 @@
 namespace fw = bbt::framework;
 namespace co = bbt::coroutine;
 using Clock = std::chrono::steady_clock;
+
+static_assert(bbt::coroutine::IsCoRuntimeOnly_v<bbt::framework::RequestScope>);
 
 /**
  * 用例 9 的编译期部分：framework::CallOptions 与 infra::CallOptions
@@ -265,28 +267,6 @@ ProbeApp InstallProbeApp(fw::RpcSendAppFn send) {
     return out;
 }
 
-class TestLatch {
-public:
-    explicit TestLatch(int n) : m_count(n) {}
-    void CountDown() {
-        {
-            std::lock_guard<std::mutex> lk(m_mtx);
-            if (--m_count > 0)
-                return;
-        }
-        m_cv.notify_all();
-    }
-    void Wait() {
-        std::unique_lock<std::mutex> lk(m_mtx);
-        m_cv.wait(lk, [this] { return m_count == 0; });
-    }
-
-private:
-    std::mutex m_mtx;
-    std::condition_variable m_cv;
-    int m_count;
-};
-
 /**
  * 协程用例需要真实调度器；2 个静态 worker 足够（用例内不并发压测）。
  * runtime 是进程寿命单例：只 Start 一次、无 Stop；已初始化则复用。
@@ -365,7 +345,7 @@ fw::OrderedGrant MakeGrant(const std::string& tag) {
     return g;
 }
 
-} // namespace
+}
 
 BOOST_TEST_GLOBAL_FIXTURE(SchedulerFixture);
 
@@ -544,72 +524,54 @@ CO_TEST_CASE(expired_returns_timedout_before_any_io) {
  */
 
 /**
- * 用例 7：非受管执行 → InvalidContext；受管作用域登记后可取出，
- * 嵌套内层遮蔽外层、退出后恢复。
+ * 请求上下文随协程挂起恢复；嵌套内层遮蔽外层、退出后恢复。
  */
-BOOST_AUTO_TEST_CASE(unmanaged_context_returns_invalid_context) {
-    auto r0 = fw::CurrentRequestContext();
-    BOOST_REQUIRE(!r0);
-    BOOST_CHECK(r0.error().code == fw::ErrorCode::InvalidContext);
-
-    /**
-     * 非受管协程同样 InvalidContext。
-     */
-    TestLatch latch(1);
-    /**
-     * 0=未运行 1=InvalidContext 2=其它
-     */
-    std::atomic<int> seen{0};
-    bbtco_ref {
-        auto r = fw::CurrentRequestContext();
-        seen.store(!r && r.error().code == fw::ErrorCode::InvalidContext
-                       ? 1
-                       : 2);
-        latch.CountDown();
-    };
-    latch.Wait();
-    BOOST_CHECK(seen.load() == 1);
-
-    /**
-     * 受管作用域：登记后可取出且字段一致；嵌套遮蔽与退出恢复。
-     */
+CO_TEST_CASE(nested_request_scopes_survive_suspension) {
+    BOOST_REQUIRE(co::IsInCoroutineContext());
     auto outer = MakeCtx("outer", Clock::now() + std::chrono::seconds{30});
     {
         fw::RequestScope scope_outer(outer);
-        auto r1 = fw::CurrentRequestContext();
-        BOOST_REQUIRE(r1);
-        BOOST_CHECK(r1.value()->request_id == "outer");
+        auto current = fw::CurrentRequestContext();
+        BOOST_REQUIRE(current);
+        BOOST_CHECK(current.value() == outer);
         {
-            auto inner = MakeCtx("inner",
-                                 Clock::now() + std::chrono::seconds{30});
+            auto inner = MakeCtx("inner", Clock::now() + std::chrono::seconds{30});
             fw::RequestScope scope_inner(inner);
-            auto r2 = fw::CurrentRequestContext();
-            BOOST_REQUIRE(r2);
-            BOOST_CHECK(r2.value()->request_id == "inner");
-        }
-        auto r3 = fw::CurrentRequestContext();
-        BOOST_REQUIRE(r3);
-        BOOST_CHECK(r3.value()->request_id == "outer");
-    }
-    auto r4 = fw::CurrentRequestContext();
-    BOOST_REQUIRE(!r4);
-    BOOST_CHECK(r4.error().code == fw::ErrorCode::InvalidContext);
+            auto shadowed = fw::CurrentRequestContext();
+            BOOST_REQUIRE(shadowed);
+            BOOST_CHECK(shadowed.value() == inner);
 
-    /**
-     * 协程内建立的受管上下文经协程 id 绑定，可取出。
-     */
-    TestLatch latch2(1);
-    std::atomic<int> seen2{0};
-    bbtco_ref {
-        auto ctx = MakeCtx("co-scope",
-                           Clock::now() + std::chrono::seconds{30});
-        fw::RequestScope scope(ctx);
-        auto r = fw::CurrentRequestContext();
-        seen2.store(r && r.value()->request_id == "co-scope" ? 1 : 2);
-        latch2.CountDown();
-    };
-    latch2.Wait();
-    BOOST_CHECK(seen2.load() == 1);
+            bbtco_yield;
+
+            auto resumed = fw::CurrentRequestContext();
+            BOOST_REQUIRE(resumed);
+            BOOST_CHECK(resumed.value() == inner);
+        }
+        auto restored = fw::CurrentRequestContext();
+        BOOST_REQUIRE(restored);
+        BOOST_CHECK(restored.value() == outer);
+    }
+    auto unbound = fw::CurrentRequestContext();
+    BOOST_REQUIRE(!unbound);
+    BOOST_CHECK(unbound.error().code == fw::ErrorCode::InvalidContext);
+}
+
+/**
+ * 故意在原生线程构造 RequestScope，验证不存在按线程登记的回退路径。
+ */
+BOOST_AUTO_TEST_CASE(native_thread_scope_does_not_bind_request_context) {
+    bool rejected_without_scope = false;
+    bool rejected_with_scope = false;
+    std::thread native([&] {
+        auto unbound = fw::CurrentRequestContext();
+        rejected_without_scope = !unbound && unbound.error().code == fw::ErrorCode::InvalidContext;
+        fw::RequestScope scope(MakeCtx("native", Clock::now() + std::chrono::seconds{30}));
+        auto still_unbound = fw::CurrentRequestContext();
+        rejected_with_scope = !still_unbound && still_unbound.error().code == fw::ErrorCode::InvalidContext;
+    });
+    native.join();
+    BOOST_CHECK(rejected_without_scope);
+    BOOST_CHECK(rejected_with_scope);
 }
 
 /**

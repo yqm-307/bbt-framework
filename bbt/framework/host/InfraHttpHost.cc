@@ -12,7 +12,6 @@
 #include <bbt/framework/internal/ErrorDomainRule.hpp>
 #include <bbt/infra/net/TcpClient.hpp>
 #include <bbt/infra/net/TcpServer.hpp>
-#include <bbt/infra/rpc/Options.hpp>
 
 namespace bbt::framework {
 namespace {
@@ -65,8 +64,8 @@ struct InfraHttpHost::NativeEngineHolder {
     std::shared_ptr<net::Engine> engine;
     std::shared_ptr<net::TcpServer> acceptor;
     std::shared_ptr<net::TcpClient> dialer;
-    std::shared_ptr<bbt::infra::rpc::CoRpcServer> rpc_server;
-    std::shared_ptr<bbt::infra::rpc::CoRpcClient> rpc_client;
+    bbt::infra::rpc::ClientOptions rpc_client_options;
+    std::optional<bbt::infra::rpc::ServerOptions> rpc_server_options;
     std::optional<Error> close_error;
     std::thread runner;
     std::shared_future<std::error_code> finished;
@@ -167,39 +166,50 @@ result<void> InfraHttpHost::Create() {
     if (m_state->http && m_state->rpc)
         return result<void>::err(MakeError(ErrorCode::InvalidArgument,
                                            "host: HTTP and RPC cannot share a listener"));
-    (void)NativeEngineReaper::Instance();
-    auto engine = net::Engine::Create(std::shared_ptr<net::RawHandler>{});
-    auto dialer = std::make_shared<net::TcpClient>(engine);
-    std::shared_ptr<net::TcpServer> acceptor;
-    if (m_state->http || m_state->rpc) {
-        acceptor = std::make_shared<net::TcpServer>(engine);
-        if (auto ec = acceptor->EnableAcceptHandoff(std::min<std::size_t>(m_limits.max_connections, 64)))
-            return result<void>::err(EngineError(ec, "EnableAcceptHandoff failed"));
-    }
-    rpc::ClientOptions rpc_options;
-    rpc_options.SetLocalIdentity(m_local_identity).SetTrustedNetworkPlaintext(true).SetMaxSessions(std::min(m_limits.max_connections, rpc::kMaxMaxSessions)).SetMaxFrameBytes(m_limits.max_body_bytes);
-    auto rpc_client = rpc::CoRpcClient::Create(dialer, rpc_options);
-    if (!rpc_client)
-        return result<void>::err(std::move(rpc_client.error()));
-    std::shared_ptr<rpc::CoRpcServer> rpc_server;
+    rpc::ClientOptions client_options;
+    client_options.SetLocalIdentity(m_local_identity)
+        .SetTrustedNetworkPlaintext(true)
+        .SetMaxSessions(std::min(m_limits.max_connections, rpc::kMaxMaxSessions))
+        .SetMaxFrameBytes(m_limits.max_body_bytes);
+    if (auto valid = client_options.Validate(); !valid)
+        return valid;
+    std::optional<rpc::ServerOptions> server_options;
     if (m_state->rpc) {
         std::error_code ec;
         auto address = net::Address::Ip(m_listen.host, m_listen.port, ec);
         if (ec)
             return result<void>::err(EngineError(ec, "invalid listen address"));
-        rpc::ServerOptions options;
-        options.SetListenAddress(address).SetMaxFrameBytes(m_limits.max_body_bytes).SetMaxConnections(m_limits.max_connections).SetMaxInflight(m_limits.max_inflight).SetMaxHandlerBytes(m_limits.max_body_bytes).SetIncomingTimeout(m_limits.incoming_timeout);
-        auto server = rpc::CoRpcServer::Create(acceptor, rpc_client.value(), [state = m_state](rpc::AdmissionItem&& item) { return _AdmitRpc(state, std::move(item)); }, options);
-        if (!server)
-            return result<void>::err(std::move(server.error()));
-        rpc_server = std::move(server).value();
+        server_options.emplace()
+            .SetListenAddress(address)
+            .SetMaxFrameBytes(m_limits.max_body_bytes)
+            .SetMaxConnections(m_limits.max_connections)
+            .SetMaxInflight(m_limits.max_inflight)
+            .SetMaxHandlerBytes(m_limits.max_body_bytes)
+            .SetIncomingTimeout(m_limits.incoming_timeout);
+        if (auto valid = server_options->Validate(); !valid)
+            return valid;
     }
+
+    (void)NativeEngineReaper::Instance();
+    auto engine = net::Engine::Create(std::shared_ptr<net::RawHandler>{});
+    auto dialer = std::make_shared<net::TcpClient>(engine);
+    std::shared_ptr<net::TcpServer> acceptor;
+    if (m_state->http || server_options) {
+        acceptor = std::make_shared<net::TcpServer>(engine);
+        if (auto ec = acceptor->EnableAcceptHandoff(std::min<std::size_t>(m_limits.max_connections, 64)))
+            return result<void>::err(EngineError(ec, "EnableAcceptHandoff failed"));
+    }
+    auto slot = _CreateRpcEgressSlot();
+    std::lock_guard<std::mutex> state_lock(m_state->mtx);
+    if (m_state->close_reason)
+        return result<void>::err(*m_state->close_reason);
     std::lock_guard<std::mutex> lock(m_native->mtx);
     m_native->engine = std::move(engine);
     m_native->acceptor = std::move(acceptor);
     m_native->dialer = std::move(dialer);
-    m_native->rpc_client = std::move(rpc_client).value();
-    m_native->rpc_server = std::move(rpc_server);
+    m_native->rpc_client_options = std::move(client_options);
+    m_native->rpc_server_options = std::move(server_options);
+    m_state->rpc_egress = std::move(slot);
     return result<void>::ok();
 }
 
@@ -282,8 +292,10 @@ bbt_co_async void InfraHttpHost::_SubmitRpcWorkers(const std::shared_ptr<Handler
                 state->open = false;
                 if (!state->close_reason)
                     state->close_reason = MakeError(ErrorCode::RuntimeUnavailable, "inbound rpc: submitter wait failed");
+                _CloseRpcEgressSlot(state->rpc_egress);
             }
             state->cv.notify_all();
+            state->rpc_stop.Notify();
             continue;
         }
 
@@ -429,21 +441,23 @@ result<void> InfraHttpHost::_StartNative() {
         if (!*m_state->http_start)
             return result<void>::err(m_state->http_start->error());
     }
-    if (m_native->rpc_server) {
-        try {
-            // NOLINTNEXTLINE(coroutine-sugar) -- The submitter can settle RPC failures inline.
-            g_scheduler->RegistCoroutineTask(kRpcTaskStackBytes, [state = m_state] { bbt_co_await _SubmitRpcWorkers(state); });
-        } catch (...) {
-            return result<void>::err(MakeError(ErrorCode::RuntimeUnavailable, "inbound rpc: cannot start submitter"));
-        }
-        if (auto r = m_native->rpc_server->Start(); !r) {
-            StopAccepting();
-            return r;
-        }
+    {
+        std::lock_guard<std::mutex> lock(m_state->mtx);
+        if (m_state->close_reason)
+            return result<void>::err(*m_state->close_reason);
+        m_state->rpc_owner_pending = true;
     }
-    std::lock_guard<std::mutex> state_lock(m_state->mtx);
+    _SubmitRpcOwner(m_state, m_native->dialer, m_native->acceptor,
+                    m_native->rpc_client_options, m_native->rpc_server_options);
+    std::unique_lock<std::mutex> state_lock(m_state->mtx);
+    if (!m_state->cv.wait_for(state_lock, kEngineRunWait, [this] {
+            return m_state->rpc_start.has_value() || m_state->close_reason.has_value();
+        }))
+        return result<void>::err(MakeError(ErrorCode::TimedOut, "RPC owner startup timed out"));
     if (m_state->close_reason)
         return result<void>::err(*m_state->close_reason);
+    if (!*m_state->rpc_start)
+        return result<void>::err(m_state->rpc_start->error());
     std::lock_guard<std::mutex> lock(m_mtx);
     if (!addresses.empty()) {
         m_bound = {m_listen.host, addresses.front().Port()};
@@ -491,9 +505,10 @@ result<void> InfraHttpHost::WaitHandlersDone(bbt::coroutine::Deadline deadline) 
                 return result<void>::err(*m_state->close_reason);
             return *m_state->http_done;
         }
-        if (!m_state->cv.wait_until(lock, deadline, [this] {
-                return m_state->inflight == 0 || m_state->close_reason.has_value();
-            }))
+        const auto handlers_done = [this] { return m_state->inflight == 0 || m_state->close_reason.has_value(); };
+        if (deadline == bbt::coroutine::Deadline::max())
+            m_state->cv.wait(lock, handlers_done);
+        else if (!m_state->cv.wait_until(lock, deadline, handlers_done))
             return result<void>::err(
                 MakeError(ErrorCode::TimedOut, "inbound handlers still running"));
         if (m_state->close_reason)
@@ -503,15 +518,30 @@ result<void> InfraHttpHost::WaitHandlersDone(bbt::coroutine::Deadline deadline) 
          * 之间又进入一个 handler。
          */
         m_state->open = false;
-    }
-    m_state->rpc_work.Notify();
+        const bool seal_rpc = m_state->rpc_server_ready || static_cast<bool>(m_state->rpc);
+        if (seal_rpc)
+            m_state->rpc_seal_server_requested = true;
+        lock.unlock();
+        m_state->rpc_work.Notify();
 
-    /**
-     * RPC 立即逻辑封口：业务 handler 与 reply 写终态已由 inflight 归零证明，
-     * 剩余只是会话/连接责任；物理回收由 Engine 收口统一证明。
-     */
-    if (auto server = rpc_server()) {
-        (void)server->Close();
+        /**
+         * 业务排空后，由 RPC owner 封口 Server；Engine 仍负责物理回收。
+         */
+        if (seal_rpc) {
+            m_state->rpc_stop.Notify();
+            lock.lock();
+            const auto sealed = [this] {
+                return m_state->rpc_server_sealed || m_state->close_reason.has_value() || !m_state->rpc_owner_pending;
+            };
+            if (deadline == bbt::coroutine::Deadline::max())
+                m_state->cv.wait(lock, sealed);
+            else if (!m_state->cv.wait_until(lock, deadline, sealed))
+                return result<void>::err(MakeError(ErrorCode::TimedOut, "RPC server has not sealed"));
+            if (m_state->close_reason)
+                return result<void>::err(*m_state->close_reason);
+            if (m_state->rpc_done && !*m_state->rpc_done)
+                return result<void>::err(m_state->rpc_done->error());
+        }
     }
     return result<void>::ok();
 }
@@ -526,10 +556,12 @@ void InfraHttpHost::Close(bbt::infra::Error reason) noexcept {
             m_state->open = false;
             if (!m_state->close_reason)
                 m_state->close_reason = std::move(reason);
+            _CloseRpcEgressSlot(m_state->rpc_egress);
         }
         m_state->cv.notify_all();
         m_state->rpc_work.Notify();
         m_state->http_stop.Notify();
+        m_state->rpc_stop.Notify();
         {
             std::lock_guard<std::mutex> lock(m_mtx);
             m_bound_ready = false;
@@ -564,26 +596,23 @@ result<void> InfraHttpHost::NativeEngineHolder::Finalize(
     else if (!native.try_lock_until(deadline))
         return result<void>::err(MakeError(ErrorCode::TimedOut, "Engine native control is still active"));
 
-    std::optional<Error> reason;
     {
         std::unique_lock<std::mutex> lock(state->mtx);
-        reason = state->close_reason;
-        if (!reason)
+        if (!state->close_reason)
             return result<void>::err(MakeError(ErrorCode::InvalidContext, "Engine finalization requires a close request"));
         if (!engine)
             return result<void>::ok();
-        if (!state->cv.wait_until(lock, deadline, [this] {
-                return !state->http_owner_pending && state->inflight == 0;
-            }))
-            return result<void>::err(MakeError(ErrorCode::TimedOut, "HTTP owner or inbound handlers have not settled"));
+        const auto settled = [this] {
+            return !state->http_owner_pending && !state->rpc_owner_pending && state->inflight == 0;
+        };
+        if (deadline == bbt::coroutine::Deadline::max())
+            state->cv.wait(lock, settled);
+        else if (!state->cv.wait_until(lock, deadline, settled))
+            return result<void>::err(MakeError(ErrorCode::TimedOut, "protocol owners or inbound handlers have not settled"));
     }
 
     if (std::chrono::steady_clock::now() >= deadline)
         return result<void>::err(MakeError(ErrorCode::TimedOut, "Engine finalization deadline expired"));
-    if (rpc_server)
-        (void)rpc_server->Close(*reason);
-    if (rpc_client)
-        (void)rpc_client->Close(*reason);
     engine->Close();
     if (runner.joinable()) {
         if (finished.wait_until(deadline) != std::future_status::ready)
@@ -607,8 +636,6 @@ result<void> InfraHttpHost::NativeEngineHolder::Finalize(
             return result<void>::err(*close_error);
         }
         close_error.reset();
-        rpc_server.reset();
-        rpc_client.reset();
         acceptor.reset();
         dialer.reset();
         engine.reset();
@@ -655,12 +682,20 @@ std::optional<bbt::infra::Error> InfraHttpHost::close_error() const {
     std::lock_guard<std::mutex> lock(m_native->mtx);
     return m_native->close_error;
 }
-std::shared_ptr<bbt::infra::rpc::CoRpcClient> InfraHttpHost::rpc_client() const {
-    std::lock_guard<std::mutex> lock(m_native->mtx);
-    return m_native->rpc_client;
+bool InfraHttpHost::has_rpc_client() const {
+    std::lock_guard<std::mutex> lock(m_state->mtx);
+    return m_state->rpc_client_ready;
 }
-std::shared_ptr<bbt::infra::rpc::CoRpcServer> InfraHttpHost::rpc_server() const {
-    std::lock_guard<std::mutex> lock(m_native->mtx);
-    return m_native->rpc_server;
+bool InfraHttpHost::has_rpc_server() const {
+    std::lock_guard<std::mutex> lock(m_state->mtx);
+    return m_state->rpc_server_ready;
+}
+bool InfraHttpHost::rpc_server_closed() const {
+    std::lock_guard<std::mutex> lock(m_state->mtx);
+    return m_state->rpc_server_sealed;
+}
+bool InfraHttpHost::rpc_owner_released() const {
+    std::lock_guard<std::mutex> lock(m_state->mtx);
+    return m_state->rpc_done.has_value();
 }
 }

@@ -6,11 +6,11 @@
 
 | 项 | 内容 |
 |---|---|
-| @brief | `InfraHttpHost` 是原生网络控制面，拥有 Engine、监听/拨号接缝和 Run 线程。RPC 入站与出站共享同一个 `rpc::CoRpcClient` 会话 owner。 |
-| @par 职责 | 装配 Engine、发布绑定地址、控制入站业务门、收集排空结果并确认 Engine 回收。 |
-| @par 不负责 | 不持有或暴露 `http::Server` / `http::Client`，也不执行业务 Service/Actor 路由与调度。 |
-| @par 约束 | 宿主本身不是 `CoRuntimeOnly`。HTTP 协议对象是 `CoRuntimeOnly`；控制面与协程 owner 只经原生传输接缝、请求值和完成状态协作，不跨域传协议句柄。 |
-| @par 真源 | `bbt/framework/internal/InfraHttpHost.hpp`、`bbt/framework/host/InfraHttpHost.cc`、`bbt/framework/host/HttpProtocolOwner.cc`；RPC 装配见 `bbt/framework/host/RpcBridge.cc`。 |
+| @brief | `InfraHttpHost` 是原生网络控制面，拥有 Engine、监听/拨号接缝和 Run 线程。HTTP 与 RPC 协议对象分别由独立的受管协程 owner 持有。 |
+| @par 职责 | 装配 Engine、发布绑定地址、控制入站业务门、经非拥有句柄转发协程内 RPC 出站、收集排空结果并确认 Engine 回收。 |
+| @par 不负责 | 不持有或暴露 `http::Server` / `http::Client` / `rpc::CoRpcServer` / `rpc::CoRpcClient`，也不执行业务 Service/Actor 路由与调度。 |
+| @par 约束 | 宿主本身不是 `CoRuntimeOnly`。HTTP 与 RPC 协议对象均是 `CoRuntimeOnly`；控制面与协程 owner 只经原生传输接缝、非拥有 `rpc::RpcInvoker`、请求值和完成状态协作，不跨域传协议所有权句柄。 |
+| @par 真源 | `bbt/framework/internal/InfraHttpHost.hpp`、`bbt/framework/host/InfraHttpHost.cc`、`bbt/framework/host/HttpProtocolOwner.cc`、`bbt/framework/host/RpcProtocolOwner.cc`；RPC 装配见 `bbt/framework/host/RpcBridge.cc`。 |
 
 ## 装配与消费入口
 
@@ -45,7 +45,7 @@ if (!made_server) return result<void>::err(std::move(made_server.error()));
 auto server = std::move(made_server).value();
 ```
 
-`NetworkLimits` → `ServerOptions` 的映射是逐字段的（见上）。原生 `Create` 在 Engine `Idle` 时装配；`Start` 要求调度器已经启动，启动自有 Engine Run 线程并等待 `Running`，取得原生绑定地址后才启动协议。RPC 调用原生 `CoRpcServer::Start()`；HTTP 提交受管 owner，在协程内创建并启动 `http::Server`。协议启动成功后才发布 `bound_endpoint()`；同一个监听端口只装配一种协议。
+`NetworkLimits` → `ServerOptions` 的映射是逐字段的（见上）。原生 `Create` 在 Engine `Idle` 时完成限额与配置校验并装配 `Engine`/`TcpClient`/`TcpServer`；`Start` 要求调度器已经启动，启动自有 Engine Run 线程并等待 `Running`，取得原生绑定地址后提交受管协程 owner：HTTP owner 在协程内创建并启动 `http::Server`，RPC owner 在协程内创建 `CoRpcClient`（发布非拥有 `RpcInvoker` 给协程内 `RpcCall`/`RpcSend` 转发），并在安装 RPC handler 时创建、启动 `CoRpcServer` 与接纳派发协程。协议启动成功后才发布 `bound_endpoint()`；同一个监听端口只装配一种协议。
 
 入站没有 envelope/handler 桥：`AdmissionHandler` 把 owning `AdmissionItem` 有界转移到框架自有队列，由 worker 协程执行 `InboundDispatcher::Dispatch(const rpc::Request&)`，再经 `ReplyCompletion::Complete/Fail` 写终态、`AdmissionLease::Release()` 结清。`Request::Context()`（deadline local-min / peer_identity / peer_principal）是唯一入站字段来源；测试侧的同步派发入口是 `DispatchInboundForTest(app, const rpc::Request&)`，不再接收 `IncomingCallContext`。
 
@@ -53,10 +53,10 @@ HTTP 侧不承载 RPC envelope。需要发 HTTP 请求的消费者在各自的�
 
 ## 执行与关闭
 
-1. 外部线程调用 `CoApp::RequestShutdown()` 只发请求；受管 App 任务收到请求后调用 `CoStop()`。`StopAccepting()` 关闭宿主业务门并唤醒 HTTP owner；RPC 迟到请求由 admission 同步拒绝，已过门的 handler 继续记账。
-2. 原生 `WaitHandlersDone(deadline)` 为 HTTP 发布有限的排空期限并等待结果。HTTP owner 在协程内执行 `Server::StopAccepting()`，以不超过该绝对期限的切片调用 `Server::Shutdown()`；服务任务与 handler 结算、释放 `Server` 后才报告成功。RPC 分支等待宿主在途计数归零，再执行 `CoRpcServer::Close()` 逻辑封口。
-3. `Close(reason)` **只封口**：锁存首因并唤醒等待方，不等业务、不回收 Engine，也不追加等待预算。HTTP owner 收到首因后在协程中调用 `Server::Close(reason)` 并释放 `Server`；这不等于业务已排空。
-4. `FinalizeNative(deadline)` 用调用方原有的绝对期限，独立验证 HTTP owner 已释放（或本代没有 owner）且宿主 `inflight == 0`。任一条件未满足即超时，不关闭 Engine。满足后才关闭 RPC 与 Engine、等待 `Run()` 返回并 join，且仅在已启动的 Engine 到达 `Stopped` 后确认回收。若 `Run()` 返回后仍为 `Closing`，infra 的无时限原生重试由进程级回收线程承担，控制方仍只等到原期限。
+1. 外部线程调用 `CoApp::RequestShutdown()` 只发请求；受管 App 任务收到请求后调用 `CoStop()`。`StopAccepting()` 关闭宿主业务门并唤醒 HTTP/RPC owner；RPC 迟到请求由 admission 同步拒绝，已过门的 handler 继续记账。
+2. 原生 `WaitHandlersDone(deadline)` 为 HTTP 发布有限的排空期限并等待结果。HTTP owner 在协程内执行 `Server::StopAccepting()`，以不超过该绝对期限的切片调用 `Server::Shutdown()`；服务任务与 handler 结算、释放 `Server` 后才报告成功。RPC 分支等待宿主在途计数归零，随后请求 RPC owner 在协程内执行 `CoRpcServer::Close()` 逻辑封口并等待封口确认。
+3. `Close(reason)` **只封口**：锁存首因、立即关闭出站 `RpcEgressSlot` 并唤醒等待方，不等业务、不回收 Engine，也不追加等待预算。HTTP/RPC owner 收到首因后分别在协程中封口、等待已接纳的出站 RPC 调用退出并释放协议对象；这不等于业务已排空。
+4. `FinalizeNative(deadline)` 用调用方原有的绝对期限，独立验证 HTTP owner 与 RPC owner 均已释放（或本代未提交）且宿主 `inflight == 0`。任一条件未满足即超时，不关闭 Engine。满足后才关闭 Engine、等待 `Run()` 返回并 join，且仅在已启动的 Engine 到达 `Stopped` 后确认回收。若 `Run()` 返回后仍为 `Closing`，infra 的无时限原生重试由进程级回收线程承担，控制方仍只等到原期限。
 5. 当前过渡实现由进程内独立原生控制线程串行执行宿主 `Create` / `Start`、等待排空及 `Close` + `FinalizeNative`，不执行业务 hook 或 HTTP 协议操作。受管调用方只用 `CoWaiter` 等到本轮绝对期限，不 join；超时不取消已开始的原生操作，也不覆盖前一代责任。排空失败路径可直接封口，不必排队等原生线程。
 6. 未证明排空或回收时，App 进入 `StopIncomplete`，可用新的期限重试；若已封口，则先重新核验原生回收，再清理业务对象。最后一个宿主引用若在收口未竟时释放（包括在受管协程中），析构只封口并将本代原生所有权移交给进程级原生回收线程重试；它不在协程中 join，也不代替应用的业务 hook 或 `Stopped` 确认。若业务从不退出，回收线程保留该代，不强行回收仍有在途业务的 Engine。
 

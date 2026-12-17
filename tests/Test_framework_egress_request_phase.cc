@@ -484,7 +484,7 @@ struct EgressHost {
             return false;
         if (!host->Start())
             return false;
-        if (!host->rpc_client())
+        if (!host->has_rpc_client())
             return false;
         return true;
     }
@@ -536,7 +536,7 @@ std::optional<fw::result<inf::rpc::Response>> CallEgress(
     return std::move(state->out);
 }
 
-} // namespace
+}
 
 BOOST_TEST_GLOBAL_FIXTURE(SchedulerFixture);
 
