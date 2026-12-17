@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-18",
+  "commit": "3ff13db7b67efc906a3b762f78ee629147485713",
+  "base": "8a1b98371232bf73e7f09de3b9398e9f8ee6ba09",
+  "result": "pass",
+  "reviewer": "acpx reviewer",
+  "summary": "仅升级 third-party/bbtools-pub 8fb648c → 0958e0d，递归 toolkit d5daba0 一致，旧版协程兼容及 lint/docs/format/hooks 入口正常，无 P0-P3 问题。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "独立只读审查上游主干版本、递归依赖、layout 契约、旧版协程语法兼容、check_docs.py/check_lint.py 及 123 文件格式检查（20/123 partial 按 CI 契约放行），无阻断项。",
+      "evidence": {
+        "reviewer": "acpx reviewer",
+        "scope": "8a1b98371232bf73e7f09de3b9398e9f8ee6ba09..3ff13db7b67efc906a3b762f78ee629147485713: third-party/bbtools-pub"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": []
+  }
+}
