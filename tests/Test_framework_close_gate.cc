@@ -62,6 +62,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -72,6 +73,7 @@
 #include <bbt/infra/http/Server.hpp>
 #include <bbt/framework/internal/InfraHttpHost.hpp>
 #include <bbt/infra/NetworkTypes.hpp>
+#include <bbt/infra/net/TcpClient.hpp>
 #include <bbt/infra/rpc/Request.hpp>
 #include <bbt/infra/rpc/Response.hpp>
 
@@ -88,6 +90,14 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
+
+template <typename T, typename = void>
+struct ExposesHttpClient : std::false_type {};
+
+template <typename T>
+struct ExposesHttpClient<T, std::void_t<decltype(std::declval<T&>().http_client())>> : std::true_type {};
+
+static_assert(!ExposesHttpClient<fw::InfraHttpHost>::value);
 
 /**
  * 一次性放行门（std cv 语义，非 sleep 凑时序）。
@@ -173,6 +183,35 @@ inf::NetworkLimits Limits() {
                               /*max_header_bytes*/ 64 * 1024,
                               /*max_body_bytes */ 1024 * 1024,
                               /*incoming_timeout*/ 30s};
+}
+
+struct HttpProbe {
+    std::optional<fw::result<inf::http::Response>> out;
+    Latch done{1};
+};
+
+std::shared_ptr<HttpProbe> StartHttpProbe(std::shared_ptr<inf::net::TcpClient> dialer, std::string endpoint) {
+    auto probe = std::make_shared<HttpProbe>();
+    bool submitted = false;
+    g_scheduler->RegistCoroutineTask(
+        [probe, dialer = std::move(dialer), endpoint = std::move(endpoint)] {
+            {
+                auto made = inf::http::Client::Create(dialer, {});
+                if (!made) {
+                    probe->out.emplace(fw::result<inf::http::Response>::err(std::move(made.error())));
+                } else {
+                    auto client = std::move(made).value();
+                    inf::CallOptions opt;
+                    opt.deadline = Clock::now() + 5s;
+                    probe->out.emplace(bbt_co_await client->Get("http://" + endpoint + "/probe", {}, opt));
+                    (void)client->Close();
+                }
+            }
+            probe->done.Down();
+        },
+        submitted);
+    BOOST_REQUIRE(submitted);
+    return probe;
 }
 
 int Code(const fw::Error& e) {
@@ -571,25 +610,9 @@ BOOST_AUTO_TEST_CASE(entered_handler_not_preempted_and_drained) {
         Limits(), inf::ListenAddress{"127.0.0.1", 0}, "close-gate-http-client");
     BOOST_REQUIRE(rt->Create());
     BOOST_REQUIRE(rt->Start());
-    auto client = rt->http_client();
-    BOOST_REQUIRE(client);
-
-    struct HttpState {
-        std::optional<fw::result<inf::http::Response>> out;
-        Latch done{1};
-    };
-    auto http_state = std::make_shared<HttpState>();
-    bool succ = false;
-    g_scheduler->RegistCoroutineTask(
-        [http_state, client, endpoint] {
-            inf::CallOptions opt;
-            opt.deadline = Clock::now() + 5s;
-            http_state->out.emplace(bbt_co_await client->Get(
-                "http://" + endpoint + "/probe", {}, opt));
-            http_state->done.Down();
-        },
-        succ);
-    BOOST_REQUIRE(succ);
+    auto engine = host->egress_engine();
+    BOOST_REQUIRE(engine);
+    auto http_state = StartHttpProbe(rt->dialer(), endpoint);
 
     BOOST_REQUIRE(st->entered.WaitFor(5s));
     BOOST_CHECK_EQUAL(st->calls.load(), 1);
@@ -600,6 +623,8 @@ BOOST_AUTO_TEST_CASE(entered_handler_not_preempted_and_drained) {
     BOOST_CHECK_MESSAGE(!r, "entered handler must keep drain pending");
     if (!r)
         BOOST_CHECK(r.error().code == fw::ErrorCode::TimedOut);
+    BOOST_CHECK(!host->http_owner_released());
+    BOOST_CHECK(engine->Phase() == inf::net::EnginePhase::Running);
     /**
      * StopAccepting 未取消在途 handler
      */
@@ -611,11 +636,14 @@ BOOST_AUTO_TEST_CASE(entered_handler_not_preempted_and_drained) {
     BOOST_CHECK_MESSAGE(bool(http_state->out.value()),
                         "reply path must stay open across StopAccepting");
     BOOST_CHECK(st->returned.load());
-    BOOST_CHECK(host->WaitHandlersDone(Clock::now() + 2s));
+    BOOST_REQUIRE(host->WaitHandlersDone(Clock::now() + 2s));
+    BOOST_CHECK(host->http_owner_released());
+    BOOST_CHECK(engine->Phase() == inf::net::EnginePhase::Running);
 
-    client->Close();
     rt->Close();
     host->Close();
+    BOOST_REQUIRE(host->FinalizeNative(Clock::now() + 2s));
+    BOOST_CHECK(engine->Phase() == inf::net::EnginePhase::Stopped);
 }
 
 /**
@@ -720,25 +748,7 @@ BOOST_AUTO_TEST_CASE(loopback_http_handler_exception_drains_inflight) {
         Limits(), inf::ListenAddress{"127.0.0.1", 0}, "close-gate-http-exc-client");
     BOOST_REQUIRE(rt->Create());
     BOOST_REQUIRE(rt->Start());
-    auto client = rt->http_client();
-    BOOST_REQUIRE(client);
-
-    struct HttpState {
-        std::optional<fw::result<inf::http::Response>> out;
-        Latch done{1};
-    };
-    auto http_state = std::make_shared<HttpState>();
-    bool succ = false;
-    g_scheduler->RegistCoroutineTask(
-        [http_state, client, endpoint] {
-            inf::CallOptions opt;
-            opt.deadline = Clock::now() + 5s;
-            http_state->out.emplace(bbt_co_await client->Get(
-                "http://" + endpoint + "/probe", {}, opt));
-            http_state->done.Down();
-        },
-        succ);
-    BOOST_REQUIRE(succ);
+    auto http_state = StartHttpProbe(rt->dialer(), endpoint);
 
     /**
      * handler 已进入（抛异常前）
@@ -763,8 +773,8 @@ BOOST_AUTO_TEST_CASE(loopback_http_handler_exception_drains_inflight) {
     BOOST_CHECK_MESSAGE(
         drained,
         "framework in-flight count must be released on handler exception");
+    BOOST_CHECK(host->http_owner_released());
 
-    client->Close();
     rt->Close();
     host->Close();
 }
@@ -869,10 +879,10 @@ BOOST_AUTO_TEST_CASE(late_handler_waitstopped_failure_then_recover) {
     BOOST_CHECK(host->rpc_server()->IsClosed());
 
     /**
-     * Close：取得收口凭据后停 Engine（Run 返回 + Phase==Stopped 实际检查）
-     * 并释放 owner——无 close_error 证明 Engine 未走「未达 Stopped 保留」路径。
+     * Close 封口；FinalizeNative 等 Engine 停止并释放 owner。
      */
     host->Close();
+    BOOST_REQUIRE(host->FinalizeNative(Clock::now() + 2s));
     BOOST_CHECK(!host->close_error().has_value());
     /**
      * owner 已释放
@@ -883,9 +893,7 @@ BOOST_AUTO_TEST_CASE(late_handler_waitstopped_failure_then_recover) {
 }
 
 /**
- * T7（直接 Close 兜底路径）：不经 StopAccepting/WaitHandlersDone 的裸
- * Close 也必须安全收口——同步 Shutdown 后正常释放（原同步关闭契约），
- * 不是把「未走 WaitHandlersDone」当永久失败保留 owner。
+ * T7：不经 StopAccepting/WaitHandlersDone，Close 后仍能由 FinalizeNative 回收。
  */
 BOOST_AUTO_TEST_CASE(direct_close_on_started_host_releases_owners) {
     if (!g_scheduler->IsInitialized()) {
@@ -912,16 +920,17 @@ BOOST_AUTO_TEST_CASE(direct_close_on_started_host_releases_owners) {
     BOOST_REQUIRE(host->bound_address().has_value());
 
     /**
-     * 直接 Close：同步 Shutdown 必成功（无在途 handler/callback），
-     * owner 正常释放，close_error 为空。
+     * 无在途 handler/callback 时，原生回收释放 owner，close_error 为空。
      */
     host->Close();
+    BOOST_REQUIRE(host->FinalizeNative(Clock::now() + 2s));
     BOOST_CHECK(!host->close_error().has_value());
     BOOST_CHECK(host->rpc_server() == nullptr);
     /**
      * 幂等重入安全（不重复 join/get）。
      */
     host->Close();
+    BOOST_CHECK(host->FinalizeNative(Clock::now() + 2s));
 }
 
 /**

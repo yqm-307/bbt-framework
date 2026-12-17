@@ -427,6 +427,32 @@ public:
     bool AcquireDispatchLease(const ObjectId& id);
 
     /**
+     * 以当前执行协程判定是否正在执行入站业务；非协程上下文恒 false。
+     */
+    bool IsInboundExecution() const noexcept;
+
+    /**
+     * 句柄所属 Registry（weak 指针已失效时返回空）。
+     */
+    static std::shared_ptr<Registry> FromObjectHandle(const ObjectHandle& handle) noexcept;
+
+    /**
+     * 入站业务执行 RAII：构造时在当前协程登记，析构时注销并释放 Registry
+     * 强引用。registry 为空或当前不在协程上下文时登记为空操作。
+     */
+    class InboundExecutionGuard {
+    public:
+        explicit InboundExecutionGuard(std::shared_ptr<Registry> registry);
+        ~InboundExecutionGuard() noexcept;
+        InboundExecutionGuard(const InboundExecutionGuard&) = delete;
+        InboundExecutionGuard& operator=(const InboundExecutionGuard&) = delete;
+
+    private:
+        std::shared_ptr<Registry> m_registry;
+        std::uint64_t m_coroutine_id = 0;
+    };
+
+    /**
      * ---- 组件依赖拓扑（锁内计算，返回 id 顺序）----
      * 依赖边：binding.subject 是 Component 且 target 是本组件条目
      * （subject → target 读作 subject 依赖 target）。
@@ -508,6 +534,9 @@ private:
 
     result<void> _WaitCoDrain(WaitList& waiters, const std::function<bool()>& ready,
                               bbt::coroutine::Deadline deadline, const char* context);
+    void _RegisterInboundExecution(std::uint64_t coroutine_id);
+    void _UnregisterInboundExecution(std::uint64_t coroutine_id) noexcept;
+    bool _IsInboundExecution(std::uint64_t coroutine_id) const noexcept;
     /**
      * observer lease 排空等待（双域）：协程内挂起在 m_observer_waiters
      * 上的 CoWaiter，native 线程走 m_cv；谓词每次均在 m_mtx 内复查。
@@ -526,6 +555,10 @@ private:
     mutable std::mutex m_mtx;
     // 按协程而非线程辨别重入，回调允许挂起。
     std::unordered_set<std::uint64_t> m_binding_callback_coroutines;
+
+    /* 入站业务执行协程计数（按协程 id，支持嵌套登记），受 m_mtx 保护。 */
+    std::unordered_map<std::uint64_t, std::size_t> m_inbound_coroutines;
+
     /**
      * borrow/lease 归零唤醒
      */

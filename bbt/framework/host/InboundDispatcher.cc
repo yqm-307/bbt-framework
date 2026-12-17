@@ -16,6 +16,7 @@
 #include <bbt/framework/internal/OrderedIngress.hpp>
 
 #include <bbt/framework/internal/ErrorDomainRule.hpp>
+#include <bbt/framework/internal/Registry.hpp>
 #include <bbt/framework/internal/RequestScope.hpp>
 #include <bbt/framework/Route.hpp>
 
@@ -438,6 +439,28 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                                 release();
                         }
                     } lease_guard{lease_release};
+
+                    /*
+                     * 串行 Actor 业务在邮箱 drain 协程内执行；在该实际执行
+                     * 协程上登记自等待识别，而非在等待结果的派发协程上登记。
+                     */
+                    std::optional<detail::Registry::InboundExecutionGuard> inbound_guard;
+                    try {
+                        inbound_guard.emplace(
+                            detail::Registry::FromObjectHandle(instance->Handle()));
+                    } catch (const std::exception& e) {
+                        slot->r = result<std::vector<std::uint8_t>>::err(
+                            MakeError(ErrorCode::InternalError,
+                                      std::string("inbound execution registration failed: ") + e.what()));
+                        waiter->Notify();
+                        return;
+                    } catch (...) {
+                        slot->r = result<std::vector<std::uint8_t>>::err(
+                            MakeError(ErrorCode::InternalError,
+                                      "inbound execution registration failed"));
+                        waiter->Notify();
+                        return;
+                    }
                     RequestScope scope(ctx);
                     slot->r = method.invoke(*instance, payload);
                     waiter->Notify();
@@ -516,6 +539,21 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                     release();
             }
         } lease_guard{target.lease_release};
+
+        /* 并发业务在当前派发协程内联执行；在业务实际执行协程上登记。 */
+        std::optional<detail::Registry::InboundExecutionGuard> inbound_guard;
+        try {
+            inbound_guard.emplace(
+                detail::Registry::FromObjectHandle(instance->Handle()));
+        } catch (const std::exception& e) {
+            return result<Response>::err(MakeError(
+                ErrorCode::InternalError,
+                std::string("inbound execution registration failed: ") + e.what()));
+        } catch (...) {
+            return result<Response>::err(MakeError(
+                ErrorCode::InternalError,
+                "inbound execution registration failed"));
+        }
         RequestScope scope(ctx);
         ready();
         auto r = method->invoke(*instance, request.Payload());

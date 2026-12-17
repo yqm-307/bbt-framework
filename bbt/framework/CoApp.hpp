@@ -491,9 +491,13 @@ private:
      * native 辅助线程执行（infra rpc 服务器 Start 要求 native host
      * context），deadline 由调用方给出。
      */
-    static result<void> _RunNetworkTask(std::function<result<void>()> task,
-                                        bbt::coroutine::Deadline deadline,
-                                        const char* timeout_message);
+    enum class NetworkTask {
+        Start,
+        Drain,
+        Close
+    };
+    result<void> _RunNetworkTask(NetworkTask task, bbt::coroutine::Deadline deadline,
+                                 const char* timeout_message);
     result<void> _StartNetworkPhase(bbt::coroutine::Deadline deadline);
     /**
      * 收口期网络步骤：StopAccepting → 在 native 辅助线程等宿主排空
@@ -501,6 +505,7 @@ private:
      * 或宿主 Close 打断都表示「排空未被证实」，如实透出错误。
      */
     result<void> _DrainNetwork(bbt::coroutine::Deadline deadline);
+    bool _CloseNetwork(bbt::coroutine::Deadline deadline);
     /**
      * 入站分发入口（机器面）：由入站线桥（InstallRpcAdmission）在
      * 受管协程内调用；未启动/已收束 → err(RuntimeUnavailable)。

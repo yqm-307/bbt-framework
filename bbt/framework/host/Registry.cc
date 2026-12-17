@@ -752,6 +752,53 @@ bool Registry::AcquireDispatchLease(const ObjectId& id) {
     return true;
 }
 
+void Registry::_RegisterInboundExecution(std::uint64_t coroutine_id) {
+    if (coroutine_id == 0)
+        return;
+    std::lock_guard<std::mutex> lk(m_mtx);
+    ++m_inbound_coroutines[coroutine_id];
+}
+
+void Registry::_UnregisterInboundExecution(std::uint64_t coroutine_id) noexcept {
+    if (coroutine_id == 0)
+        return;
+    std::lock_guard<std::mutex> lk(m_mtx);
+    auto it = m_inbound_coroutines.find(coroutine_id);
+    if (it == m_inbound_coroutines.end())
+        return;
+    if (--it->second == 0)
+        m_inbound_coroutines.erase(it);
+}
+
+bool Registry::_IsInboundExecution(std::uint64_t coroutine_id) const noexcept {
+    if (coroutine_id == 0)
+        return false;
+    std::lock_guard<std::mutex> lk(m_mtx);
+    return m_inbound_coroutines.find(coroutine_id) != m_inbound_coroutines.end();
+}
+
+bool Registry::IsInboundExecution() const noexcept {
+    return _IsInboundExecution(bbt::coroutine::GetLocalCoroutineId());
+}
+
+std::shared_ptr<Registry> Registry::FromObjectHandle(const ObjectHandle& handle) noexcept {
+    return handle.m_reg.lock();
+}
+
+Registry::InboundExecutionGuard::InboundExecutionGuard(
+    std::shared_ptr<Registry> registry)
+    : m_registry(std::move(registry)) {
+    if (!m_registry)
+        return;
+    m_coroutine_id = bbt::coroutine::GetLocalCoroutineId();
+    m_registry->_RegisterInboundExecution(m_coroutine_id);
+}
+
+Registry::InboundExecutionGuard::~InboundExecutionGuard() noexcept {
+    if (m_registry)
+        m_registry->_UnregisterInboundExecution(m_coroutine_id);
+}
+
 Registry::ComponentDependencies Registry::ComponentDependenciesLocked() const {
     ComponentDependencies deps;
     for (const auto& target : m_entries) {

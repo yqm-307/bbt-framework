@@ -119,12 +119,7 @@ result<void> CoApp::_StartNetworkPhase(bbt::coroutine::Deadline deadline) {
      */
     m_runtime->Publish(std::make_shared<InboundDispatcher>(std::move(dispatch)));
 
-    // RPC 接纳启动要求 native host context。等待结束后仍须回收辅助线程。
-    auto r = _RunNetworkTask([host = m_network_host] {
-        auto started = host->Create();
-        return started ? host->Start() : started;
-    },
-                             deadline, "start: network host create/start wait did not complete");
+    auto r = _RunNetworkTask(NetworkTask::Start, deadline, "start: network host create/start wait did not complete");
     if (!r) {
         m_runtime->Release();
         return r;
@@ -134,11 +129,7 @@ result<void> CoApp::_StartNetworkPhase(bbt::coroutine::Deadline deadline) {
 }
 
 result<void> CoApp::_DrainNetwork(bbt::coroutine::Deadline deadline) {
-    // WaitHandlersDone 在 native 线程等待。协程等待结束后仍须确认线程退出。
-    return _RunNetworkTask([host = m_network_host, deadline] {
-        return host->WaitHandlersDone(deadline);
-    },
-                           deadline, "stop: handler drain wait did not complete");
+    return _RunNetworkTask(NetworkTask::Drain, deadline, "stop: handler drain wait did not complete");
 }
 
 result<bbt::infra::rpc::Response> CoApp::dispatch_inbound(

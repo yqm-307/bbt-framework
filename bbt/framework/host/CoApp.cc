@@ -12,6 +12,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <functional>
 #include <mutex>
 #include <unordered_set>
 #include <utility>
@@ -253,8 +256,7 @@ result<void> CoApp::_CheckCoContext() const {
  * 上挂起（不阻塞 worker）。Notify 与「读取 done」的先后竞争由等待
  * 侧 on_registered 复查关闭（CoWaiter 对挂起前到达的 Notify 走
  * PENDING 早到路径，不丢唤醒）；等待超时返回后发布方仍可写槽——
- * 槽由发布方经 shared_ptr 保活。槽只做结果交付：线程 join 与迟到
- * 结果仍归各调用方（hook 任务、start/drain 辅助线程各自回收）。
+ * 槽由发布方经 shared_ptr 保活。槽只做结果交付，迟到的任务仍负责完成本次操作。
  */
 struct Completion {
     std::mutex mtx;
@@ -282,6 +284,55 @@ struct Completion {
         std::lock_guard<std::mutex> lk(mtx);
         return std::move(rc);
     }
+};
+
+class NativeNetworkControl {
+public:
+    static NativeNetworkControl& Instance() {
+        static NativeNetworkControl control;
+        return control;
+    }
+
+    void Submit(std::function<void()> task) {
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            m_tasks.push_back(std::move(task));
+        }
+        m_cv.notify_one();
+    }
+
+private:
+    NativeNetworkControl() : m_runner([this] { _Run(); }) {}
+
+    ~NativeNetworkControl() {
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            m_stopping = true;
+        }
+        m_cv.notify_one();
+        m_runner.join();
+    }
+
+    void _Run() {
+        for (;;) {
+            std::function<void()> task;
+            {
+                std::unique_lock<std::mutex> lock(m_mtx);
+                m_cv.wait(lock, [this] { return m_stopping || !m_tasks.empty(); });
+                if (m_tasks.empty())
+                    return;
+                task = std::move(m_tasks.front());
+                m_tasks.pop_front();
+            }
+            task();
+        }
+    }
+
+    std::mutex m_mtx;
+    std::condition_variable m_cv;
+    std::deque<std::function<void()>> m_tasks;
+    bool m_stopping{false};
+    std::thread m_runner;
 };
 
 /**
@@ -634,6 +685,8 @@ bbt_co_async result<void> CoApp::CoStop(const LifecycleOptions& life) {
 }
 
 result<void> CoApp::_StopImpl(const LifecycleOptions& life) {
+    if (m_registry->IsInboundExecution() || (m_network_host && m_network_host->IsCurrentHandler()))
+        return result<void>::err(MakeError(ErrorCode::InvalidContext, "Stop: inbound handler cannot wait for itself"));
     if (m_lifecycle_active.exchange(true, std::memory_order_acq_rel))
         return result<void>::err(MakeError(ErrorCode::Overloaded,
                                            "Stop: lifecycle transition in progress"));
@@ -641,34 +694,41 @@ result<void> CoApp::_StopImpl(const LifecycleOptions& life) {
     const AppState s = m_state.load();
     if (s == AppState::Stopped)
         return result<void>::ok();
+
+    /**
+     * 与绑定发布使用同一把锁，停止快照之后不会出现新依赖。
+     */
     {
-        // 与绑定发布使用同一把锁，停止快照之后不会出现新依赖。
         std::lock_guard<std::mutex> lk(m_registry->Mutex());
         m_state.store(AppState::Stopping);
     }
     const auto deadline = m_registry->ResolveShutdownDeadline(life);
 
-    /**
+    /*
      * 网络收口先于业务对象（旧宿主顺序的对应物）：拒新接纳 → 等已接纳
      * handler 排空。本轮关闭的总期限是上方单一绝对 deadline（未显式
      * SetDeadline 时为 shutdown_budget）：_DrainNetwork 与 _StopAll 的
      * 全部子步骤共享它，不得重置。排空被证实才允许继续对象收口；排空
      * 未被证实（预算耗尽/宿主 Close 打断/其他错误）→ 记失败项、撤销
-     * 接纳、同步 Close 网络宿主，但**不销毁业务对象**：owner 与资源版本
+     * 接纳并请求立即关闭，但**不销毁业务对象**：owner 与资源版本
      * 保留，App 置 StopIncomplete，允许再次以更晚期限 CoStop 推进
      * （真实排空责任不因超时消失）。
      */
+    bool network_closed = false;
+
+    /**
+     * Close 打断后不能由业务对象的租约推断宿主在途归零（例如 HTTP handler
+     * 不借 Service）。先用本轮期限验证原生回收，再继续清理业务对象。
+     */
     if (m_network_host != nullptr) {
-        /**
-         * 宿主已 Close（前次排空超时的收口或启动回退）：WaitHandlersDone
-         * 只会立即返回已发布 close_reason，重试排空永远到不了对象收口。
-         * 拒新已由 Close 完成，迟到 handler 的真实终态由 _StopAll 各对象
-         * 收口的 borrow/hook 等待负责——直接以本次新 deadline 推进
-         * （Release 已在前次失败分支完成，幂等）。
-         */
-        // 未发布网络的 StopIncomplete（包括启动回退）只需继续对象收口。
-        if (!(s == AppState::StopIncomplete && !m_network_published) &&
-            !m_network_host->CloseReason().has_value()) {
+        if (m_network_host->CloseReason() || (s == AppState::StopIncomplete && !m_network_published)) {
+            m_runtime->Release();
+            if (!_CloseNetwork(deadline)) {
+                m_state.store(AppState::StopIncomplete);
+                return result<void>::ok();
+            }
+            network_closed = true;
+        } else {
             m_network_host->StopAccepting();
             if (auto drained = _DrainNetwork(deadline); !drained) {
                 LifecycleFailure f;
@@ -678,12 +738,16 @@ result<void> CoApp::_StopImpl(const LifecycleOptions& life) {
                 f.code = drained.error().code;
                 f.at = std::chrono::system_clock::now();
                 f.message = drained.error().message;
-                m_registry->RecordFailure(std::move(f));
+                {
+                    std::lock_guard<std::mutex> lk(m_registry->Mutex());
+                    m_registry->RecordFailure(std::move(f));
+                }
                 m_runtime->Release();
-                m_network_host->Close();
+                m_network_host->Close(std::move(drained.error()));
                 m_state.store(AppState::StopIncomplete);
                 return result<void>::ok();
             }
+
             /**
              * 排空已证实：撤销接纳（Publish/Release 配对），此后业务对象
              * 收口不再有新入站在途。
@@ -693,7 +757,8 @@ result<void> CoApp::_StopImpl(const LifecycleOptions& life) {
     }
 
     _StopAll(deadline);
-    const bool incomplete = !m_registry->PendingCleanup().empty();
+    network_closed = network_closed || _CloseNetwork(deadline);
+    const bool incomplete = !network_closed || !m_registry->PendingCleanup().empty();
     m_state.store(incomplete ? AppState::StopIncomplete : AppState::Stopped);
     return result<void>::ok();
 }
@@ -807,14 +872,13 @@ void CoApp::_RollbackStart(const std::vector<ObjectId>& started,
             std::lock_guard<std::mutex> lk(m_registry->Mutex());
             m_state.store(AppState::Stopping);
         }
-        if (m_network_host != nullptr)
-            m_network_host->Close();
+        const bool network_closed = _CloseNetwork(deadline);
         if (m_network_published) {
             m_runtime->Release();
             m_network_published = false;
         }
         if (started.empty()) {
-            m_state.store(AppState::Stopped);
+            m_state.store(network_closed ? AppState::Stopped : AppState::StopIncomplete);
             return;
         }
 
@@ -835,7 +899,7 @@ void CoApp::_RollbackStart(const std::vector<ObjectId>& started,
             }
         }
 
-        bool incomplete = false;
+        bool incomplete = !network_closed;
         std::vector<const ObjectId*> services_to_finish;
         services_to_finish.reserve(services.size());
         auto release = boost::scope::make_scope_fail([&] {
@@ -2095,15 +2159,62 @@ bbt_co_async result<void> CoApp::CoUnbindObject(const ObjectHandle& subject,
                                        "UnbindObject: non-owning relationship edges are not supported"));
 }
 
-result<void> CoApp::_RunNetworkTask(std::function<result<void>()> task,
+bool CoApp::_CloseNetwork(bbt::coroutine::Deadline deadline) {
+    if (!m_network_host)
+        return true;
+    if (std::chrono::steady_clock::now() >= deadline && !m_network_host->CloseReason())
+        m_network_host->Close();
+    auto closed = _RunNetworkTask(NetworkTask::Close, deadline, "stop: network finalization did not complete");
+    if (closed)
+        return true;
+    const auto handle = Handle();
+    std::lock_guard<std::mutex> lk(m_registry->Mutex());
+    m_registry->RecordFailure(LifecycleFailure{
+        handle.Id(), handle.Generation(), "stop", "finalize_network", closed.error().code,
+        std::chrono::system_clock::now(), closed.error().message});
+    return false;
+}
+
+result<void> CoApp::_RunNetworkTask(NetworkTask task,
                                     bbt::coroutine::Deadline deadline,
                                     const char* timeout_message) {
     auto slot = std::make_shared<Completion>();
-    std::thread runner([slot, task = std::move(task)] {
-        slot->Publish(task());
-    });
+    try {
+        NativeNetworkControl::Instance().Submit([slot, host = m_network_host, task, deadline, timeout_message] {
+            try {
+                if (task != NetworkTask::Close && std::chrono::steady_clock::now() >= deadline) {
+                    slot->Publish(result<void>::err(MakeError(ErrorCode::TimedOut, timeout_message)));
+                    return;
+                }
+                switch (task) {
+                case NetworkTask::Start: {
+                    auto created = host->Create();
+                    if (created && std::chrono::steady_clock::now() >= deadline)
+                        created = result<void>::err(MakeError(ErrorCode::TimedOut, timeout_message));
+                    slot->Publish(created ? host->Start() : std::move(created));
+                    break;
+                }
+                case NetworkTask::Drain:
+                    slot->Publish(host->WaitHandlersDone(deadline));
+                    break;
+                case NetworkTask::Close:
+                    if (!host->CloseReason())
+                        host->Close();
+                    slot->Publish(host->FinalizeNative(deadline));
+                    break;
+                }
+            } catch (const std::exception& e) {
+                slot->Publish(result<void>::err(MakeError(ErrorCode::InternalError, e.what())));
+            } catch (...) {
+                slot->Publish(result<void>::err(MakeError(ErrorCode::InternalError, "network host task failed")));
+            }
+        });
+    } catch (const std::system_error& e) {
+        return result<void>::err(MakeError(ErrorCode::RuntimeUnavailable, e.what()));
+    }
+
+    /* 超时只结束本次等待，不取消原生操作。控制线程持有宿主，串行处理迟到结果与同代重试。 */
     const auto status = AwaitCompletion(slot, deadline);
-    runner.join();
     if (status != bbt::coroutine::WaitStatus::Completed)
         return result<void>::err(MakeError(ErrorCode::TimedOut,
                                            std::string(timeout_message) + " (status " +

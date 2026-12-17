@@ -41,7 +41,7 @@
 | Service | Registry（统一登记表），最终归 CoApp | 方法表、并发或按 key 串行、消息、受控 handle、hook | 不拥有其他 Service/Actor/Component，不自行关闭共享客户端。 |
 | Actor | Registry（统一登记表），最终归 CoApp | 不变 ActorId、MailBox、串行消息处理、显式创建/销毁 | 不暴露 this、成员引用或可直接调用的 Actor 指针；不承诺集群唯一。 |
 | Component | Registry（统一登记表），最终归 CoApp | 能力生命周期、元数据、实际 borrow 内的 infra Client/Database/Router | 不反向拥有绑定者，不隐式共享，不截断 infra 命令集。 |
-| AppNetwork | CoApp 私有持有 | 本 App 的 Engine/Client/Server 装配及只读汇总 | 不成为业务 Service，不重造 socket、reader、writer、pool。 |
+| AppNetwork | CoApp 私有装配 | 本 App 的原生 Engine 控制面、RPC 会话与协议装配 | 宿主不持有 HTTP 协议对象；不成为业务 Service，不重造 socket、reader、writer、pool。 |
 | AppSession | AppNetwork 管理的逻辑视图 | RemoteAppId、State、Epoch、Stats，均不泄漏连接 | 不拥有第二份 infra 会话表；不供业务创建/Close；观测缺失不编造值。 |
 
 Registry 可以为借用、队列和回调保留内部强引用。业务可通过 `ComponentHandle<C>::lock()` 分享组件安装时的同一个控制块。对象不可复制、不可移动。三种受管对象的构造都要求不能由业务制造的 ConstructKey——其私有构造显式提供（非 `= default`），不是 aggregate，业务不能以 `detail::ConstructKey{}` 聚合初始化绕过 Registry creator；基类与具体派生类析构均 protected/private 且 noexcept；具体类型声明对应 Registry 为友元，由其类型化 deleter 销毁。Install 对公开可析构的具体类型做负向静态检查，不能只保护基类析构却让 `delete C*` 合法。受管对象的类型擦除 owner 一律由「静态类型指针 + 类型化 deleter」构成，不经 `void*` 反向 `static_cast` 派生调整；`ComponentHandle::Borrow` 的对象地址以 `CoComponent*` 交付，由 `CoComponent*→C*` 的编译器转换完成多继承下的正确指针调整。业务不得 delete 从 borrow 借出的地址；C++ 访问控制不防御恶意类型自身的 delete-this/UB，也不能替代线上授权。
@@ -399,7 +399,7 @@ public:
 | ADR 0014 §4.1、§4.3 | RequireRemoteAcceptance 对应 SendOptions 同名值及 wire acceptance_requested，不把 SendAccepted 当业务结果；mailbox 满计 dead-letter/drop，确认式投递 Overloaded | 满一 Actor 不阻塞共享 reader/System/Service/其他 Actor；发送方不自动补发。 |
 | ADR 0014 §5 | Codec/正式 v2 proto 与 u32be 归 infra；framework 只做 Payload/schema、route/fw 字段和 opaque ordering_key/sequence。metadata 仅 fw/route/trace，32项、key64/value256字节且无重复 | Call1→Tell2→Call3 同目标按序接纳；字段/长度/过期/关联拒绝；默认 frame8MiB，硬上限1GiB，握手≤64KiB。 |
 | ADR 0014 §5.3–§6 | 同发送方/目标以发送队列接纳为序；旧 epoch 不能复用新代额度；已 mailbox 接纳的不回滚。OutcomeUnknown 保留 request_phase，不推断未执行 | 部分写退役、不重放；旧 callback 只能结算既有责任，不捕获 framework 裸指针。 |
-| ADR 0014 §2.3、§6 | 宿主 StopAccepting 关闭业务门 → WaitHandlersDone 等宿主在途责任归零 → RPC `Close()` 逻辑封口、HTTP `Shutdown(deadline)` 等服务任务与 handler 逻辑结算 → 宿主 Close 对 HTTP/RPC server/client 调用 `Close(reason)` 再收口 Engine | socket/fd 物理回收由 Engine 的 `Run()` 返回且状态为 `Stopped` 确认；尚未结束的驱动线程仍由宿主持有并最终 join，StopIncomplete 可追踪。 |
+| ADR 0014 §2.3、§6 | 宿主封业务门；RPC 在途责任归零后逻辑封口；HTTP 由受管 owner 停接纳、排空并释放 Server，详见 §7.2 | 释放确认先于 Engine 回收；`Run()` 返回且为 `Stopped` 才证明已启动 Engine 的物理回收。 |
 | ADR 0014 §8 | 仅消费稳定 net/http/rpc/redis/mongo 面；HTTP Router/Request/Response/stream/pool、Redis Acquire/AUTH/SELECT、Mongo Collection/Document/worker 语义原样保留；Payload codec 归 framework | 模块 owner 实施对应 api/include/真实后端回归；不把本轮文档当作上述模块完成。 |
 | ADR 0014 §8 | HttpComponent Freeze 前结构注册，token owner 为注册 Service；Revoke 先封新 dispatch，再等 handler lease；运行时新 path Busy | 并发撤销/Uninstall 不悬空；不偷偷重建 Router 或增加 route。 |
 | ADR 0014 §9–§11 | 授权/Resolver/mailbox/重试/业务 idempotency 归 framework；Monitor 只读、显式、opt-in；删除 LegacyHeaders/x-bbt-*、旧 envelope/transport/WaitStopped 稳定入口 | examples/API consumer、正反向 include、Monitor/schema、真实两 App 和关闭验收。 |
@@ -425,6 +425,14 @@ RPC 只按 V2 会话消费：`LegacyHeaders`/`ProtoWireV1`/`TcpV1` 模式选择�
 不变量：framework **不注册** `Server::RegisterRpc`——注册路由会为每帧派生独立协程并绕过单 FIFO admission 与 `OrderedIngress` 的唯一按序接纳（ADR 0014 §4.2）；全部入站（Call 与 Send）走 admission handler。入站 `Traffic=Service`，出站 `Call` 为 `Required`、`Tell` 为 `None`；V2 `OrderingKey`/`Sequence` 不填（`sequence=0` 即 infra 不启用顺序检查），业务有序票据继续走 `fw.*` 元数据。`peer_principal` 在明文 trusted-network 下恒空，授权仍由 `RpcPolicy` 与业务层承担。
 
 表中「新」列的 infra 类型与 framework 侧 `InstallRpcAdmission`、`RpcEgress`、`AppOptions::SetLocalIdentity`（取代旧 `CoAppOptions::local_identity`）、`InboundDispatcher::Dispatch(const rpc::Request&)`、`RpcSendAppFn(std::string_view, ...)` 均已落地；消费者按本表消费，不另起别名。
+
+### 7.2 原生控制面与 HTTP 协议所有权
+
+`InfraHttpHost` 不是 `CoRuntimeOnly`，不持有或暴露 `http::Server` / `http::Client`。原生宿主拥有 Engine、传输接缝及 Run 线程；受管 HTTP owner 在协程内创建、使用并释放 Server。跨域只传原生传输接缝、控制值和完成状态，不传 HTTP 协议对象。HTTP 客户端归各自的受管消费者。
+
+外部 `RequestShutdown()` 只通知 App 任务。`CoStop()` 先封业务门；HTTP owner 停接纳、在本轮期限内排空并报告 Server 释放结果。`Close()` 只封口、锁存首因并唤醒等待方，不回收 Engine，也不证明已经排空。原生 `FinalizeNative(deadline)` 在调用方原期限内核验 owner 已释放且宿主 `inflight == 0` 后才请求 `Engine::Close()`；已启动的 Engine 必须等 `Run()` 返回、join，并确认 `Stopped`。
+
+当前过渡形态由独立原生控制线程串行推进宿主操作，受管调用方按原期限挂起等待结果，不 join。收口未竟时如释放最后一个宿主引用（包括在受管协程中），析构把握有 Engine 与 Run 线程的原生代次交给进程级回收线程；该线程只回收网络，不执行业务 hook，也不把 `StopIncomplete` 当成 `Stopped`。详见[网络宿主指南](../guides/http-host.md#执行与关闭)。
 
 ## 8. MonitorService：显式安装、访问控制与撤销
 
@@ -647,10 +655,9 @@ return app.Run();
 
 ### 12.3 收口未竟与重试
 
-- `CoStop` 在非受管协程或本 App 的生命周期 hook 内调用时返回 `InvalidContext`。已有生命周期转换时返回 `Overloaded`。这两种入口拒绝均不改变 App 状态。
+- `CoStop` 在非受管协程、本 App 的生命周期 hook 或正在执行本 App 入站业务的协程（HTTP、Concurrent RPC、Actor RPC 邮箱任务）内调用时返回 `InvalidContext`。已有生命周期转换时返回 `Overloaded`。这两种入口拒绝均不改变 App 状态。
 - 已停止或本轮收口完成时，`CoStop` 返回 `ok`，App 状态为 `Stopped`。网络排空失败或对象清理未完成时也返回 `ok`，App 状态为 `StopIncomplete`，保留待收口的 owner。`LifecycleFailures()` 提供失败诊断，`PendingCleanup()` 列出待收口的对象。
-- 网络排空超时后，宿主已被同步 `Close`。再次以更晚期限 `CoStop` 时，若宿主已记录关闭原因，则跳过重复排空，
-  直接推进对象收口（`host/CoApp.cc::_StopImpl`）。
+- 网络排空失败后立即发布关闭原因，保留业务对象和待回收的原生代次。再次以更晚期限 `CoStop` 时，若宿主已有关闭原因，则不重复等待原排空结果；先由 `FinalizeNative` 独立核验 owner 释放、在途归零和 Engine 收口，再继续业务对象清理。
 - 每次调用的 deadline 独立计算，不续期前一次调用的 deadline。
 
 ### 12.4 已否决方案（历史决定，非实现契约）
@@ -658,7 +665,7 @@ return app.Run();
 早期草案曾提出让 framework 注册并驱动 native Engine 收口（`RunMainTask`、`MainNativeControl`、
 `AdvanceNativeControl`、`MainEngineControl` 及专用 `bbtco_main` 入口）。该方案已被否决：
 宿主入口是普通 `main` + 既有 `bbtco` 注册，`Engine::Create` / `Engine::Run` 由 infra 拥有，
-framework 只经 `INetworkHost` seam 与 infra 公开 `Close` / `WaitHandlersDone` 语义完成网络收口。
+framework 经 `INetworkHost` 接缝编排网络收口；原生控制线程使用 infra 的公开关闭和回收契约。
 实现中不存在上述类型。
 
 ### 12.5 目标设计中的对象命名（未实现）

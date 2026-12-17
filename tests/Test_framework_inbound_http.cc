@@ -87,6 +87,7 @@
 #include <string_view>
 #include <thread>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -120,6 +121,15 @@ namespace inf = bbt::infra;
 using Clock = std::chrono::steady_clock;
 
 namespace {
+
+template <typename T, typename = void>
+struct ExposesHttpServer : std::false_type {};
+
+template <typename T>
+struct ExposesHttpServer<T, std::void_t<decltype(std::declval<T&>().http_server())>> : std::true_type {};
+
+static_assert(!ExposesHttpServer<fw::InfraHttpHost>::value);
+static_assert(!bbt::coroutine::HasCoDomainRestriction_v<bbt::framework::InfraHttpHost>);
 
 /**
  * ── 测试屏障原语（std CV，无 sleep 凑时序）──
@@ -1619,7 +1629,7 @@ BOOST_AUTO_TEST_CASE(outbound_deadline_min_and_expired_before_io) {
 }
 
 /**
- * T5：关闭是同步契约——控制线程直接 Close 即物理释放；重复 Close 幂等。
+ * T5：原生线程发起停服；协程释放 HTTP owner 后，原生线程确认 Engine 回收。
  */
 BOOST_AUTO_TEST_CASE(sync_close_on_control_thread) {
     g_probe = std::make_shared<ProbeState>(0);
@@ -1636,36 +1646,29 @@ BOOST_AUTO_TEST_CASE(sync_close_on_control_thread) {
     BOOST_REQUIRE(runtime);
     BOOST_CHECK(runtime->Phase() == inf::net::EnginePhase::Running);
 
-    /**
-     * 第二个独立宿主：控制线程 Create/Start/Close 同步收口——Close 返回即
-     * 物理释放（无协程等待桥接、无 InvalidContext 约束），重复 Close 幂等。
-     */
     auto host2 = std::make_shared<fw::InfraHttpHost>(
         Limits(std::chrono::milliseconds{30000}),
         inf::ListenAddress{"127.0.0.1", 0}, "inbound-close-probe");
+    host2->InstallHandler([](inf::IncomingCallContext, inf::http::IncomingRequest) {
+        return fw::result<inf::http::Response>::ok(inf::http::Response{200, {}, "ok"});
+    });
     BOOST_REQUIRE(host2->Create());
     BOOST_REQUIRE(host2->Start());
     auto rt2 = host2->egress_engine();
     BOOST_REQUIRE(rt2);
     BOOST_CHECK(rt2->Phase() == inf::net::EnginePhase::Running);
+    BOOST_CHECK(!host2->http_owner_released());
 
-    /**
-     * 同步
-     */
+    host2->StopAccepting();
+    BOOST_REQUIRE(host2->WaitHandlersDone(Clock::now() + std::chrono::seconds{2}));
+    BOOST_CHECK(host2->http_owner_released());
+    BOOST_CHECK(rt2->Phase() == inf::net::EnginePhase::Running);
     host2->Close();
-    /**
-     * 返回即已释放
-     */
+    BOOST_REQUIRE(host2->FinalizeNative(Clock::now() + std::chrono::seconds{2}));
     BOOST_CHECK(rt2->Phase() == inf::net::EnginePhase::Stopped);
-    /**
-     * 句柄已释放
-     */
     BOOST_CHECK(host2->egress_engine() == nullptr);
-    BOOST_CHECK(host2->http_server() == nullptr);
-    /**
-     * 幂等
-     */
     host2->Close();
+    BOOST_CHECK(host2->FinalizeNative(Clock::now() + std::chrono::seconds{2}));
 
     StopApp(box);
     BOOST_CHECK(box.run->rc == kExitOk);
