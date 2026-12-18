@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-19",
+  "commit": "3fd2b08594cb73115079cb45bd530c9e34a0c286",
+  "base": "63ec314869ac0ba8d7340425b88ae2002d609864",
+  "result": "pass",
+  "reviewer": "acpx reviewer (read-only independent review on 912f9c9; 3fd2b08 resolves 3 doc findings)",
+  "summary": "acpx reviewer 对 63ec314..912f9c9 独立审查结论 pass（P0=0, P1=0, P2=2, P3=1）；随后提交 3fd2b08 仅按审查意见同步修正 examples/component_services/README.md（退出码 3 与拒参时序）及 AGENTS.md（宏观优先、RuntimeMacros.hpp 真源与存量示例边界）。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "912f9c9 核心迁移、deps.lock、BBTCO_MAIN_WITH_SETUP_AND_ARGS()、bbt_co_async、Registry 格式化词法保持均已独立审查 pass；3fd2b08 仅做 2 份文档 6 行修正以闭环 P2-01/P2-02/P3-01。",
+      "evidence": {
+        "reviewer": "acpx reviewer",
+        "scope": "63ec314869ac0ba8d7340425b88ae2002d609864..912f9c9410537924fd008ee83df2f20695aded46 (plus 3fd2b08 doc-only resolution of P2-01/P2-02/P3-01)"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": [
+      {
+        "rule_id": "R-102",
+        "priority": "P2",
+        "path": "examples/component_services/README.md",
+        "line": 67,
+        "summary": "P2-01 已在 3fd2b08 修正：删除已移除的二进制退出码 3 超时说明，明确由驱动器（CASE_TIMEOUT_S=90）与 CTest（TIMEOUT 180）控制进程超时。"
+      },
+      {
+        "rule_id": "R-104",
+        "priority": "P2",
+        "path": "examples/component_services/README.md",
+        "line": 74,
+        "summary": "P2-02 已在 3fd2b08 修正：同步说明非法参数在受管主协程入口校验并返回 90，不打开 journal 或装配业务组件。"
+      },
+      {
+        "rule_id": "R-204",
+        "priority": "P3",
+        "path": "AGENTS.md",
+        "line": 23,
+        "summary": "P3-01 已在 3fd2b08 修正：补入 RuntimeMacros.hpp 真源，明确宏优先及存量未迁移示例不得作为先例。"
+      }
+    ]
+  }
+}
