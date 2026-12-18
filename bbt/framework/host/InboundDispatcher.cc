@@ -21,9 +21,20 @@
 #include <bbt/framework/internal/RequestScope.hpp>
 #include <bbt/framework/Route.hpp>
 
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+#include <bbt/coroutine/coroutine.hpp>
+#include <bbt/framework/internal/DiagHooks.hpp>
+#endif
+
 namespace bbt::framework {
 
 namespace {
+
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+namespace diag = diagnostics::detail;
+using diagnostics::RelationKind;
+using diagnostics::RelationPhase;
+#endif
 
 /* 限制每个请求可携带的路由字段数量及每个字段的大小。 */
 constexpr std::size_t kMaxRouteFieldCount = 16;
@@ -436,6 +447,26 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
         return finish_error(MakeError(ErrorCode::TimedOut,
                                       "inbound request budget already expired before handler entry"));
 
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    diag::RelationToken relation;
+    std::uint64_t dispatch_co_id{0};
+    const auto begin_relation = [&](RelationPhase phase, std::string_view actor_key) noexcept {
+        const auto diag_gen = diag::ActiveGeneration();
+        if (diag_gen == 0)
+            return;
+        dispatch_co_id = bbt::coroutine::GetLocalCoroutineId();
+        relation = diag::RecordRelationBegin(diag_gen, RelationKind::InboundDispatch, phase,
+                                             request.Service(), target.service_generation,
+                                             {}, 0, 0, 0, dispatch_co_id, 0, ctx->request_id, actor_key, 0, false);
+    };
+    const auto end_relation = [&]() noexcept {
+        if (relation.valid())
+            diag::RecordRelationEnd(relation, RelationPhase::Completed);
+        relation = {};
+    };
+    auto complete_relation = boost::scope::make_scope_exit(end_relation);
+#endif
+
     std::vector<std::uint8_t> reply_payload;
 
     if (method->extract_key != nullptr) {
@@ -518,12 +549,15 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
             return finish_error(std::move(error));
         };
 
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+        begin_relation(RelationPhase::Queued, key.value());
+#endif
         CoServiceBase* instance = target.instance;
         if (!instance)
             return finish_ordered_error(MakeError(
                 ErrorCode::RuntimeUnavailable,
                 "service instance not bound"));
-        auto mailbox = _MailboxFor(*svc, key.value());
+        auto mailbox = _MailboxFor(*svc, request.Service(), key.value());
         if (!mailbox) {
             count_mailbox_rejection(mailbox.error().code);
             return finish_ordered_error(std::move(mailbox.error()));
@@ -540,8 +574,53 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
             result<std::vector<std::uint8_t>> r =
                 result<std::vector<std::uint8_t>>::err(MakeError(
                     ErrorCode::InternalError, "actor task produced no result"));
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+
+            /* 发布前写入，此后只读。 */
+            diag::RelationToken diag_token;
+
+            /* 串行化阶段转换与对应的诊断写入。 */
+            std::mutex diag_mtx;
+            std::uint64_t exec_co_id{0};
+            bool diag_executing{false};
+            bool diag_dispatch_exited{false};
+            bool diag_completed{false};
+
+            void StartDiagnosticExecution() noexcept {
+                if (!diag_token.valid())
+                    return;
+                std::lock_guard<std::mutex> lock(diag_mtx);
+                diag_executing = true;
+                exec_co_id = bbt::coroutine::GetLocalCoroutineId();
+                const auto phase = diag_dispatch_exited ? RelationPhase::DispatchExitedExecuting : RelationPhase::Executing;
+                diag::RecordRelationUpdate(diag_token, phase, exec_co_id, 0, 0, diag_dispatch_exited);
+            }
+
+            void MarkDiagnosticDispatchExit() noexcept {
+                if (!diag_token.valid())
+                    return;
+                std::lock_guard<std::mutex> lock(diag_mtx);
+                if (diag_completed)
+                    return;
+                diag_dispatch_exited = true;
+                const auto phase = diag_executing ? RelationPhase::DispatchExitedExecuting : RelationPhase::Queued;
+                diag::RecordRelationUpdate(diag_token, phase, exec_co_id, 0, 0, true);
+            }
+
+            void CompleteDiagnostic() noexcept {
+                if (!diag_token.valid())
+                    return;
+                std::lock_guard<std::mutex> lock(diag_mtx);
+                diag::RecordRelationEnd(diag_token, RelationPhase::Completed);
+                diag_completed = true;
+            }
+#endif
         };
         auto slot = std::make_shared<Slot>();
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+        slot->diag_token = relation;
+        bool enqueued{false};
+#endif
         bbt::coroutine::sync::CoWaiter::SPtr waiter;
         try {
             waiter = bbt::coroutine::sync::CoWaiter::Create();
@@ -553,11 +632,12 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
         WaitOptions wo;
         wo.deadline = ctx->deadline;
 
-        /*
+        RpcMethod method_copy = *method;
+
+        /**
          * 邮箱任务可能比 Dispatch 活得更久：持有原发布的服务记录与 App 计数，
          * 直到任务被 drain 取出并执行完毕。实例裸指针只在取得 Registry 租约后解引用。
          */
-        RpcMethod method_copy = *method;
         const WaitStatus st = waiter->WaitWithCallback(wo, [&]() -> bool {
             const auto lease_acquire = target.lease_acquire;
             const auto lease_release = target.lease_release;
@@ -565,12 +645,24 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                 [ctx, method = std::move(method_copy), instance, slot, waiter,
                  lease_acquire, lease_release, totals = m_totals, service = svc,
                  payload = request.Payload()]() mutable {
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+                    auto complete = boost::scope::make_scope_exit([&]() noexcept {
+                        slot->CompleteDiagnostic();
+                    });
+#endif
+                    const auto notify = [&] {
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+                        slot->CompleteDiagnostic();
+                        complete.set_active(false);
+#endif
+                        waiter->Notify();
+                    };
                     if (lease_acquire && !lease_acquire()) {
                         _CountRequest(*totals, service.get(), &RequestCounters::rejected_closed_total);
                         slot->r = result<std::vector<std::uint8_t>>::err(
                             MakeError(ErrorCode::Closed,
                                       "actor handler refused: service closing"));
-                        waiter->Notify();
+                        notify();
                         return;
                     }
                     struct LeaseGuard {
@@ -581,10 +673,7 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                         }
                     } lease_guard{lease_release};
 
-                    /*
-                     * 串行 Actor 业务在邮箱 drain 协程内执行；在该实际执行
-                     * 协程上登记自等待识别，而非在等待结果的派发协程上登记。
-                     */
+                    /* 自等待识别登记在实际执行的邮箱 drain 协程上。 */
                     std::optional<detail::Registry::InboundExecutionGuard> inbound_guard;
                     try {
                         inbound_guard.emplace(
@@ -593,22 +682,37 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                         slot->r = result<std::vector<std::uint8_t>>::err(
                             MakeError(ErrorCode::InternalError,
                                       std::string("inbound execution registration failed: ") + e.what()));
-                        waiter->Notify();
+                        notify();
                         return;
                     } catch (...) {
                         slot->r = result<std::vector<std::uint8_t>>::err(
                             MakeError(ErrorCode::InternalError,
                                       "inbound execution registration failed"));
-                        waiter->Notify();
+                        notify();
                         return;
                     }
                     RequestScope scope(ctx);
                     slot->r = [&] {
                         ExecGuard executing(*totals, *service);
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+                        slot->StartDiagnosticExecution();
+#endif
                         return method.invoke(*instance, payload);
                     }();
-                    waiter->Notify();
+                    notify();
                 });
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+
+            /**
+             * 入队后由邮箱任务结束关系，即使派发已停止等待。
+             */
+            if (enq) {
+                enqueued = true;
+                complete_relation.set_active(false);
+            } else {
+                end_relation();
+            }
+#endif
             if (!enq) {
                 count_mailbox_rejection(enq.error().code);
                 slot->r = result<std::vector<std::uint8_t>>::err(
@@ -618,6 +722,10 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
             ready();
             return true;
         });
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+        if (enqueued && (st == WaitStatus::TimedOut || st == WaitStatus::Cancelled))
+            slot->MarkDiagnosticDispatchExit();
+#endif
         switch (st) {
         case WaitStatus::Completed:
             break;
@@ -666,6 +774,9 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
         /**
          * Concurrent：派发协程内联执行，实例并发安全由业务负责。
          */
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+        begin_relation(RelationPhase::Active, {});
+#endif
         auto* instance = target.instance;
         if (!instance)
             return finish_error(MakeError(
@@ -708,6 +819,10 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
         ready();
         auto r = [&] {
             ExecGuard executing(*m_totals, *svc);
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+            if (relation.valid())
+                diag::RecordRelationUpdate(relation, RelationPhase::Executing, dispatch_co_id, 0, 0, false);
+#endif
             return method->invoke(*instance, request.Payload());
         }();
         if (!r) {
@@ -725,7 +840,7 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
 }
 
 result<ActorMailbox::SPtr> InboundDispatcher::_MailboxFor(
-    PerService& svc, const std::string& actor_key) {
+    PerService& svc, [[maybe_unused]] std::string_view service_name, const std::string& actor_key) {
     std::lock_guard<std::mutex> lk(svc.mb_mtx);
 
     /**
@@ -751,6 +866,9 @@ result<ActorMailbox::SPtr> InboundDispatcher::_MailboxFor(
             ErrorCode::Overloaded,
             "inbound dispatch: reached max serial keys"));
     auto mb = ActorMailbox::Create(options.SerialQueueCapacity());
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    mb->SetDiagnosticIdentity(service_name, svc.binding.target.service_generation, actor_key);
+#endif
     svc.mailboxes.emplace(actor_key, mb);
     return result<ActorMailbox::SPtr>::ok(std::move(mb));
 }

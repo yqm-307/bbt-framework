@@ -7,6 +7,7 @@
  */
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -576,6 +577,9 @@ private:
     const bbt::coroutine::CoObjectInfo m_object_info;
     std::shared_ptr<detail::Registry> m_registry;
     std::atomic<AppState> m_state{AppState::Created};
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    [[maybe_unused]] std::uint8_t m_diag_flag : 1;
+#endif
 
     /**
      * ---- 网络面（构造期装配，CoStart 期启动，CoStop 期收口）----

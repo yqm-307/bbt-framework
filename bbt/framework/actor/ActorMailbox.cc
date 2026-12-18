@@ -5,7 +5,43 @@
 
 #include <bbt/coroutine/coroutine.hpp>
 
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+#include <cstring>
+#include <limits>
+
+#include <boost/scope/scope_exit.hpp>
+#endif
+
 namespace bbt::framework {
+
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+namespace {
+
+namespace diag = diagnostics::detail;
+using diagnostics::RelationKind;
+using diagnostics::RelationPhase;
+
+std::uint32_t SampleDepth(std::size_t size) noexcept {
+    return static_cast<std::uint32_t>(std::min<std::size_t>(size, std::numeric_limits<std::uint32_t>::max()));
+}
+
+void CopyDiagnosticId(char (&dst)[48], std::string_view id) noexcept {
+    const auto size = std::min(id.size(), sizeof(dst) - 1);
+    if (size != 0)
+        std::memcpy(dst, id.data(), size);
+    dst[size] = '\0';
+}
+
+}
+
+void ActorMailbox::SetDiagnosticIdentity(std::string_view service_name, std::uint64_t service_gen,
+                                         std::string_view actor_key) noexcept {
+    CopyDiagnosticId(m_diag_actor_key, actor_key);
+    CopyDiagnosticId(m_diag_service_name, service_name);
+    m_diag_service_gen = service_gen;
+    m_diag_key_hash = diag::MailboxHotspotKeyHash(service_name, service_gen, actor_key);
+}
+#endif
 
 ActorMailbox::SPtr ActorMailbox::Create(std::size_t mailbox_capacity,
                                         ErrorHook on_abnormal) {
@@ -13,7 +49,13 @@ ActorMailbox::SPtr ActorMailbox::Create(std::size_t mailbox_capacity,
 }
 
 ActorMailbox::ActorMailbox(std::size_t capacity, ErrorHook on_abnormal)
-    : m_capacity(capacity), m_on_abnormal(std::move(on_abnormal)) {}
+    :
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+      m_diag_flag(0),
+#endif
+      m_capacity(capacity),
+      m_on_abnormal(std::move(on_abnormal)) {
+}
 
 result<void> ActorMailbox::TryEnqueue(Task task) {
     std::lock_guard<std::mutex> lock(m_mtx);
@@ -32,7 +74,7 @@ result<void> ActorMailbox::TryEnqueue(Task task) {
         return result<void>::err(MakeError(ErrorCode::Overloaded,
                                            "ActorMailbox waiting queue full (mailbox_capacity)"));
     }
-    m_queue.push_back(std::move(task));
+    m_queue.push_back(QueuedTask{std::move(task)});
 
     /**
      * 持锁注册唯一 drain；失败时撤销入队，不计入等待峰值。
@@ -43,7 +85,11 @@ result<void> ActorMailbox::TryEnqueue(Task task) {
             self->_Drain();
         };
         if (!succ) {
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+            task = std::move(m_queue.back().task);
+#else
             task = std::move(m_queue.back());
+#endif
             m_queue.pop_back();
             ++m_rejected_runtime_unavailable_total;
             return result<void>::err(MakeError(ErrorCode::RuntimeUnavailable,
@@ -53,6 +99,24 @@ result<void> ActorMailbox::TryEnqueue(Task task) {
     }
     ++m_enqueued_total;
     m_peak_queued = std::max(m_peak_queued, m_queue.size());
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    if (const auto gen = diag::ActiveGeneration(); gen != 0) {
+        auto& queued = m_queue.back();
+        const auto depth = SampleDepth(m_queue.size());
+        queued.diag_token = diag::RecordRelationBegin(
+            gen, RelationKind::MailboxTask, RelationPhase::Queued, m_diag_service_name, m_diag_service_gen,
+            {}, 0, 0, 0, 0, 0, {}, m_diag_actor_key, depth, false, &queued.enqueued_ns);
+        if (m_diag_service_name[0] != '\0') {
+            const auto sampled_ns = diag::RecordMailboxHotspotSample(
+                gen, m_diag_key_hash, m_diag_service_name, m_diag_service_gen, m_diag_actor_key,
+                depth, m_diag_drain_gen == gen ? m_diag_drain_co_id : 0, 0, true);
+            if (queued.enqueued_ns == 0)
+                queued.enqueued_ns = sampled_ns;
+        }
+        if (queued.enqueued_ns != 0)
+            queued.diag_gen = gen;
+    }
+#endif
     return result<void>::ok();
 }
 
@@ -105,18 +169,54 @@ MailboxStats ActorMailbox::Stats() const noexcept {
 void ActorMailbox::_Drain() {
     for (;;) {
         Task task;
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+        diag::RelationToken diag_token;
+#endif
         {
             std::lock_guard<std::mutex> lock(m_mtx);
             if (m_queue.empty()) {
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+                if (m_diag_drain_gen != 0 && m_diag_service_name[0] != '\0') {
+                    diag::RecordMailboxHotspotSample(m_diag_drain_gen, m_diag_key_hash, m_diag_service_name,
+                                                     m_diag_service_gen, m_diag_actor_key, 0, 0, 0, false);
+                }
+                m_diag_drain_gen = 0;
+                m_diag_drain_co_id = 0;
+#endif
                 m_draining = false;
                 return;
             }
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+            auto& queued = m_queue.front();
+            task = std::move(queued.task);
+            diag_token = queued.diag_token;
+            if (queued.diag_gen != 0 && queued.diag_gen == diag::ActiveGeneration()) {
+                m_diag_drain_gen = queued.diag_gen;
+                m_diag_drain_co_id = bbt::coroutine::GetLocalCoroutineId();
+                const auto depth = SampleDepth(m_queue.size() - 1);
+                if (diag_token.valid())
+                    diag::RecordRelationUpdate(diag_token, RelationPhase::Executing, m_diag_drain_co_id,
+                                               queued.enqueued_ns, depth, false);
+                if (m_diag_service_name[0] != '\0') {
+                    diag::RecordMailboxHotspotSample(queued.diag_gen, m_diag_key_hash, m_diag_service_name,
+                                                     m_diag_service_gen, m_diag_actor_key,
+                                                     depth, m_diag_drain_co_id, queued.enqueued_ns, false);
+                }
+            }
+#else
             task = std::move(m_queue.front());
+#endif
             m_queue.pop_front();
             m_executing = true;
         }
         std::exception_ptr failure;
         try {
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+            auto complete = boost::scope::make_scope_exit([&]() noexcept {
+                if (diag_token.valid())
+                    diag::RecordRelationEnd(diag_token, RelationPhase::Completed);
+            });
+#endif
             task();
         } catch (...) {
             failure = std::current_exception();

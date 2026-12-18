@@ -17,7 +17,42 @@
 namespace bbt::framework {
 namespace detail {
 
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+namespace {
+
+namespace diag = diagnostics::detail;
+using diagnostics::RelationKind;
+using diagnostics::RelationPhase;
+
+void RecordBindingRetiring(const Binding& binding) noexcept {
+    if (binding.diag_token.valid() && !binding.retiring)
+        diag::RecordRelationUpdate(binding.diag_token, RelationPhase::Retiring, 0, 0, 0, false);
+}
+
+void EndBindingRelation(const Binding& binding) noexcept {
+    if (binding.diag_token.valid())
+        diag::RecordRelationEnd(binding.diag_token, RelationPhase::Released);
+}
+
+}
+
+Registry::~Registry() {
+    if (diag::ActiveGeneration() == 0)
+        return;
+    for (const auto& entry : m_entries) {
+        for (const auto& binding : entry.bindings)
+            EndBindingRelation(binding);
+        if (entry.diag_token.valid())
+            diag::RecordRelationEnd(entry.diag_token, RelationPhase::Destroyed);
+    }
+}
+#endif
+
 BindingLease::~BindingLease() {
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    if (diag_token.valid())
+        diag::RecordRelationEnd(diag_token, RelationPhase::Released);
+#endif
     auto reg = reg_w.lock();
     if (!reg)
         return;
@@ -57,7 +92,10 @@ bbt::coroutine::WaitStatus Registry::WaitList::WaitUntilReady(std::mutex& mutex,
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 m_waiters.push_back(waiter);
-                // 状态可能在协程登记前已变化，登记后须在同一临界区复查。
+
+                /**
+                 * 状态可能在协程登记前已变化，登记后须在同一临界区复查。
+                 */
                 done = ready();
             }
             if (done)
@@ -115,6 +153,18 @@ result<RegistryEntry*> Registry::CreateEntryLocked(
         m_entries.pop_back();
         throw;
     }
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    if (const auto diag_gen = diag::ActiveGeneration(); diag_gen != 0) {
+        auto& entry = m_entries[idx];
+
+        /**
+         * 生命周期没有对端；用 target_id 保存对象类别。
+         */
+        entry.diag_token = diag::RecordRelationBegin(
+            diag_gen, RelationKind::EntityLifecycle, RelationPhase::Active, entry.id, entry.generation,
+            KindPrefix(entry.kind), 0, 0, 0, 0, 0, {}, {}, 0, false);
+    }
+#endif
     return result<RegistryEntry*>::ok(&m_entries[idx]);
 }
 
@@ -225,6 +275,20 @@ Registry::SetStateLocked(RegistryEntry& e, ObjectState s,
     if (err)
         e.last_error = std::move(err);
     ++e.revision;
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    if (e.diag_token.valid()) {
+        if (s == ObjectState::Destroyed) {
+            diag::RecordRelationEnd(e.diag_token, RelationPhase::Destroyed);
+            e.diag_token = {};
+        } else {
+            const bool retiring = s == ObjectState::Stopping || s == ObjectState::StopIncomplete ||
+                                  s == ObjectState::Stopped || s == ObjectState::Uninstalling ||
+                                  s == ObjectState::UninstallIncomplete;
+            diag::RecordRelationUpdate(e.diag_token, retiring ? RelationPhase::Retiring : RelationPhase::Active,
+                                       0, 0, 0, false);
+        }
+    }
+#endif
 
     ObjectStateEvent ev;
     ev.id = e.id;
@@ -443,8 +507,10 @@ bool Registry::_ObserversDrainedLocked(const ObjectId& observer_id) const {
     });
 }
 
+/**
+ * 逐条摘出，闭包析构在锁外执行，避免析构回入 Registry 时死锁。
+ */
 void Registry::_EraseInactiveObserversOf(const ObjectId& observer_id) {
-    // 逐条摘出，闭包析构在锁外执行，避免析构回入 Registry 时死锁。
     for (;;) {
         decltype(m_observers)::node_type retired;
         {
@@ -568,7 +634,10 @@ result<std::uint64_t> Registry::BindLocked(RegistryEntry& target,
         subject.state == ObjectState::UninstallIncomplete)
         return BindResult::err(MakeError(ErrorCode::Closed,
                                          "BindComponent: subject is closing"));
-    // 只有同一临界区内可以立即回收的旧代，才能把配额让给新代。
+
+    /**
+     * 只有同一临界区内可以立即回收的旧代，才能把配额让给新代。
+     */
     if (CountBindingsLocked() >= m_limits.max_bindings &&
         (!previous_binding || previous_binding->borrows != 0))
         return BindResult::err(MakeError(ErrorCode::Overloaded,
@@ -576,13 +645,25 @@ result<std::uint64_t> Registry::BindLocked(RegistryEntry& target,
 
     const auto generation = m_next_generation++;
     target.bindings.push_back(Binding{subject.id, generation, std::string(slot)});
-    // 新代插入可能抛异常，必须成功后再摘旧代；换绑的两条记录位于不同目标。
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    if (const auto diag_gen = diag::ActiveGeneration(); diag_gen != 0)
+        target.bindings.back().diag_token = diag::RecordRelationBegin(
+            diag_gen, RelationKind::ComponentBinding, RelationPhase::Active, subject.id, subject.generation,
+            target.id, target.generation, generation, 0, 0, 0, {}, {}, 0, false);
+#endif
+
+    /**
+     * 新代插入可能抛异常，必须成功后再摘旧代；换绑的两条记录位于不同目标。
+     */
     if (previous)
         RetireBindingLocked(*previous, *previous_binding, false);
     return BindResult::ok(generation);
 }
 
 void Registry::RetireBindingLocked(RegistryEntry& target, Binding& binding, bool drain) {
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    RecordBindingRetiring(binding);
+#endif
     binding.retiring = true;
     binding.drain_requested = drain;
     if (!drain && binding.borrows == 0)
@@ -597,12 +678,20 @@ void Registry::RetireSubjectBindingsLocked(const ObjectId& subject_id) {
             if (binding.subject_id == subject_id) {
                 if (component_subject && !binding.retiring)
                     binding.cleanup_dependency = true;
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+                RecordBindingRetiring(binding);
+#endif
                 binding.retiring = true;
                 binding.drain_requested = false;
             }
         }
         bindings.erase(std::remove_if(bindings.begin(), bindings.end(), [&](const Binding& binding) {
-                           return binding.subject_id == subject_id && binding.borrows == 0 && !binding.cleanup_dependency;
+                           const bool erase = binding.subject_id == subject_id && binding.borrows == 0 && !binding.cleanup_dependency;
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+                           if (erase)
+                               EndBindingRelation(binding);
+#endif
+                           return erase;
                        }),
                        bindings.end());
     }
@@ -610,10 +699,19 @@ void Registry::RetireSubjectBindingsLocked(const ObjectId& subject_id) {
 
 void Registry::RetireTargetBindingsLocked(RegistryEntry& target) {
     auto& bindings = target.bindings;
-    for (auto& binding : bindings)
+    for (auto& binding : bindings) {
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+        RecordBindingRetiring(binding);
+#endif
         binding.retiring = true;
+    }
     bindings.erase(std::remove_if(bindings.begin(), bindings.end(), [](const Binding& binding) {
-                       return !binding.drain_requested && binding.borrows == 0 && !binding.cleanup_dependency;
+                       const bool erase = !binding.drain_requested && binding.borrows == 0 && !binding.cleanup_dependency;
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+                       if (erase)
+                           EndBindingRelation(binding);
+#endif
+                       return erase;
                    }),
                    bindings.end());
 }
@@ -702,6 +800,9 @@ bool Registry::EraseBindingLocked(RegistryEntry& target,
     });
     if (binding == bindings.end())
         return false;
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    EndBindingRelation(*binding);
+#endif
     bindings.erase(binding);
     return true;
 }
@@ -891,7 +992,9 @@ result<RegistryEntry*> Registry::BeginDestroyLocked(std::string_view id) {
         return result<RegistryEntry*>::err(MakeError(ErrorCode::NotFound,
                                                      "BeginDestroy: object not found"));
 
-    // 已摘除的普通旧代只需排空借用；关闭依赖必须等使用者收口。
+    /**
+     * 已摘除的普通旧代只需排空借用；关闭依赖必须等使用者收口。
+     */
     if (e->kind == ObjectKind::Component &&
         std::any_of(e->bindings.begin(), e->bindings.end(),
                     [](const Binding& binding) { return !binding.retiring || binding.cleanup_dependency; }))
@@ -914,7 +1017,12 @@ Registry::FinishDestroyLocked(RegistryEntry& e) {
         for (auto& target : m_entries) {
             auto& bindings = target.bindings;
             bindings.erase(std::remove_if(bindings.begin(), bindings.end(), [&](const Binding& binding) {
-                               return binding.cleanup_dependency && binding.subject_id == e.id;
+                               const bool erase = binding.cleanup_dependency && binding.subject_id == e.id;
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+                               if (erase)
+                                   EndBindingRelation(binding);
+#endif
+                               return erase;
                            }),
                            bindings.end());
         }
@@ -927,6 +1035,10 @@ Registry::FinishDestroyLocked(RegistryEntry& e) {
     }
     std::shared_ptr<void> obj;
     if (it != m_entries.end()) {
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+        for (const auto& binding : it->bindings)
+            EndBindingRelation(binding);
+#endif
         obj = std::move(it->object);
         m_entries.erase(it);
     }
@@ -1146,10 +1258,17 @@ result<std::pair<std::shared_ptr<void>, CoComponent*>> BorrowImpl(
     ++edge->borrows;
     ++reg->m_cumulative_stats.borrows_acquired_total;
     lease->reg_w = reg->weak_from_this();
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    if (const auto diag_gen = diag::ActiveGeneration(); diag_gen != 0)
+        lease->diag_token = diag::RecordRelationBegin(
+            diag_gen, RelationKind::ComponentBorrow, RelationPhase::Active, e->id, e->generation,
+            edge->subject_id, subj ? subj->generation : 0, binding_generation, 0,
+            0, bbt::coroutine::GetLocalCoroutineId(), {}, {}, 0, e->scope == ComponentScope::App);
+#endif
     return BorrowResult::ok(
         std::make_pair(std::shared_ptr<void>(std::move(lease)),
                        static_cast<CoComponent*>(e->object.get())));
 }
 
-} // namespace detail
-} // namespace bbt::framework
+}
+}

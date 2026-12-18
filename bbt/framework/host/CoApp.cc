@@ -148,7 +148,12 @@ std::shared_ptr<detail::Registry> MakeRegistry(const AppOptions& options) {
 
 CoApp::CoApp(AppOptions options, std::string name)
     : m_options(std::move(options)),
-      m_object_info(bbt::coroutine::CreateObjectInfo("framework.CoApp", std::move(name))) {
+      m_object_info(bbt::coroutine::CreateObjectInfo("framework.CoApp", std::move(name)))
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+      ,
+      m_diag_flag(0)
+#endif
+{
     m_registry = MakeRegistry(m_options);
     auto registered = _RegisterAppObject();
     if (!registered)
@@ -179,7 +184,12 @@ CoApp::CoApp(AppOptions options, std::string name)
 
 CoApp::CoApp(AppOptions options, struct CoAppSeam seam)
     : m_options(std::move(options)),
-      m_object_info(bbt::coroutine::CreateObjectInfo("framework.CoApp", "app")) {
+      m_object_info(bbt::coroutine::CreateObjectInfo("framework.CoApp", "app"))
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+      ,
+      m_diag_flag(0)
+#endif
+{
     m_registry = MakeRegistry(m_options);
     auto registered = _RegisterAppObject();
     if (!registered)

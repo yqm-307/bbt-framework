@@ -11,6 +11,12 @@
 #include <bbt/framework/Result.hpp>
 #include <bbt/framework/Stats.hpp>
 
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+#include <string_view>
+
+#include <bbt/framework/internal/DiagHooks.hpp>
+#endif
+
 namespace bbt::framework {
 
 /**
@@ -38,6 +44,19 @@ public:
      */
     static SPtr Create(std::size_t mailbox_capacity,
                        ErrorHook on_abnormal = nullptr);
+
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+
+    /**
+     * @brief 在发布邮箱前设置诊断标识；发布后不再修改。
+     *
+     * @param service_name 服务名，邮箱内联保存前 47 字节。
+     * @param service_gen 服务安装代次，未知时为 0。
+     * @param actor_key 串行键，邮箱内联保存前 47 字节。
+     */
+    void SetDiagnosticIdentity(std::string_view service_name, std::uint64_t service_gen,
+                               std::string_view actor_key) noexcept;
+#endif
 
     /**
      * 接纳一条任务。按调用临界区先后定序；满 → err(Overloaded)；
@@ -84,10 +103,30 @@ private:
      */
     void _Drain();
 
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    struct QueuedTask {
+        Task task;
+        diagnostics::detail::RelationToken diag_token{};
+        std::uint64_t enqueued_ns{0};
+        std::uint64_t diag_gen{0};
+    };
+#else
+    using QueuedTask = Task;
+#endif
+
     mutable std::mutex m_mtx;
-    std::deque<Task> m_queue;
+    std::deque<QueuedTask> m_queue;
     bool m_draining = false;
     bool m_closed = false;
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    [[maybe_unused]] std::uint8_t m_diag_flag : 1;
+    char m_diag_service_name[48]{};
+    char m_diag_actor_key[48]{};
+    std::size_t m_diag_key_hash{0};
+    std::uint64_t m_diag_service_gen{0};
+    std::uint64_t m_diag_drain_gen{0};
+    std::uint64_t m_diag_drain_co_id{0};
+#endif
     std::size_t m_peak_queued{0};
     bool m_executing{false};
     std::uint64_t m_enqueued_total{0};

@@ -44,6 +44,10 @@
 #include <bbt/framework/Result.hpp>
 #include <bbt/framework/Stats.hpp>
 
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+#include <bbt/framework/internal/DiagHooks.hpp>
+#endif
+
 namespace bbt::framework {
 
 class CoServiceBase;
@@ -69,8 +73,12 @@ struct Binding {
      * 本 binding 的在途借用数（Unbind 只等自身）
      */
     std::size_t borrows = 0;
-    // 组件封门后，旧代不再可借，但关闭顺序仍依赖这条边。
+
+    /* 组件封门后，旧代不再可借，但关闭顺序仍依赖这条边。 */
     bool cleanup_dependency = false;
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    diagnostics::detail::RelationToken diag_token{};
+#endif
 };
 
 /**
@@ -82,6 +90,14 @@ struct Binding {
  * Registry 的 observer 表中，同样由 `m_mtx` 保护。
  */
 struct RegistryEntry {
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    RegistryEntry() : m_diag_flag(0) {}
+
+private:
+    [[maybe_unused]] std::uint8_t m_diag_flag : 1;
+
+public:
+#endif
     ObjectId id;
     std::uint64_t generation = 0;
     ObjectKind kind = ObjectKind::Service;
@@ -125,7 +141,8 @@ struct RegistryEntry {
      * 超时不预扣，收口须等真实终态。
      */
     std::size_t hooks_in_flight = 0;
-    // 收口重试跳过已完成的 hook，包括等待超时后才成功的 OnStop。
+
+    /* 收口重试跳过已完成的 hook，包括等待超时后才成功的 OnStop。 */
     bool stop_hook_done = false;
     bool uninstall_hook_done = false;
     /**
@@ -147,6 +164,9 @@ struct RegistryEntry {
      * 诊断：收口相位
      */
     std::string destroy_phase;
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    diagnostics::detail::RelationToken diag_token;
+#endif
 };
 
 /**
@@ -190,6 +210,9 @@ struct BindingLease {
     ObjectId component_id;
     ObjectId subject_id;
     std::uint64_t binding_generation = 0;
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    diagnostics::detail::RelationToken diag_token;
+#endif
     ~BindingLease();
 };
 
@@ -218,7 +241,11 @@ public:
     };
 
     explicit Registry(Limits limits) : m_limits(limits) {}
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    ~Registry();
+#else
     ~Registry() = default;
+#endif
     Registry(const Registry&) = delete;
     Registry& operator=(const Registry&) = delete;
 
@@ -532,7 +559,9 @@ private:
                                                   const std::function<bool()>& ready,
                                                   const bbt::coroutine::WaitOptions& options);
 
-        // 接收修改谓词状态的同一把锁，保证摘除与状态更新之间没有登记插入。
+        /**
+         * 接收修改谓词状态的同一把锁，保证摘除与状态更新之间没有登记插入。
+         */
         void NotifyAll(std::unique_lock<std::mutex> lock, std::condition_variable& cv);
 
     private:
@@ -562,7 +591,8 @@ private:
 
     Limits m_limits;
     mutable std::mutex m_mtx;
-    // 按协程而非线程辨别重入，回调允许挂起。
+
+    /* 按协程而非线程辨别重入，回调允许挂起。 */
     std::unordered_set<std::uint64_t> m_binding_callback_coroutines;
 
     /* 入站业务执行协程计数（按协程 id，支持嵌套登记），受 m_mtx 保护。 */
@@ -600,7 +630,7 @@ using ServiceRegistry = Registry;
 using ActorRegistry = Registry;
 using ComponentRegistry = Registry;
 
-} // namespace detail
-} // namespace bbt::framework
+}
+}
 
 #include <bbt/framework/internal/__TRegistry.hpp>

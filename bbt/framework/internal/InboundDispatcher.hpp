@@ -34,6 +34,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -109,6 +110,9 @@ public:
         CoServiceBase* instance = nullptr;
         std::function<bool()> lease_acquire;
         std::function<void()> lease_release;
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+        std::uint64_t service_generation{0};
+#endif
     };
 
     struct ServiceBinding {
@@ -210,7 +214,7 @@ private:
         RequestCounters& service_counts;
     };
 
-    result<ActorMailbox::SPtr> _MailboxFor(PerService& svc,
+    result<ActorMailbox::SPtr> _MailboxFor(PerService& svc, std::string_view service_name,
                                            const std::string& actor_key);
 
     static void _CountRequest(Totals& totals, PerService* svc,

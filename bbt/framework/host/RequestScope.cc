@@ -47,7 +47,12 @@ void EraseScopeEntry(std::uint64_t co_id, std::uint64_t token) {
 }
 
 RequestScope::RequestScope(std::shared_ptr<const RequestContext> ctx)
-    : ctx_(std::move(ctx)), co_id_(bbt::coroutine::GetLocalCoroutineId()) {
+    : ctx_(std::move(ctx)), co_id_(bbt::coroutine::GetLocalCoroutineId())
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+      ,
+      m_diag_flag(0)
+#endif
+{
     std::lock_guard<std::mutex> lk(g_scope_mtx);
     if (!ctx_ || co_id_ == 0) {
         ++g_scope_stats.ignored_invalid_total;
@@ -64,9 +69,23 @@ RequestScope::RequestScope(std::shared_ptr<const RequestContext> ctx)
     }
     ++g_scope_stats.entered_total;
     g_scope_stats.peak_active_scopes = std::max(g_scope_stats.peak_active_scopes, ++g_scope_stats.active_scopes);
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    if (const auto diag_gen = diagnostics::detail::ActiveGeneration(); diag_gen != 0) {
+        const auto& stack = it->second;
+        const auto parent_token = stack.size() > 1 ? stack[stack.size() - 2].token : 0;
+        const std::string_view actor_key = ctx_->actor_key ? std::string_view(*ctx_->actor_key) : std::string_view{};
+        diag_token_ = diagnostics::detail::RecordRelationBegin(
+            diag_gen, diagnostics::RelationKind::RequestScopeBinding, diagnostics::RelationPhase::Active,
+            {}, 0, {}, 0, token_, parent_token, 0, co_id_, ctx_->request_id, actor_key, 0, false);
+    }
+#endif
 }
 
 RequestScope::~RequestScope() {
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    if (diag_token_.valid())
+        diagnostics::detail::RecordRelationEnd(diag_token_, diagnostics::RelationPhase::Released);
+#endif
     if (!ctx_ || co_id_ == 0 || token_ == 0)
         return;
     std::lock_guard<std::mutex> lk(g_scope_mtx);

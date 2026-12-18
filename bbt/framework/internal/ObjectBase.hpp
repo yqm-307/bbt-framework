@@ -7,6 +7,7 @@
  * 这不是新的公共抽象层；业务经 Component / Service / Actor 使用它。
  */
 
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <typeinfo>
@@ -47,7 +48,13 @@ public:
     const bbt::coroutine::CoObjectInfo& GetObjectInfo() const noexcept { return m_object_info; }
 
 protected:
-    ObjectBase() { bbt::coroutine::RequireCoroutineContext(); }
+    ObjectBase()
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+        : m_diag_flag(0)
+#endif
+    {
+        bbt::coroutine::RequireCoroutineContext();
+    }
     virtual ~ObjectBase() noexcept = default;
 
     /**
@@ -68,6 +75,9 @@ protected:
 private:
     bbt::coroutine::CoObjectInfo m_object_info;
     ObjectHandle m_handle;
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    [[maybe_unused]] std::uint8_t m_diag_flag : 1;
+#endif
 
     friend class ::bbt::framework::CoApp;
     friend class detail::Registry;

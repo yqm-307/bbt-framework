@@ -34,6 +34,11 @@ target_link_libraries(bbt_framework PUBLIC bbt::infra_common bbt::infra_http_net
 target_compile_features(bbt_framework PUBLIC cxx_std_17)
 target_compile_options(bbt_framework PRIVATE -Wall -Wextra)
 
+if(BBT_FRAMEWORK_ENABLE_DIAGNOSTICS)
+    target_compile_definitions(bbt_framework PUBLIC BBT_FRAMEWORK_ENABLE_DIAGNOSTICS)
+    target_sources(bbt_framework PRIVATE diagnostic/Diagnostics.cc)
+endif()
+
 # RPC 是框架必需能力：只有公开 V2 target，没有 header 或旧传输降级。
 if(NOT TARGET bbt::infra_rpc_net)
     message(FATAL_ERROR "bbt-framework requires bbt::infra_rpc_net (BBT_INFRA_RPC_NET=ON and pinned protobuf prefix)")

@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(NEED_TEST "编译本仓 unit test 文件" OFF)
+option(BBT_FRAMEWORK_ENABLE_DIAGNOSTICS "Enable on-demand framework diagnostics" OFF)
 option(NEED_EXAMPLE "编译 examples/ 下的可运行示例（Issue #5）" ON)
 
 # Issue #5：双服务资源示例的显式能力开关（默认 OFF）。语义固定为：
@@ -81,6 +82,7 @@ set(BBT_FRAMEWORK_PUBLIC_HEADERS
     AppOptions.hpp
     Object.hpp
     Stats.hpp
+    Diagnostics.hpp
     Component.hpp
     Actor.hpp
     CoService.hpp
@@ -106,6 +108,9 @@ function(bbt_framework_resource name backend resource)
         target_link_libraries(bbt_framework_${name} PRIVATE bbt::infra_common ${backend})
         target_compile_features(bbt_framework_${name} PRIVATE cxx_std_17)
         target_compile_options(bbt_framework_${name} PRIVATE -Wall -Wextra)
+        if(BBT_FRAMEWORK_ENABLE_DIAGNOSTICS)
+            target_compile_definitions(bbt_framework_${name} PRIVATE BBT_FRAMEWORK_ENABLE_DIAGNOSTICS)
+        endif()
         target_sources(bbt_framework PRIVATE $<TARGET_OBJECTS:bbt_framework_${name}>)
 
         set(_tu "${CMAKE_CURRENT_BINARY_DIR}/header_selfcheck/${resource}.cc")
@@ -127,6 +132,7 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/framework-resource-headers.txt" "${_reso
 # MethodTable.hpp，属宿主头而非本汇总头。
 set(BBT_FRAMEWORK_INTERNAL_HEADERS
     internal/AppRuntimeState.hpp
+    internal/DiagHooks.hpp
     internal/MethodTable.hpp
     internal/RequestScope.hpp
     internal/CallOptionsAdapter.hpp

@@ -7,6 +7,10 @@
 #include <bbt/framework/RequestContext.hpp>
 #include <bbt/framework/Stats.hpp>
 
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+#include <bbt/framework/internal/DiagHooks.hpp>
+#endif
+
 namespace bbt::framework {
 
 /**
@@ -31,6 +35,10 @@ private:
     std::shared_ptr<const RequestContext> ctx_;
     std::uint64_t co_id_{0};
     std::uint64_t token_{0};
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    [[maybe_unused]] std::uint8_t m_diag_flag : 1;
+    diagnostics::detail::RelationToken diag_token_;
+#endif
 };
 
 }

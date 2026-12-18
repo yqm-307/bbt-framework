@@ -92,7 +92,7 @@ result<void> CoApp::_StartNetworkPhase(bbt::coroutine::Deadline deadline) {
             }
 
             /**
-             * 实例与 id 同在 Registry 锁内取得。每次发布单独绑定实例和租约，
+             * 实例、id 与诊断所需代次同在 Registry 锁内取得。每次发布单独绑定实例和租约，
              * 已持有旧记录的派发继续使用原绑定。
              */
             std::unique_lock<std::mutex> rlk(m_registry->Mutex());
@@ -103,13 +103,19 @@ result<void> CoApp::_StartNetworkPhase(bbt::coroutine::Deadline deadline) {
                                                    "network bind: service entry vanished: " + name));
             auto* svc = static_cast<CoServiceBase*>(e->object.get());
             const ObjectId service_id = e->id;
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+            const auto service_generation = e->generation;
+#endif
             rlk.unlock();
             auto reg = m_registry;
-            dispatch.emplace(name, InboundDispatcher::ServiceBinding{
-                                       description,
-                                       {svc,
-                                        [reg, service_id] { return reg->AcquireDispatchLease(service_id); },
-                                        [reg, service_id] { reg->ReleaseDispatchLease(service_id); }}});
+            InboundDispatcher::ServiceTarget target{
+                svc,
+                [reg, service_id] { return reg->AcquireDispatchLease(service_id); },
+                [reg, service_id] { reg->ReleaseDispatchLease(service_id); }};
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+            target.service_generation = service_generation;
+#endif
+            dispatch.emplace(name, InboundDispatcher::ServiceBinding{description, std::move(target)});
         }
 
         /**
