@@ -4,7 +4,7 @@ namespace bbt::framework::detail {
 
 template <class Pred>
 bool Registry::MutexCvWait(std::unique_lock<std::mutex>& lk,
-                           bbt::coroutine::Deadline deadline, Pred&& pred) {
+                           bbt::co::Deadline deadline, Pred&& pred) {
     return m_cv.wait_until(lk, deadline, std::forward<Pred>(pred));
 }
 

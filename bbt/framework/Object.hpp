@@ -573,7 +573,7 @@ public:
     /**
      * @brief 设置操作期限。
      */
-    LifecycleOptions& SetDeadline(bbt::coroutine::Deadline d) {
+    LifecycleOptions& SetDeadline(bbt::co::Deadline d) {
         m_deadline = d;
         return *this;
     }
@@ -583,18 +583,18 @@ public:
      * 调用方需要区分「未设」时用 RawDeadline()（Registry/CoApp 据此回填
      * App lifecycle budget）。
      */
-    bbt::coroutine::Deadline Deadline() const noexcept {
-        return m_deadline.value_or(bbt::coroutine::Deadline::max());
+    bbt::co::Deadline Deadline() const noexcept {
+        return m_deadline.value_or(bbt::co::Deadline::max());
     }
     /**
      * @brief 未显式设置时返回空。
      */
-    std::optional<bbt::coroutine::Deadline> RawDeadline() const noexcept {
+    std::optional<bbt::co::Deadline> RawDeadline() const noexcept {
         return m_deadline;
     }
 
 private:
-    std::optional<bbt::coroutine::Deadline> m_deadline;
+    std::optional<bbt::co::Deadline> m_deadline;
 };
 
 /**
@@ -872,19 +872,19 @@ public:
     /**
      * @brief 设置创建期限。
      */
-    CreateOptions& SetDeadline(bbt::coroutine::Deadline d) {
+    CreateOptions& SetDeadline(bbt::co::Deadline d) {
         m_deadline = d;
         return *this;
     }
     /**
      * @brief 已设期限；未设为空。
      */
-    std::optional<bbt::coroutine::Deadline> Deadline() const noexcept {
+    std::optional<bbt::co::Deadline> Deadline() const noexcept {
         return m_deadline;
     }
 
 private:
-    std::optional<bbt::coroutine::Deadline> m_deadline;
+    std::optional<bbt::co::Deadline> m_deadline;
 };
 
 /**

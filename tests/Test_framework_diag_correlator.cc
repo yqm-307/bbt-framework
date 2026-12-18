@@ -26,7 +26,7 @@
 namespace {
 
 namespace corr = bbt::framework::ext::diagnostics;
-namespace co_diag = bbt::coroutine::diagnostics;
+namespace co_diag = bbt::co::diagnostics;
 namespace infra_diag = bbt::infra::diagnostics;
 namespace fw_diag = bbt::framework::diagnostics;
 
@@ -394,7 +394,7 @@ BOOST_AUTO_TEST_CASE(offline_shared_pool_is_grouped_and_truncation_preserves_cou
 
 namespace {
 
-namespace co = bbt::coroutine;
+namespace co = bbt::co;
 namespace fw = bbt::framework;
 namespace inf = bbt::infra;
 namespace http = inf::http;

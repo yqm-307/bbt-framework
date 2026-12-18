@@ -28,8 +28,8 @@ struct RequestContext {
      * Deadline::max() 表示无有限预算；出站适配拒绝生成无有限预算的
      * infra deadline。
      */
-    bbt::coroutine::Deadline deadline =
-        bbt::coroutine::Deadline::max();
+    bbt::co::Deadline deadline =
+        bbt::co::Deadline::max();
     /**
      * 权限上下文：已验证对端身份
      */

@@ -89,7 +89,7 @@
 #include <bbt/framework/internal/NetworkHost.hpp>
 
 namespace fw = bbt::framework;
-namespace co = bbt::coroutine;
+namespace co = bbt::co;
 namespace inf = bbt::infra;
 using Clock = std::chrono::steady_clock;
 
@@ -636,7 +636,7 @@ std::shared_ptr<fw::CoApp> MakeApp(const std::shared_ptr<NullNetHost>& host) {
 template <class F>
 bool RunInManagedCoroutine(F&& fn,
                            std::chrono::milliseconds budget = std::chrono::milliseconds{30000}) {
-    if (bbt::coroutine::IsInCoroutineContext()) {
+    if (bbt::co::IsInCoroutineContext()) {
         fn();
         return true;
     }
@@ -912,7 +912,7 @@ BOOST_AUTO_TEST_CASE(live_redis_resource_lifecycle) {
     std::thread req([&app] { app->RequestShutdown(); });
     req.join();
     BOOST_REQUIRE(RunInManagedCoroutine([&] {
-        bbt::coroutine::WaitOptions wait;
+        bbt::co::WaitOptions wait;
         wait.deadline = Clock::now() + std::chrono::seconds(10);
         BOOST_REQUIRE(bbt_co_await app->CoWaitShutdownRequest(wait));
         BOOST_REQUIRE(bbt_co_await app->CoStop(
@@ -1251,7 +1251,7 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
     std::thread req([&app] { app->RequestShutdown(); });
     req.join();
     BOOST_REQUIRE(RunInManagedCoroutine([&] {
-        bbt::coroutine::WaitOptions wait;
+        bbt::co::WaitOptions wait;
         wait.deadline = Clock::now() + std::chrono::seconds(10);
         BOOST_REQUIRE(bbt_co_await app->CoWaitShutdownRequest(wait));
         BOOST_REQUIRE(bbt_co_await app->CoStop(
@@ -1359,7 +1359,7 @@ BOOST_AUTO_TEST_CASE(live_dispatch_drain_outlives_budget) {
      */
     BOOST_CHECK(ran.load(std::memory_order_acquire));
     BOOST_REQUIRE(RunInManagedCoroutine([&] {
-        bbt::coroutine::WaitOptions wait;
+        bbt::co::WaitOptions wait;
         wait.deadline = Clock::now() + std::chrono::seconds(10);
         BOOST_REQUIRE(bbt_co_await app->CoWaitShutdownRequest(wait));
         BOOST_REQUIRE(bbt_co_await app->CoStop());
@@ -1445,7 +1445,7 @@ BOOST_AUTO_TEST_CASE(live_service_lifetime_bounded_by_stop) {
     app->RequestShutdown();
     BOOST_REQUIRE(DrainDispatch(kWait));
     BOOST_REQUIRE(RunInManagedCoroutine([&] {
-        bbt::coroutine::WaitOptions wait;
+        bbt::co::WaitOptions wait;
         wait.deadline = Clock::now() + std::chrono::seconds(10);
         BOOST_REQUIRE(bbt_co_await app->CoWaitShutdownRequest(wait));
         BOOST_REQUIRE(bbt_co_await app->CoStop());

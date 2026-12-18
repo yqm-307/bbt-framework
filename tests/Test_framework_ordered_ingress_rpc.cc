@@ -47,7 +47,7 @@
 
 namespace fw = bbt::framework;
 namespace inf = bbt::infra;
-namespace co = bbt::coroutine;
+namespace co = bbt::co;
 using Clock = std::chrono::steady_clock;
 
 namespace {

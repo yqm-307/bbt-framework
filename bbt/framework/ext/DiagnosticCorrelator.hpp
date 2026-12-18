@@ -76,9 +76,9 @@ struct CorrelateQuery {
  * @brief 离线关联输入；时间戳必须来自同一进程的单调时钟。
  */
 struct LayerSnapshots {
-    bbt::coroutine::diagnostics::ControlStatus coroutine_status;
-    bbt::coroutine::diagnostics::WaitSnapshot coroutine_waits;
-    bbt::coroutine::diagnostics::WaitAnalysisReport coroutine_analysis;
+    bbt::co::diagnostics::ControlStatus coroutine_status;
+    bbt::co::diagnostics::WaitSnapshot coroutine_waits;
+    bbt::co::diagnostics::WaitAnalysisReport coroutine_analysis;
     bbt::infra::diagnostics::ControlStatus infra_status;
     bbt::infra::diagnostics::RelationSnapshot infra_relations;
     bbt::framework::diagnostics::ControlStatus framework_status;
@@ -103,9 +103,9 @@ struct CorrelatedAttempt {
     std::optional<bbt::framework::diagnostics::RelationRecord> handoff;
     std::optional<bbt::framework::diagnostics::RelationRecord> dispatch;
     std::optional<bbt::framework::diagnostics::RelationRecord> scope_binding;
-    std::vector<bbt::coroutine::diagnostics::ActiveWaitRecord> active_waits;
-    std::vector<bbt::coroutine::diagnostics::SuspectedWaitCycle> suspected_cycles;
-    std::vector<bbt::coroutine::diagnostics::LockHotspotRecord> related_locks;
+    std::vector<bbt::co::diagnostics::ActiveWaitRecord> active_waits;
+    std::vector<bbt::co::diagnostics::SuspectedWaitCycle> suspected_cycles;
+    std::vector<bbt::co::diagnostics::LockHotspotRecord> related_locks;
     std::vector<bbt::infra::diagnostics::RelationRecord> downstream_infra;
     std::vector<bbt::framework::diagnostics::RelationRecord> component_borrows;
 };
@@ -122,7 +122,7 @@ struct ReverseCoroutineAttribution {
     std::uint64_t local_attempt_id{0};
     std::uint64_t scope_token{0};
     std::uint64_t parent_scope_token{0};
-    std::vector<bbt::coroutine::diagnostics::ActiveWaitRecord> active_waits;
+    std::vector<bbt::co::diagnostics::ActiveWaitRecord> active_waits;
 };
 
 /**

@@ -50,7 +50,7 @@ App scope 键为 `(component type, logical name)`；Service/Actor scope 键还�
 
 ## 3. 身份、handle、borrow 与状态值
 
-以下附属值类型随所属公共头声明，不新增 Registry/Session manager 等业务实体。时间：Deadline 为 `bbt::coroutine::Deadline`，本地单调时钟；导出时间为 UTC RFC 3339 字符串。
+以下附属值类型随所属公共头声明，不新增 Registry/Session manager 等业务实体。时间：Deadline 为 `bbt::co::Deadline`，本地单调时钟；导出时间为 UTC RFC 3339 字符串。
 
 ```cpp
 using ObjectId = std::string; // 稳定逻辑 id，不是指针、fd 或 coroutine id
@@ -666,11 +666,12 @@ return app.Run();
 `AdvanceNativeControl`、`MainEngineControl` 及专用 `bbtco_main` 入口）。该方案已被否决：
 宿主入口是普通 `main` + 既有 `bbtco` 注册，`Engine::Create` / `Engine::Run` 由 infra 拥有，
 framework 经 `INetworkHost` 接缝编排网络收口；原生控制线程使用 infra 的公开关闭和回收契约。
+此处否决的是由 framework 自建第二套 `MainEngineControl` / `bbtco_main` 桥接层；使用 `bbtools-coroutine` 公开的 `BBTCO_MAIN*`（含透传 `argc/argv` 的 `BBTCO_MAIN_WITH_*ARGS*`）薄入口宏或 `RuntimeMain::RunWithSetup*` 均属合法宿主入口。
 实现中不存在上述类型。
 
 ### 12.5 对象身份与寿命统计
 
-当前源码使用 `CoApp`、`CoService<...>`、`CoComponent` 与 `CoActor`（`CoActor` 类型存在，实例创建尚未接线）。`CoApp` 与 `detail::ObjectBase` 不再继承 `bbt::coroutine::CoObject` 或通过 `MakeCoObject<T>` 登记，也不维护全局对象表；它们保留 `CoRuntimeOnly` 域约束，仅经 `bbt::coroutine::CreateObjectInfo(...)` 生成轻量对象身份，并由框架本地按 `ObjectKind` 维护常开寿命计数（`GetEntityLifecycleStats`）。
+当前源码使用 `CoApp`、`CoService<...>`、`CoComponent` 与 `CoActor`（`CoActor` 类型存在，实例创建尚未接线）。`CoApp` 与 `detail::ObjectBase` 不再继承 `bbt::co::CoObject` 或通过 `MakeCoObject<T>` 登记，也不维护全局对象表；它们保留 `CoRuntimeOnly` 域约束，仅经 `bbt::co::CreateObjectInfo(...)` 生成轻量对象身份，并由框架本地按 `ObjectKind` 维护常开寿命计数（`GetEntityLifecycleStats`）。
 
 ## 13. 常开基础统计契约（`bbt/framework/Stats.hpp`）
 

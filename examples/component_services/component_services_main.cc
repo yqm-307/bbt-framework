@@ -1,9 +1,10 @@
 /**
  * bbt-framework 组件式服务示例：共享组件、运行期热拔插、hook 与观察者。
  *
- * 形态：普通 main 启动 coroutine runtime，再把场景投递进受管协程；场景内部
- * 只使用公开受管面（CoApp::Create、CoInstall/CoUninstall/CoBind/CoUnbind、
- * CoStart/CoStop/CoObserve、ComponentHandle::Borrow）。不使用 internal/ 缝、
+ * 形态：使用 coroutine 库公开的 BBTCO_MAIN_WITH_SETUP_AND_ARGS() 宏将
+ * argc/argv 透传至 bbtco_main(int argc, char* argv[])；场景内部只使用公开
+ * 受管面（CoApp::Create、CoInstall/CoUninstall/CoBind/CoUnbind、CoStart/
+ * CoStop/CoObserve、ComponentHandle::Borrow）。不使用 internal/ 缝、
  * 不启网络、不依赖 RPC/protobuf。
  *
  * 模式：
@@ -27,13 +28,11 @@
 #include <cerrno>
 #include <chrono>
 #include <climits>
-#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -119,9 +118,9 @@ fw::ServiceOptions ServiceOpts() {
 /**
  * ---- 场景 1：同进程共享 + 热拔插 + hook/observer ----
  */
-void RunHookFailureScenario();
+bbt_co_async void RunHookFailureScenario();
 
-void RunSharedScenario() {
+bbt_co_async void RunSharedScenario() {
     Emit("event=scenario_start mode=shared pid=" + Pid());
 
     auto app = fw::CoApp::Create(MakeAppOptions());
@@ -366,7 +365,7 @@ void RunSharedScenario() {
      * 释放第一个 App 后再跑失败 hook 段落：两个 App 不同时活跃。
      */
     app.reset();
-    RunHookFailureScenario();
+    bbt_co_await RunHookFailureScenario();
 
     Emit("event=scenario_end mode=shared pid=" + Pid() +
          " checks=" + Int(g_checks) + " failures=" + Int(g_failures));
@@ -375,7 +374,7 @@ void RunSharedScenario() {
 /**
  * ---- 场景 2：hook 失败仍被记录，有限 deadline 收口 ----
  */
-void RunHookFailureScenario() {
+bbt_co_async void RunHookFailureScenario() {
     Emit("event=scenario_start mode=hook_failure pid=" + Pid());
     auto app = fw::CoApp::Create(MakeAppOptions());
     if (!app) {
@@ -446,7 +445,7 @@ void RunHookFailureScenario() {
 /**
  * ---- 场景 3：独立进程装配同一业务模块 ----
  */
-void RunNodeScenario(int price_cents) {
+bbt_co_async void RunNodeScenario(int price_cents) {
     Emit("event=scenario_start mode=node pid=" + Pid() +
          " price=" + Int(price_cents));
     auto app = fw::CoApp::Create(MakeAppOptions());
@@ -509,45 +508,19 @@ void RunNodeScenario(int price_cents) {
          " checks=" + Int(g_checks) + " failures=" + Int(g_failures));
 }
 
-/**
- * 把场景投递进受管协程，宿主线程用限时 CV 等它结束（不阻塞 worker）。
- */
-bool RunInManagedCoroutine(const std::function<void()>& fn,
-                           std::chrono::milliseconds budget) {
-    struct Slot {
-        std::mutex mtx;
-        std::condition_variable cv;
-        bool done = false;
-    };
-    auto slot = std::make_shared<Slot>();
-    bool submitted = false;
-    g_scheduler->RegistCoroutineTask(
-        [slot, fn]() {
-            try {
-                fn();
-            } catch (const std::exception& e) {
-                Journal(std::string("event=exception what=") + e.what());
-                ++g_failures;
-            } catch (...) {
-                Journal("event=exception what=unknown");
-                ++g_failures;
-            }
-            std::lock_guard<std::mutex> lk(slot->mtx);
-            slot->done = true;
-            slot->cv.notify_all();
-        },
-        submitted);
-    if (!submitted)
-        return false;
-    std::unique_lock<std::mutex> lk(slot->mtx);
-    return slot->cv.wait_for(lk, budget, [&] { return slot->done; });
-}
-
 struct Args {
     std::string mode = "shared";
     std::string journal;
     int price = 0;
 };
+
+/**
+ * hook 内含字符串/容器操作，默认 12KB 栈偏紧，显式放大。
+ */
+void setup_runtime() {
+    g_bbt_coroutine_config->m_cfg_static_thread_num = 2;
+    g_bbt_coroutine_config->m_cfg_stack_size = 256 * 1024;
+}
 
 bool ParseArgs(int argc, char* argv[], Args* out) {
     if (argc < 2)
@@ -578,7 +551,7 @@ bool ParseArgs(int argc, char* argv[], Args* out) {
 
 } // namespace
 
-int main(int argc, char* argv[]) {
+int bbtco_main(int argc, char* argv[]) {
     Args args;
     if (!ParseArgs(argc, argv, &args)) {
         std::fprintf(stderr,
@@ -599,26 +572,20 @@ int main(int argc, char* argv[]) {
     shop::SetJournal(&Journal);
 
     /**
-     * 普通 main + 协程入口：先配置并启动 runtime，再把场景投递进受管协程。
-     * hook 内含字符串/容器操作，默认 12KB 栈偏紧，显式放大。
+     * 进程总超时由 Python 驱动器（CASE_TIMEOUT_S=90）与 CTest 负责。
      */
-    g_bbt_coroutine_config->m_cfg_static_thread_num = 2;
-    g_bbt_coroutine_config->m_cfg_stack_size = 256 * 1024;
-    g_scheduler->Start();
-
-    bool finished = false;
-    if (args.mode == "shared") {
-        finished = RunInManagedCoroutine(RunSharedScenario,
-                                         std::chrono::seconds{60});
-    } else {
-        finished = RunInManagedCoroutine(
-            [price = args.price] { RunNodeScenario(price); },
-            std::chrono::seconds{60});
-    }
-    if (!finished) {
-        Journal("event=timeout mode=" + args.mode);
-        std::fprintf(stderr, "component_services: scenario timed out\n");
-        return 3;
+    try {
+        if (args.mode == "shared") {
+            bbt_co_await RunSharedScenario();
+        } else {
+            bbt_co_await RunNodeScenario(args.price);
+        }
+    } catch (const std::exception& e) {
+        Journal(std::string("event=exception what=") + e.what());
+        ++g_failures;
+    } catch (...) {
+        Journal("event=exception what=unknown");
+        ++g_failures;
     }
 
     const int rc = g_failures == 0 ? 0 : 1;
@@ -630,3 +597,5 @@ int main(int argc, char* argv[]) {
                  args.mode.c_str(), g_checks, g_failures, rc);
     return rc;
 }
+
+BBTCO_MAIN_WITH_SETUP_AND_ARGS()

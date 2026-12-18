@@ -121,7 +121,7 @@ bbt_co_async result<CoRpcResp> CoServiceBase::call(
     std::string_view service_name, std::string_view method_name,
     const CoRpcReq& request, const RouteFields& custom,
     const CallOptions& options) {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     auto reply = bbt_co_await _CallSend(
         service_name, method_name,
         std::string(kCoRpcPositionalSchema),

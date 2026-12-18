@@ -101,7 +101,7 @@
 #include <bbt/framework/internal/RpcBridge.hpp>
 
 namespace fw = bbt::framework;
-namespace co = bbt::coroutine;
+namespace co = bbt::co;
 namespace inf = bbt::infra;
 using Clock = std::chrono::steady_clock;
 
@@ -303,7 +303,7 @@ fw::AppOptions AppOpts(std::chrono::milliseconds incoming_timeout,
 template <class F>
 bool RunInManagedCoroutine(F&& fn,
                            std::chrono::milliseconds budget = std::chrono::milliseconds{30000}) {
-    if (bbt::coroutine::IsInCoroutineContext()) {
+    if (bbt::co::IsInCoroutineContext()) {
         fn();
         return true;
     }
@@ -383,7 +383,7 @@ struct CombinedBox {
             app->RequestShutdown();
             auto a = app;
             RunInManagedCoroutine([a] {
-                bbt::coroutine::WaitOptions wait;
+                bbt::co::WaitOptions wait;
                 wait.deadline = Clock::now() + std::chrono::seconds(10);
                 auto waited = bbt_co_await a->CoWaitShutdownRequest(wait);
                 (void)waited;
@@ -775,7 +775,7 @@ BOOST_AUTO_TEST_CASE(combined_cache_mongo_business) {
      */
     box.app->RequestShutdown();
     BOOST_REQUIRE(RunInManagedCoroutine([&] {
-        bbt::coroutine::WaitOptions wait;
+        bbt::co::WaitOptions wait;
         wait.deadline = Clock::now() + std::chrono::seconds(10);
         BOOST_REQUIRE(bbt_co_await box.app->CoWaitShutdownRequest(wait));
         BOOST_REQUIRE(bbt_co_await box.app->CoStop());
@@ -986,7 +986,7 @@ BOOST_AUTO_TEST_CASE(combined_shutdown_drains_inflight) {
      * StopIncomplete + wait_handlers_done 失败记录；宿主已同步 Close。
      */
     BOOST_REQUIRE(RunInManagedCoroutine([&] {
-        bbt::coroutine::WaitOptions wait;
+        bbt::co::WaitOptions wait;
         wait.deadline = Clock::now() + std::chrono::seconds(10);
         BOOST_REQUIRE(bbt_co_await box.app->CoWaitShutdownRequest(wait));
         BOOST_REQUIRE(bbt_co_await box.app->CoStop());

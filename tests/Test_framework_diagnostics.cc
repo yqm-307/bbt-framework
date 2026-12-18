@@ -52,7 +52,7 @@ BOOST_AUTO_TEST_CASE(diagnostics_not_compiled) {
 #include <bbt/framework/internal/RequestScope.hpp>
 
 namespace fw = bbt::framework;
-namespace co = bbt::coroutine;
+namespace co = bbt::co;
 namespace inf = bbt::infra;
 using namespace std::chrono_literals;
 
@@ -274,7 +274,7 @@ public:
         if (state->calls.fetch_add(1, std::memory_order_relaxed) == 0) {
             bool submitted = false;
             g_scheduler->RegistCoroutineTask([state] {
-                state->child_coroutine_id.store(bbt::coroutine::GetLocalCoroutineId());
+                state->child_coroutine_id.store(bbt::co::GetLocalCoroutineId());
                 const auto ctx = fw::CurrentRequestContext();
                 state->child_context_invalid.store(!ctx && ctx.error().code == fw::ErrorCode::InvalidContext);
                 state->child_finished.Notify();

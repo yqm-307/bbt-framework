@@ -96,7 +96,7 @@
 #include <bbt/framework/internal/RpcBridge.hpp>
 
 namespace fw = bbt::framework;
-namespace co = bbt::coroutine;
+namespace co = bbt::co;
 namespace inf = bbt::infra;
 using Clock = std::chrono::steady_clock;
 

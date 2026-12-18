@@ -35,7 +35,7 @@ namespace detail {
  * 不可复制、不可移动。析构为 protected 且 noexcept，对象只能经 Registry 的
  * 类型化 deleter 销毁。
  */
-class ObjectBase : public bbt::coroutine::CoRuntimeOnly {
+class ObjectBase : public bbt::co::CoRuntimeOnly {
 public:
     ObjectBase(const ObjectBase&) = delete;
     ObjectBase& operator=(const ObjectBase&) = delete;
@@ -45,7 +45,7 @@ public:
      *
      * @return 随对象存活的非拥有引用；业务构造期间尚未分配身份。
      */
-    const bbt::coroutine::CoObjectInfo& GetObjectInfo() const noexcept { return m_object_info; }
+    const bbt::co::CoObjectInfo& GetObjectInfo() const noexcept { return m_object_info; }
 
 protected:
     ObjectBase()
@@ -53,7 +53,7 @@ protected:
         : m_diag_flag(0)
 #endif
     {
-        bbt::coroutine::RequireCoroutineContext();
+        bbt::co::RequireCoroutineContext();
     }
     virtual ~ObjectBase() noexcept = default;
 
@@ -73,7 +73,7 @@ protected:
         const std::type_info& type, std::string_view name) const;
 
 private:
-    bbt::coroutine::CoObjectInfo m_object_info;
+    bbt::co::CoObjectInfo m_object_info;
     ObjectHandle m_handle;
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
     [[maybe_unused]] std::uint8_t m_diag_flag : 1;

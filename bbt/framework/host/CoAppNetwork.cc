@@ -66,7 +66,7 @@ void CoApp::_BindEgressToService(const std::string& service_name) {
     svc->_BindNetwork(_MakeEgress());
 }
 
-result<void> CoApp::_StartNetworkPhase(bbt::coroutine::Deadline deadline) {
+result<void> CoApp::_StartNetworkPhase(bbt::co::Deadline deadline) {
     std::map<std::string, InboundDispatcher::ServiceBinding> dispatch;
     {
         std::lock_guard<std::mutex> lk(m_net_mtx);
@@ -139,7 +139,7 @@ result<void> CoApp::_StartNetworkPhase(bbt::coroutine::Deadline deadline) {
     return result<void>::ok();
 }
 
-result<void> CoApp::_DrainNetwork(bbt::coroutine::Deadline deadline) {
+result<void> CoApp::_DrainNetwork(bbt::co::Deadline deadline) {
     return _RunNetworkTask(NetworkTask::Drain, deadline, "stop: handler drain wait did not complete");
 }
 

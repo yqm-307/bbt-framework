@@ -28,7 +28,7 @@ struct RequestScopeDiagMeta {
  *
  * 内层作用域遮蔽外层；必须在所属协程退出前析构。不支持原生线程绑定。
  */
-class RequestScope : public bbt::coroutine::CoRuntimeOnly {
+class RequestScope : public bbt::co::CoRuntimeOnly {
 public:
     /**
      * @brief 绑定当前协程；上下文为空或不在受管协程时不登记。

@@ -50,7 +50,7 @@ result<bbt::infra::rpc::Response> DispatchInboundForTest(
 /**
  * Registry 拥有业务对象；App self entry 与观察索引均不反向保活 App。
  */
-class CoApp : public bbt::coroutine::CoRuntimeOnly {
+class CoApp : public bbt::co::CoRuntimeOnly {
     /**
      * 测试缝构造与测试侧入站分发观察口（internal/CoAppSeam.hpp）。
      */
@@ -83,7 +83,7 @@ public:
      *
      * @return 随 App 存活的非拥有引用。
      */
-    const bbt::coroutine::CoObjectInfo& GetObjectInfo() const noexcept { return m_object_info; }
+    const bbt::co::CoObjectInfo& GetObjectInfo() const noexcept { return m_object_info; }
 
     /**
      * @brief 安装受管组件（App/Service/Actor scope）。
@@ -262,7 +262,7 @@ public:
     ObjectHandle Handle() const;
 
     bbt_co_async result<void> CoWaitShutdownRequest(
-        const bbt::coroutine::WaitOptions& wait = {});
+        const bbt::co::WaitOptions& wait = {});
 
     /**
      * @brief 安装接收端有序流授权。
@@ -381,7 +381,7 @@ private:
     template <class T>
     result<void> _RunHookCo(
         const ObjectId& id, result<void> (T::*hook)(),
-        const char* phase, bbt::coroutine::Deadline deadline,
+        const char* phase, bbt::co::Deadline deadline,
         bool remember_stop = false);
     /**
      * 安装/卸载 hook 在已通过门禁的调用协程内、Registry 锁外执行。
@@ -405,7 +405,7 @@ private:
     template <class T, class Abort>
     result<void> _EnsureHookSettled(
         const ObjectId& id, result<void> (T::*hook)(),
-        const char* op_name, bbt::coroutine::Deadline deadline,
+        const char* op_name, bbt::co::Deadline deadline,
         Abort&& abort);
     /**
      * 对象收口尾部：撤销其签发的 observer token、FinishDestroy 移除登记、
@@ -481,7 +481,7 @@ private:
      * 未启动对象；各步独立推进，失败只记 LifecycleFailure 不中断回退。
      */
     void _RollbackStart(const std::vector<ObjectId>& started,
-                        bbt::coroutine::Deadline deadline) noexcept;
+                        bbt::co::Deadline deadline) noexcept;
     result<void> _PauseImpl(const LifecycleOptions& life);
     result<void> _ResumeImpl(const LifecycleOptions& life);
     result<void> _StopImpl(const LifecycleOptions& life);
@@ -513,16 +513,16 @@ private:
         Drain,
         Close
     };
-    result<void> _RunNetworkTask(NetworkTask task, bbt::coroutine::Deadline deadline,
+    result<void> _RunNetworkTask(NetworkTask task, bbt::co::Deadline deadline,
                                  const char* timeout_message);
-    result<void> _StartNetworkPhase(bbt::coroutine::Deadline deadline);
+    result<void> _StartNetworkPhase(bbt::co::Deadline deadline);
     /**
      * 收口期网络步骤：StopAccepting → 在 native 辅助线程等宿主排空
      * （协程路径不经 std::cv 阻塞 worker），排空被证实返回 ok；预算耗尽
      * 或宿主 Close 打断都表示「排空未被证实」，如实透出错误。
      */
-    result<void> _DrainNetwork(bbt::coroutine::Deadline deadline);
-    bool _CloseNetwork(bbt::coroutine::Deadline deadline);
+    result<void> _DrainNetwork(bbt::co::Deadline deadline);
+    bool _CloseNetwork(bbt::co::Deadline deadline);
     /**
      * 入站分发入口（机器面）：由入站线桥（InstallRpcAdmission）在
      * 受管协程内调用；未启动/已收束 → err(RuntimeUnavailable)。
@@ -542,15 +542,15 @@ private:
      * Component（后两者按依赖逆拓扑）。各分支独立推进，失败记
      * LifecycleFailure 并继续。
      */
-    void _StopAll(bbt::coroutine::Deadline deadline);
+    void _StopAll(bbt::co::Deadline deadline);
     result<void> _DestroyService(const ObjectId& id,
-                                 bbt::coroutine::Deadline deadline,
+                                 bbt::co::Deadline deadline,
                                  bool uninstall = false);
     result<void> _FinishService(const ObjectId& id, const char* operation,
                                 ObjectState incomplete_state);
     result<void> _DestroyComponent(const ObjectId& id,
-                                   bbt::coroutine::Deadline deadline);
-    void _DestroyActor(const ObjectId& id, bbt::coroutine::Deadline deadline);
+                                   bbt::co::Deadline deadline);
+    void _DestroyActor(const ObjectId& id, bbt::co::Deadline deadline);
     /**
      * 记录清理失败的原因，标记未完成并结束本次操作。
      */
@@ -574,7 +574,7 @@ private:
                                const ObjectId& target_id) const;
 
     const AppOptions m_options;
-    const bbt::coroutine::CoObjectInfo m_object_info;
+    const bbt::co::CoObjectInfo m_object_info;
     std::shared_ptr<detail::Registry> m_registry;
     std::atomic<AppState> m_state{AppState::Created};
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
@@ -620,7 +620,7 @@ private:
      * 请求只置持久 flag 并通知单一 Co waiter，不执行 Stop。
      */
     std::mutex m_run_mtx;
-    std::shared_ptr<bbt::coroutine::sync::CoWaiter> m_shutdown_waiter;
+    std::shared_ptr<bbt::co::sync::CoWaiter> m_shutdown_waiter;
 
     /**
      * 生命周期 hook 当前执行协程 id（0=无）：hook 内同协程再调生命周期

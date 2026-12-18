@@ -91,7 +91,7 @@ public:
         return fw::result<void>::ok();
     }
     void StopAccepting() noexcept override { _Record("net.stop_accepting"); }
-    fw::result<void> WaitHandlersDone(bbt::coroutine::Deadline) override {
+    fw::result<void> WaitHandlersDone(bbt::co::Deadline) override {
         _Record("net.wait_handlers");
         return fw::result<void>::ok();
     }
@@ -304,7 +304,7 @@ void CheckNetworkNeverStarted(const StubNetHost& host) {
 template <class F>
 bool RunInManagedCoroutine(F&& fn,
                            std::chrono::milliseconds budget = std::chrono::milliseconds{10000}) {
-    if (bbt::coroutine::IsInCoroutineContext()) {
+    if (bbt::co::IsInCoroutineContext()) {
         fn();
         return true;
     }
@@ -455,7 +455,7 @@ CO_TEST_CASE(factory_resources_start_and_close_in_order) {
      */
     std::thread req([&app] { app->RequestShutdown(); });
     req.join();
-    bbt::coroutine::WaitOptions wait;
+    bbt::co::WaitOptions wait;
     wait.deadline = Clock::now() + std::chrono::seconds(5);
     BOOST_REQUIRE(bbt_co_await app->CoWaitShutdownRequest(wait));
     BOOST_REQUIRE(bbt_co_await app->CoStop());
@@ -633,7 +633,7 @@ CO_TEST_CASE(resource_close_after_handler_drain) {
     BOOST_REQUIRE(bbt_co_await app->CoStart());
     std::thread req([&app] { app->RequestShutdown(); });
     req.join();
-    bbt::coroutine::WaitOptions wait;
+    bbt::co::WaitOptions wait;
     wait.deadline = Clock::now() + std::chrono::seconds(5);
     BOOST_REQUIRE(bbt_co_await app->CoWaitShutdownRequest(wait));
     BOOST_REQUIRE(bbt_co_await app->CoStop());
@@ -661,7 +661,7 @@ CO_TEST_CASE(resource_close_synchronous_and_idempotent) {
     BOOST_REQUIRE(bbt_co_await app->CoStart());
     std::thread req([&app] { app->RequestShutdown(); });
     req.join();
-    bbt::coroutine::WaitOptions wait;
+    bbt::co::WaitOptions wait;
     wait.deadline = Clock::now() + std::chrono::seconds(5);
     BOOST_REQUIRE(bbt_co_await app->CoWaitShutdownRequest(wait));
     BOOST_REQUIRE(bbt_co_await app->CoStop());

@@ -150,7 +150,7 @@ public:
      * 在 worker 上 std::cv 阻塞，改在本 waiter 上挂起；任务体结束经
      * NoteHookSettled 在计数归零时 Notify。懒创建（仅协程等待时分配）。
      */
-    std::shared_ptr<bbt::coroutine::sync::CoWaiter> hook_settled_waiter;
+    std::shared_ptr<bbt::co::sync::CoWaiter> hook_settled_waiter;
 
     /**
      * 控制面互斥
@@ -250,10 +250,10 @@ public:
     Registry& operator=(const Registry&) = delete;
 
     const Limits& GetLimits() const noexcept { return m_limits; }
-    bbt::coroutine::Deadline DefaultDeadline() const {
+    bbt::co::Deadline DefaultDeadline() const {
         return std::chrono::steady_clock::now() + m_limits.lifecycle_budget;
     }
-    bbt::coroutine::Deadline ResolveDeadline(
+    bbt::co::Deadline ResolveDeadline(
         const LifecycleOptions& life) const {
         if (auto d = life.RawDeadline())
             return *d;
@@ -265,13 +265,13 @@ public:
      * 返回的是本轮唯一绝对 deadline，同一轮收口的各子步骤共享它、不得
      * 各自重置为新窗口。
      */
-    bbt::coroutine::Deadline ResolveShutdownDeadline(
+    bbt::co::Deadline ResolveShutdownDeadline(
         const LifecycleOptions& life) const {
         if (auto d = life.RawDeadline())
             return *d;
         return std::chrono::steady_clock::now() + m_limits.shutdown_budget;
     }
-    bbt::coroutine::Deadline DeadlineFromNow() const {
+    bbt::co::Deadline DeadlineFromNow() const {
         return DefaultDeadline();
     }
 
@@ -284,7 +284,7 @@ public:
      */
     template <class Pred>
     bool MutexCvWait(std::unique_lock<std::mutex>& lk,
-                     bbt::coroutine::Deadline deadline, Pred&& pred);
+                     bbt::co::Deadline deadline, Pred&& pred);
 
     /**
      * 锁内稳定迭代：返回全部条目的 ObjectId（指针/引用会随 erase 失效，
@@ -364,7 +364,7 @@ public:
      * 只标记 inactive；调用方解锁后继续排空。
      */
     void RevokeObserversOfLocked(std::string_view observer_id);
-    result<void> DrainObserversOf(const ObjectId& observer_id, bbt::coroutine::Deadline deadline);
+    result<void> DrainObserversOf(const ObjectId& observer_id, bbt::co::Deadline deadline);
     /**
      * 排空并抹除指定对象的 inactive observer 记录（等其 in_flight 归零；
      * 调用方不得持 m_mtx）。已取得 lease 的回调在返回前完成；尚未派发的
@@ -408,16 +408,16 @@ public:
     void RetireSubjectBindingsLocked(const ObjectId& subject_id);
     void RetireTargetBindingsLocked(RegistryEntry& target);
     result<void> DrainSubjectBorrows(const ObjectId& subject_id,
-                                     bbt::coroutine::Deadline deadline);
+                                     bbt::co::Deadline deadline);
     void ReleaseBorrow(const ObjectId& component_id,
                        const ObjectId& subject_id,
                        std::uint64_t binding_generation) noexcept;
     result<void> WaitBorrowsDrained(std::string_view component_id,
-                                    bbt::coroutine::Deadline deadline);
+                                    bbt::co::Deadline deadline);
     result<void> WaitBindingDrained(const ObjectId& component_id,
                                     const ObjectId& subject_id,
                                     std::uint64_t binding_generation,
-                                    bbt::coroutine::Deadline deadline);
+                                    bbt::co::Deadline deadline);
     bool EraseBindingLocked(RegistryEntry& target,
                             const ObjectId& subject_id, std::uint64_t generation);
 
@@ -432,10 +432,10 @@ public:
      * 协程等待位（懒创建）：Co* 入口遇前序在途 hook 时在其上挂起至归零；
      * 宿主路径仍走 m_cv（MutexCvWait），两等待域共享同一 hooks_in_flight。
      */
-    std::shared_ptr<bbt::coroutine::sync::CoWaiter>
+    std::shared_ptr<bbt::co::sync::CoWaiter>
     HookSettledWaiterLocked(RegistryEntry& e) {
         if (!e.hook_settled_waiter)
-            e.hook_settled_waiter = bbt::coroutine::sync::CoWaiter::Create();
+            e.hook_settled_waiter = bbt::co::sync::CoWaiter::Create();
         return e.hook_settled_waiter;
     }
 
@@ -554,10 +554,10 @@ public:
 private:
     class WaitList {
     public:
-        bbt::coroutine::WaitStatus WaitUntilReady(std::mutex& mutex,
-                                                  const std::shared_ptr<bbt::coroutine::sync::CoWaiter>& waiter,
-                                                  const std::function<bool()>& ready,
-                                                  const bbt::coroutine::WaitOptions& options);
+        bbt::co::WaitStatus WaitUntilReady(std::mutex& mutex,
+                                           const std::shared_ptr<bbt::co::sync::CoWaiter>& waiter,
+                                           const std::function<bool()>& ready,
+                                           const bbt::co::WaitOptions& options);
 
         /**
          * 接收修改谓词状态的同一把锁，保证摘除与状态更新之间没有登记插入。
@@ -565,11 +565,11 @@ private:
         void NotifyAll(std::unique_lock<std::mutex> lock, std::condition_variable& cv);
 
     private:
-        std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>> m_waiters;
+        std::vector<std::shared_ptr<bbt::co::sync::CoWaiter>> m_waiters;
     };
 
     result<void> _WaitCoDrain(WaitList& waiters, const std::function<bool()>& ready,
-                              bbt::coroutine::Deadline deadline, const char* context);
+                              bbt::co::Deadline deadline, const char* context);
     void _RegisterInboundExecution(std::uint64_t coroutine_id);
     void _UnregisterInboundExecution(std::uint64_t coroutine_id) noexcept;
     bool _IsInboundExecution(std::uint64_t coroutine_id) const noexcept;

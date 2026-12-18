@@ -115,7 +115,7 @@
 #include <bbt/framework/internal/RpcBridge.hpp>
 
 namespace fw = bbt::framework;
-namespace co = bbt::coroutine;
+namespace co = bbt::co;
 namespace inf = bbt::infra;
 using Clock = std::chrono::steady_clock;
 
@@ -128,7 +128,7 @@ template <typename T>
 struct ExposesHttpServer<T, std::void_t<decltype(std::declval<T&>().http_server())>> : std::true_type {};
 
 static_assert(!ExposesHttpServer<fw::InfraHttpHost>::value);
-static_assert(!bbt::coroutine::HasCoDomainRestriction_v<bbt::framework::InfraHttpHost>);
+static_assert(!bbt::co::HasCoDomainRestriction_v<bbt::framework::InfraHttpHost>);
 
 /**
  * ── 测试屏障原语（std CV，无 sleep 凑时序）──
@@ -793,7 +793,7 @@ constexpr int kExitStopIncomplete = 4;
 template <class F>
 bool RunInManagedCoroutine(F&& fn,
                            std::chrono::milliseconds budget = std::chrono::milliseconds{10000}) {
-    if (bbt::coroutine::IsInCoroutineContext()) {
+    if (bbt::co::IsInCoroutineContext()) {
         fn();
         return true;
     }

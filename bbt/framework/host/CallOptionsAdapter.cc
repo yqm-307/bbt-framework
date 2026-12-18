@@ -4,11 +4,11 @@
 
 namespace bbt::framework {
 
-result<bbt::coroutine::Deadline> ResolveCallDeadline(
+result<bbt::co::Deadline> ResolveCallDeadline(
     const RequestContext* parent,
-    std::optional<bbt::coroutine::Deadline> deadline,
-    bbt::coroutine::Deadline now) {
-    using bbt::coroutine::Deadline;
+    std::optional<bbt::co::Deadline> deadline,
+    bbt::co::Deadline now) {
+    using bbt::co::Deadline;
 
     auto effective = deadline.value_or(Deadline::max());
     if (parent)

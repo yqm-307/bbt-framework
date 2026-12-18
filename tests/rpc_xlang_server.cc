@@ -98,10 +98,10 @@ result<rpc::Response> XlangRpcHandler(const rpc::Request& request,
 }
 
 void RuntimeSetup() {
-    auto* cfg = bbt::coroutine::detail::GlobalConfig::GetInstance().get();
+    auto* cfg = bbt::co::detail::GlobalConfig::GetInstance().get();
     cfg->m_cfg_static_thread_num = 4;
     if (!g_scheduler->IsInitialized())
-        g_scheduler->Start(bbt::coroutine::SCHE_START_OPT_SCHE_THREAD);
+        g_scheduler->Start(bbt::co::SCHE_START_OPT_SCHE_THREAD);
 
     NetworkLimits limits{};
     limits.max_connections = 16;

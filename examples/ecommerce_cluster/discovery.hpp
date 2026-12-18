@@ -143,7 +143,7 @@ private:
         bool done{false};
         std::optional<bbt::infra::result<void>> void_result;
         std::optional<bbt::infra::result<bbt::infra::consul::ServiceSnapshot>> snapshot_result;
-        bbt::coroutine::sync::CoWaiter::SPtr waiter;
+        bbt::co::sync::CoWaiter::SPtr waiter;
     };
 
     ConsulDiscoveryComponent(Options options,
@@ -178,9 +178,9 @@ private:
     std::string m_registered_id;
     std::string m_registered_service;
 
-    bbt::coroutine::sync::CoWaiter m_owner_wake;
-    bbt::coroutine::sync::CoWaiter m_owner_start_wake;
-    bbt::coroutine::sync::CoWaiter m_owner_done_wake;
+    bbt::co::sync::CoWaiter m_owner_wake;
+    bbt::co::sync::CoWaiter m_owner_start_wake;
+    bbt::co::sync::CoWaiter m_owner_done_wake;
     bool m_owner_started{false};
     bool m_owner_ready{false};
     bool m_owner_start_done{false};

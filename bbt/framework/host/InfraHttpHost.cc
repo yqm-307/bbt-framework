@@ -53,7 +53,7 @@ struct InfraHttpHost::NativeEngineHolder {
     explicit NativeEngineHolder(std::shared_ptr<HandlerState> handlers)
         : state(std::move(handlers)) {}
 
-    result<void> Finalize(bbt::coroutine::Deadline deadline, bool on_reaper, bool& needs_reaper);
+    result<void> Finalize(bbt::co::Deadline deadline, bool on_reaper, bool& needs_reaper);
 
     const std::shared_ptr<HandlerState> state;
 
@@ -216,7 +216,7 @@ result<void> InfraHttpHost::Create() {
 result<bbt::infra::http::Response> InfraHttpHost::_InvokeHttp(
     const std::shared_ptr<HandlerState>& state, bbt::infra::IncomingCallContext ctx,
     bbt::infra::http::IncomingRequest request) {
-    const auto id = bbt::coroutine::GetLocalCoroutineId();
+    const auto id = bbt::co::GetLocalCoroutineId();
     {
         std::lock_guard<std::mutex> lock(state->mtx);
         if (!state->open) {
@@ -305,7 +305,7 @@ bbt_co_async void InfraHttpHost::_SubmitRpcWorkers(const std::shared_ptr<Handler
                                 state->rpc_work.Notify();
                             return true;
                         },
-                        nullptr) == bbt::coroutine::WaitStatus::Completed)
+                        nullptr) == bbt::co::WaitStatus::Completed)
                     continue;
             } catch (...) {
                 (void)0;
@@ -516,20 +516,20 @@ void InfraHttpHost::StopAccepting() noexcept {
 }
 
 bool InfraHttpHost::IsCurrentHandler() const {
-    const auto id = bbt::coroutine::GetLocalCoroutineId();
+    const auto id = bbt::co::GetLocalCoroutineId();
     std::lock_guard<std::mutex> lock(m_state->mtx);
     return id != 0 && m_state->active_handlers.count(id) != 0;
 }
 
-result<void> InfraHttpHost::WaitHandlersDone(bbt::coroutine::Deadline deadline) {
-    if (bbt::coroutine::IsInCoroutineContext())
+result<void> InfraHttpHost::WaitHandlersDone(bbt::co::Deadline deadline) {
+    if (bbt::co::IsInCoroutineContext())
         return result<void>::err(MakeError(ErrorCode::InvalidContext, "handler drain requires a native control thread"));
     {
         std::unique_lock<std::mutex> lock(m_state->mtx);
         if (m_state->close_reason)
             return result<void>::err(*m_state->close_reason);
         if (m_state->http_start) {
-            if (deadline == bbt::coroutine::Deadline::max())
+            if (deadline == bbt::co::Deadline::max())
                 return result<void>::err(MakeError(ErrorCode::InvalidArgument, "HTTP drain requires a finite deadline"));
             if (!m_state->http_deadline || deadline > *m_state->http_deadline)
                 m_state->http_deadline = deadline;
@@ -546,7 +546,7 @@ result<void> InfraHttpHost::WaitHandlersDone(bbt::coroutine::Deadline deadline) 
             return *m_state->http_done;
         }
         const auto handlers_done = [this] { return m_state->inflight == 0 || m_state->close_reason.has_value(); };
-        if (deadline == bbt::coroutine::Deadline::max())
+        if (deadline == bbt::co::Deadline::max())
             m_state->cv.wait(lock, handlers_done);
         else if (!m_state->cv.wait_until(lock, deadline, handlers_done))
             return result<void>::err(
@@ -573,7 +573,7 @@ result<void> InfraHttpHost::WaitHandlersDone(bbt::coroutine::Deadline deadline) 
             const auto sealed = [this] {
                 return m_state->rpc_server_sealed || m_state->close_reason.has_value() || !m_state->rpc_owner_pending;
             };
-            if (deadline == bbt::coroutine::Deadline::max())
+            if (deadline == bbt::co::Deadline::max())
                 m_state->cv.wait(lock, sealed);
             else if (!m_state->cv.wait_until(lock, deadline, sealed))
                 return result<void>::err(MakeError(ErrorCode::TimedOut, "RPC server has not sealed"));
@@ -618,8 +618,8 @@ void InfraHttpHost::Close(bbt::infra::Error reason) noexcept {
     }
 }
 
-result<void> InfraHttpHost::FinalizeNative(bbt::coroutine::Deadline deadline) {
-    if (bbt::coroutine::IsInCoroutineContext())
+result<void> InfraHttpHost::FinalizeNative(bbt::co::Deadline deadline) {
+    if (bbt::co::IsInCoroutineContext())
         return result<void>::err(MakeError(ErrorCode::InvalidContext, "Engine finalization requires a native control thread"));
     bool needs_reaper = false;
     auto finalized = m_native->Finalize(deadline, false, needs_reaper);
@@ -637,9 +637,9 @@ result<void> InfraHttpHost::FinalizeNative(bbt::coroutine::Deadline deadline) {
 }
 
 result<void> InfraHttpHost::NativeEngineHolder::Finalize(
-    bbt::coroutine::Deadline deadline, bool on_reaper, bool& needs_reaper) {
+    bbt::co::Deadline deadline, bool on_reaper, bool& needs_reaper) {
     std::unique_lock<std::timed_mutex> native(operations, std::defer_lock);
-    if (deadline == bbt::coroutine::Deadline::max())
+    if (deadline == bbt::co::Deadline::max())
         native.lock();
     else if (!native.try_lock_until(deadline))
         return result<void>::err(MakeError(ErrorCode::TimedOut, "Engine native control is still active"));
@@ -653,7 +653,7 @@ result<void> InfraHttpHost::NativeEngineHolder::Finalize(
         const auto settled = [this] {
             return !state->http_owner_pending && !state->rpc_owner_pending && state->inflight == 0;
         };
-        if (deadline == bbt::coroutine::Deadline::max())
+        if (deadline == bbt::co::Deadline::max())
             state->cv.wait(lock, settled);
         else if (!state->cv.wait_until(lock, deadline, settled))
             return result<void>::err(MakeError(ErrorCode::TimedOut, "protocol owners or inbound handlers have not settled"));

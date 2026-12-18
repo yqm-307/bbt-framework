@@ -207,7 +207,7 @@ public:
     fw::result<void> Create() override { return fw::result<void>::ok(); }
     fw::result<void> Start() override { return fw::result<void>::ok(); }
     void StopAccepting() noexcept override {}
-    fw::result<void> WaitHandlersDone(bbt::coroutine::Deadline) override {
+    fw::result<void> WaitHandlersDone(bbt::co::Deadline) override {
         return fw::result<void>::ok();
     }
     void Close() noexcept override {}
@@ -246,7 +246,7 @@ S* ManagedService(fw::CoApp& app, std::shared_ptr<void>& owner) {
 template <class F>
 bool RunInManagedCoroutine(F&& fn,
                            std::chrono::milliseconds budget = std::chrono::milliseconds{5000}) {
-    if (bbt::coroutine::IsInCoroutineContext()) {
+    if (bbt::co::IsInCoroutineContext()) {
         fn();
         return true;
     }

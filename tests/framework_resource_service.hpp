@@ -47,7 +47,7 @@
 namespace fw8test {
 
 namespace fw = bbt::framework;
-namespace co = bbt::coroutine;
+namespace co = bbt::co;
 namespace inf = bbt::infra;
 
 /**

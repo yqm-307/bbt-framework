@@ -10,7 +10,7 @@
 | 文件 | 作用 |
 |---|---|
 | `store.hpp` | 业务复用模块：`PriceBook` 组件、`CatalogService`、`CartService` |
-| `component_services_main.cc` | 普通 `main` + 受管协程入口；`shared` / `node` 两种模式 |
+| `component_services_main.cc` | `BBTCO_MAIN_WITH_SETUP_AND_ARGS()` 受管主协程入口；`shared` / `node` 两种模式 |
 | `component_services_run.py` | Python 标准库驱动器：并发拉起自有进程、解析 journal、断言、清理 |
 | `CMakeLists.txt` | `component_services` 可执行目标 + `examples.component_services` CTest |
 
@@ -49,7 +49,7 @@
 
 唯一配置、构建与聚焦测试命令见[示例总览的运行入口](../README.md#运行-component_services)。
 `NEED_TEST=ON` 会触发仓库强制 wire 验收，因此需要 protobuf 3.21.12 前缀、infra
-HTTP/RPC 开关，以及 HEAD 为 `b0ba3e0239c06bf91a874f988187c7e2f56bf13d` 的完整
+HTTP/RPC 开关，以及 HEAD 为 `a3b2b8dab5efe3419a275982f3db103431f13d96` 的完整
 coroutine Git checkout；无 `.git` 的 archive 树不满足前置条件。
 
 手动 journal 请按总览中的 `build/local` 自有临时目录示例执行。
@@ -64,14 +64,15 @@ PASS old_handle_closed                      code=...
 component_services mode=shared checks=47 failures=0 rc=0
 ```
 
-退出码 `0` = 全部检查通过，`1` = 有失败检查，`3` = 场景超时，`90` = 用法错误，
-`6` = journal 打不开。journal 每行是 `event=<名> k=v ...`（值不含空格），
+退出码 `0` = 全部检查通过，`1` = 有失败检查，`90` = 用法错误，
+`6` = journal 打不开（二进制自身不再做场景级总超时，驱动器以 `CASE_TIMEOUT_S = 90`、
+CTest 以 `TIMEOUT 180` 控制进程超时；手动运行如需超时须自行加进程级超时）。journal 每行是 `event=<名> k=v ...`（值不含空格），
 `event=check ... ok=1|0` 是机器判定入口；驱动器同时核对必需 check 集合、
 hook 顺序、两个版本的 `cart_total` 以及两个 node 进程的 PID/总额。
 
 `node --price` 接受完整十进制整数，范围为 `0..INT_MAX/2`（含端点）；固定每行
 购物车数量为 2，因此此上界保证总额仍能由 `int` 表示。空值、非数值、尾随字符、
-负值和越界值均作为用法错误返回 `90`，并在启动 runtime 或打开 journal 前拒绝。
+负值和越界值均在受管主协程入口校验并返回 `90`，不会打开 journal 或装配业务组件。
 
 ## 边界（不宣称）
 
