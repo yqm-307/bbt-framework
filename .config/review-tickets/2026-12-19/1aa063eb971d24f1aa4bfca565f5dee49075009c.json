@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-19",
+  "commit": "1aa063eb971d24f1aa4bfca565f5dee49075009c",
+  "base": "50b6ce7bb2a29a53d8dbb2b469a2a67d4c5cd453",
+  "result": "pass",
+  "reviewer": "acpx reviewer (read-only)",
+  "summary": "独立只读 reviewer 复核 50b6ce7bb2a2..1aa063eb971d（deps.lock 锁定 bbtools-infra d914ff27abf2847a2077930af019313354215236 与 27 个 C/C++ 文件 36 处 #include 路径迁移）：36/36 新路径存在、全仓 117 处 bbt/infra/*.hpp 引用全部解析、10 类头文件迁移语义等价、无非预期行为或构建开关变化，PASS，无 P0-P3 发现。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "独立只读 reviewer 按 docs/review.md 审查 50b6ce7bb2a2..1aa063eb971d（review_prep.py 报告 0 候选），确认全部 #include 与 deps.lock 正确且无 P0-P3 问题。",
+      "evidence": {
+        "reviewer": "acpx reviewer (read-only)",
+        "scope": "50b6ce7bb2a29a53d8dbb2b469a2a67d4c5cd453..1aa063eb971d24f1aa4bfca565f5dee49075009c: deps.lock, bbt/framework/**, examples/**, tests/**"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": [
+      "Out-of-scope pre-existing observation: examples/getvalue/proto/bbt/example/v1/get_value.proto:5 mentions retired v1 proto path in comment."
+    ]
+  }
+}
