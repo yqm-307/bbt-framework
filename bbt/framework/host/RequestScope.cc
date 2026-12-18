@@ -46,7 +46,7 @@ void EraseScopeEntry(std::uint64_t co_id, std::uint64_t token) {
 
 }
 
-RequestScope::RequestScope(std::shared_ptr<const RequestContext> ctx)
+RequestScope::RequestScope(std::shared_ptr<const RequestContext> ctx, [[maybe_unused]] RequestScopeDiagMeta diag_meta)
     : ctx_(std::move(ctx)), co_id_(bbt::coroutine::GetLocalCoroutineId())
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
       ,
@@ -76,7 +76,8 @@ RequestScope::RequestScope(std::shared_ptr<const RequestContext> ctx)
         const std::string_view actor_key = ctx_->actor_key ? std::string_view(*ctx_->actor_key) : std::string_view{};
         diag_token_ = diagnostics::detail::RecordRelationBegin(
             diag_gen, diagnostics::RelationKind::RequestScopeBinding, diagnostics::RelationPhase::Active,
-            {}, 0, {}, 0, token_, parent_token, 0, co_id_, ctx_->request_id, actor_key, 0, false);
+            diag_meta.service_name, diag_meta.service_generation, {}, 0, token_, parent_token, 0, co_id_,
+            ctx_->request_id, actor_key, 0, false, nullptr, diag_meta.local_attempt_id);
     }
 #endif
 }

@@ -89,7 +89,7 @@ struct FrameworkDiagWorkspace {
     bool expired{false};
 };
 
-static_assert(sizeof(FrameworkDiagWorkspace) <= 2 * 1024 * 1024);
+static_assert(sizeof(FrameworkDiagWorkspace) <= kMemoryBudget);
 
 std::mutex g_control_mtx;
 
@@ -222,6 +222,8 @@ bool MatchesEndpoint(std::string_view name, std::uint64_t gen, const QueryOption
 }
 
 bool Matches(const RelationRecord& record, const QueryOptions& opts) noexcept {
+    if (opts.local_attempt_id_filter != 0 && record.local_attempt_id != opts.local_attempt_id_filter)
+        return false;
     return (!opts.kind_filter || record.kind == *opts.kind_filter) &&
            (opts.coroutine_id_filter == 0 || opts.coroutine_id_filter == record.dispatch_coroutine_id ||
             opts.coroutine_id_filter == record.exec_coroutine_id) &&
@@ -482,7 +484,8 @@ RelationToken RecordRelationBegin(std::uint64_t expected_gen, RelationKind kind,
                                   std::uint64_t binding_or_scope_token, std::uint64_t parent_token,
                                   std::uint64_t dispatch_co_id, std::uint64_t exec_co_id,
                                   std::string_view request_id, std::string_view actor_key,
-                                  std::uint32_t queued_depth, bool shared_resource, std::uint64_t* start_ns) noexcept {
+                                  std::uint32_t queued_depth, bool shared_resource,
+                                  std::uint64_t* start_ns, std::uint64_t local_attempt_id) noexcept {
     if (expected_gen == 0 || ActiveGeneration() != expected_gen) {
         return {};
     }
@@ -504,6 +507,7 @@ RelationToken RecordRelationBegin(std::uint64_t expected_gen, RelationKind kind,
             record.record_gen = ++shard.next_record_gen;
             record.kind = kind;
             record.phase = phase;
+            record.local_attempt_id = local_attempt_id;
             record.entity_generation = entity_gen;
             record.target_generation = target_gen;
             record.binding_or_scope_token = binding_or_scope_token;
@@ -532,7 +536,8 @@ void RecordRelationUpdate(const RelationToken& token, RelationPhase phase, std::
     UpdateAdmittedRelation(token, [&](RelationShard&, RelationRecord& record, std::uint64_t now) {
         record.phase = phase;
         record.exec_coroutine_id = exec_co_id;
-        record.queue_wait_ns = QueueWaitNs(enqueued_ns, now);
+        if (enqueued_ns != 0)
+            record.queue_wait_ns = QueueWaitNs(enqueued_ns, now);
         record.queued_depth = queued_depth;
         record.dispatch_exited = dispatch_exited;
         record.updated_ns = now;

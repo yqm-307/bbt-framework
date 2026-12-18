@@ -238,8 +238,21 @@ result<bbt::infra::http::Response> InfraHttpHost::_InvokeHttp(
     });
     return state->http(std::move(ctx), std::move(request));
 }
+
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+void InfraHttpHost::QueuedRpc::EndHandoff(diagnostics::RelationPhase phase) noexcept {
+    if (handoff_token.valid())
+        diagnostics::detail::RecordRelationEnd(std::exchange(handoff_token, {}), phase);
+}
+#endif
+
 result<void> InfraHttpHost::_AdmitRpc(const std::shared_ptr<HandlerState>& state,
                                       bbt::infra::rpc::AdmissionItem&& item) {
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    const std::uint64_t local_attempt_id = item.local_attempt_id;
+#else
+    const std::uint64_t local_attempt_id = 0;
+#endif
     {
         std::lock_guard<std::mutex> lock(state->mtx);
         if (!state->open)
@@ -247,7 +260,17 @@ result<void> InfraHttpHost::_AdmitRpc(const std::shared_ptr<HandlerState>& state
                 MakeError(ErrorCode::Closed, "inbound rpc: host sealed")));
         if (state->inflight >= state->max_inflight)
             return result<void>::err(MakeError(ErrorCode::Overloaded, "inbound rpc: queue full"));
-        state->queue.push_back(std::move(item));
+        state->queue.push_back({std::move(item), local_attempt_id});
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+        if (const auto gen = diagnostics::detail::ActiveGeneration(); gen != 0) {
+            auto& queued = state->queue.back();
+            const auto& request = queued.item.request;
+            queued.handoff_token = diagnostics::detail::RecordRelationBegin(
+                gen, diagnostics::RelationKind::InboundHandoff, diagnostics::RelationPhase::Queued,
+                request.Service(), 0, {}, 0, 0, 0, 0, 0, request.RequestId(), {},
+                static_cast<std::uint32_t>(state->queue.size()), false, nullptr, local_attempt_id);
+        }
+#endif
         ++state->pending_rpc_submissions;
         ++state->inflight;
     }
@@ -317,7 +340,8 @@ bbt_co_async void InfraHttpHost::_SubmitRpcWorkers(const std::shared_ptr<Handler
 
 bbt_co_async void InfraHttpHost::_RunRpc(const std::shared_ptr<HandlerState>& state, bool submit_failed) {
     namespace rpc = bbt::infra::rpc;
-    rpc::AdmissionItem item;
+    QueuedRpc queued{};
+    auto& item = queued.item;
     bool taken = false;
     bool call = false;
 
@@ -348,26 +372,42 @@ bbt_co_async void InfraHttpHost::_RunRpc(const std::shared_ptr<HandlerState>& st
             if (dispatch_lock.owns_lock())
                 dispatch_lock.unlock();
         };
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+        auto finish_handoff = boost::scope::make_scope_exit([&]() noexcept {
+            queued.EndHandoff(diagnostics::RelationPhase::Failed);
+        });
+#endif
         try {
             std::optional<Error> closed;
             {
                 std::lock_guard<std::mutex> lock(state->mtx);
-                item = std::move(state->queue.front());
+                queued = std::move(state->queue.front());
                 state->queue.pop_front();
                 taken = true;
                 call = item.request.Reply() == rpc::ReplyMode::Required;
                 closed = state->close_reason;
             }
-            if (closed)
+            if (closed) {
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+                queued.EndHandoff(diagnostics::RelationPhase::Cancelled);
+#endif
                 reply = result<rpc::Response>::err(*closed);
-            else if (submit_failed)
+            } else if (submit_failed) {
                 reply = result<rpc::Response>::err(MakeError(ErrorCode::RuntimeUnavailable,
                                                              "inbound rpc: scheduler unavailable"));
-            else if (item.request.Context().deadline <= std::chrono::steady_clock::now())
+            } else if (item.request.Context().deadline <= std::chrono::steady_clock::now()) {
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+                queued.EndHandoff(diagnostics::RelationPhase::Cancelled);
+#endif
                 reply = result<rpc::Response>::err(MakeError(ErrorCode::TimedOut,
                                                              "inbound rpc: expired while queued"));
-            else
-                reply = state->rpc(item.request, dispatched);
+            } else {
+                const std::function<void()> on_dispatched = dispatched;
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+                queued.EndHandoff(diagnostics::RelationPhase::Completed);
+#endif
+                reply = state->rpc(item.request, on_dispatched, queued.local_attempt_id);
+            }
         } catch (const std::exception& e) {
             reply = result<rpc::Response>::err(MakeError(ErrorCode::InternalError, e.what()));
         } catch (...) {
@@ -556,6 +596,14 @@ void InfraHttpHost::Close(bbt::infra::Error reason) noexcept {
             m_state->open = false;
             if (!m_state->close_reason)
                 m_state->close_reason = std::move(reason);
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+
+            /**
+             * 封口后队列中的请求不能进入业务；结束关系不依赖 worker 继续排空。
+             */
+            for (auto& queued : m_state->queue)
+                queued.EndHandoff(diagnostics::RelationPhase::Cancelled);
+#endif
             _CloseRpcEgressSlot(m_state->rpc_egress);
         }
         m_state->cv.notify_all();

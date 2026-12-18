@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstddef>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -14,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_set>
 #include <utility>
 #include <bbt/coroutine/sync/CoWaiter.hpp>
@@ -26,6 +28,10 @@
 #include <bbt/infra/rpc/Response.hpp>
 #include <bbt/framework/internal/NetworkHost.hpp>
 
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+#include <bbt/framework/internal/DiagHooks.hpp>
+#endif
+
 namespace bbt::infra::net {
 class TcpClient;
 class TcpServer;
@@ -33,6 +39,9 @@ class TcpServer;
 
 namespace bbt::framework {
 class InfraHttpHost final : public INetworkHost {
+    using UncorrelatedRpcDispatch = std::function<result<bbt::infra::rpc::Response>(
+        const bbt::infra::rpc::Request&, const std::function<void()>&)>;
+
 public:
     InfraHttpHost(bbt::infra::NetworkLimits limits, bbt::infra::ListenAddress listen,
                   std::string local_identity);
@@ -40,10 +49,36 @@ public:
     void InstallHandler(bbt::infra::http::ServerHandler handler);
 
     /**
-     * 业务入口必须在任何可挂起操作之前调用 on_dispatched（同步校验/入邮箱后）。
+     * @brief 业务入口必须在任何可挂起操作之前调用 on_dispatched（同步校验或入邮箱后）。
+     *
+     * local_attempt_id 只用于本地诊断关联；0 表示没有关联标识。
      */
-    using RpcDispatch = std::function<result<bbt::infra::rpc::Response>(const bbt::infra::rpc::Request&, const std::function<void()>&)>;
+    using RpcDispatch = std::function<result<bbt::infra::rpc::Response>(
+        const bbt::infra::rpc::Request& request, const std::function<void()>& on_dispatched,
+        std::uint64_t local_attempt_id)>;
+
     void InstallRpcHandler(RpcDispatch handler);
+
+    /**
+     * @brief 允许不读取本地尝试标识的业务入口沿用双参数签名。
+     *
+     * @param handler 由宿主保存；空回调清除已安装的入口。
+     */
+    template <typename Handler, std::enable_if_t<std::is_convertible_v<Handler, UncorrelatedRpcDispatch> &&
+                                                     !std::is_convertible_v<Handler, RpcDispatch>,
+                                                 int> = 0>
+    void InstallRpcHandler(Handler&& handler) {
+        UncorrelatedRpcDispatch dispatch(std::forward<Handler>(handler));
+        if (!dispatch) {
+            InstallRpcHandler({});
+            return;
+        }
+        InstallRpcHandler([dispatch = std::move(dispatch)](const bbt::infra::rpc::Request& request,
+                                                           const std::function<void()>& on_dispatched, std::uint64_t) {
+            return dispatch(request, on_dispatched);
+        });
+    }
+
     bool has_rpc_client() const;
     bool has_rpc_server() const;
     bool rpc_server_closed() const;
@@ -82,6 +117,16 @@ private:
     struct RpcEgressSlot;
     class NativeEngineReaper;
 
+    struct QueuedRpc {
+        bbt::infra::rpc::AdmissionItem item;
+        std::uint64_t local_attempt_id;
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+        diagnostics::detail::RelationToken handoff_token{};
+
+        void EndHandoff(diagnostics::RelationPhase phase) noexcept;
+#endif
+    };
+
     struct HandlerState {
         std::mutex mtx;
 
@@ -96,7 +141,7 @@ private:
         bbt::infra::http::ServerHandler http;
         std::unordered_set<std::uint64_t> active_handlers;
         RpcDispatch rpc;
-        std::deque<bbt::infra::rpc::AdmissionItem> queue;
+        std::deque<QueuedRpc> queue;
 
         /* One unclaimed worker submission per newly admitted item, under mtx. */
         std::size_t pending_rpc_submissions{0};

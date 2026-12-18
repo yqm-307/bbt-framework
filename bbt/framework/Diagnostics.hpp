@@ -58,7 +58,8 @@ enum class RelationKind : std::uint8_t {
     ComponentBorrow,
     MailboxTask,
     InboundDispatch,
-    RequestScopeBinding
+    RequestScopeBinding,
+    InboundHandoff
 };
 
 /**
@@ -72,7 +73,9 @@ enum class RelationPhase : std::uint8_t {
     DispatchExitedExecuting,
     Completed,
     Released,
-    Destroyed
+    Destroyed,
+    Failed,
+    Cancelled
 };
 
 /**
@@ -87,6 +90,9 @@ struct QueryOptions {
     /* 名称及代次过滤条件匹配同一个端点；空名称或 0 代次表示该项不限。 */
     std::string entity_name_filter;
     std::uint64_t entity_generation_filter{0};
+
+    /* 0 表示不按本地尝试标识过滤关系。 */
+    std::uint64_t local_attempt_id_filter{0};
 };
 
 /**
@@ -115,6 +121,9 @@ struct RelationRecord {
     char target_id[48]{};
     char request_id[48]{};
     char actor_key[48]{};
+
+    /* 0 表示没有可关联的本地尝试标识。 */
+    std::uint64_t local_attempt_id{0};
 };
 
 /**

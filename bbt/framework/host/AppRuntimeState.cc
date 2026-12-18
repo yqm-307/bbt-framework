@@ -99,7 +99,8 @@ void AppRuntimeState::RemoveDispatch(const std::string& service) noexcept {
 }
 
 result<bbt::infra::rpc::Response> AppRuntimeState::Dispatch(
-    const bbt::infra::rpc::Request& request, const std::function<void()>& on_dispatched) {
+    const bbt::infra::rpc::Request& request, const std::function<void()>& on_dispatched,
+    std::uint64_t local_attempt_id) {
     std::shared_ptr<InboundDispatcher> dispatcher;
     {
         std::lock_guard<std::mutex> lock(mtx);
@@ -109,7 +110,7 @@ result<bbt::infra::rpc::Response> AppRuntimeState::Dispatch(
         return result<bbt::infra::rpc::Response>::err(MakeError(
             ErrorCode::RuntimeUnavailable,
             "dispatch runtime not published or already released"));
-    return dispatcher->Dispatch(request, on_dispatched);
+    return dispatcher->Dispatch(request, on_dispatched, local_attempt_id);
 }
 
-} // namespace bbt::framework
+}

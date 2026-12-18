@@ -685,3 +685,15 @@ framework 经 `INetworkHost` 接缝编排网络收口；原生控制线程使用
 | `GetRequestScopeStats()` | 进程级单调累计，不重置 | `active_coroutines`、`active_scopes`、`peak_active_scopes`（嵌套作用域分别计数）、`entered_total`、`exited_total` 与无效上下文/空上下文被忽略的 `ignored_invalid_total`。 |
 
 分发的 `executing`、`peak_executing` 和 `started_total` 分别统计正在执行 `method.invoke` 的请求数、执行峰值和实际进入次数。不同于 `inflight`，排队、拒绝执行及有序重放都不计入；ActorSerial 等待者超时或取消后，仍在运行的 handler 继续计入 `executing`，直至退出。旧发布或已摘除服务的执行和迟到请求终态仍更新 App 级统计，不计入新发布的服务记录。
+
+## 14. 按需诊断与可选跨层关联扩展（`bbt/framework/Diagnostics.hpp` / `bbt::framework_diag_ext`）
+
+- **独立裁剪与全局窗口**：由 `BBT_FRAMEWORK_ENABLE_DIAGNOSTICS`（默认 `OFF`，`PUBLIC` 传递）控制编译裁剪；关闭时 `Diagnostics.cc` 与全部采集点不编入 `bbt_framework`，公共头只保留返回 `NotCompiled` 的轻量内联桩。编入后默认关闭（冷态 `0 B`），通过 `bbt::framework::diagnostics::{Enable,Disable,Status,QueryRelations}` 按进程全局启停（单窗口上限 30s、懒分配固定工作区 ≤ 2 MiB、单次查询 ≤ 100 项且限时 ≤ 100 ms、拒采零读钟）。
+- **本层关系与本地尝试透传**：采集 `EntityLifecycle`、`ComponentBinding`、`ComponentBorrow`、`InboundHandoff`、`InboundDispatch`、`MailboxTask`、`RequestScopeBinding` 及 `MailboxBacklogHotspot`。`InfraHttpHost` 在 `_AdmitRpc` → `_RunRpc` 交接边界记录 `InboundHandoff` 并向 `InboundDispatcher` 与 `RequestScope` 透传非持有型 `local_attempt_id`（`BBT_INFRA_ENABLE_DIAGNOSTICS` 未编入时为 `0`），不改线协议、不把收包/接纳协程误记为业务 handler、不为子协程隐式继承 `RequestScope`。
+- **可选跨层只读扩展（核心不反向依赖）**：`bbt::framework_diag_ext`（`bbt/framework/ext/DiagnosticCorrelator.hpp`）为独立静态库目标，核心 `bbt_framework` 与 `Framework.hpp` 不包含也不链接它。扩展只包含三层公开 `Diagnostics.hpp`，仅对值快照做有界离线/在线关联（`CorrelateSnapshots` / `QueryCorrelated`），按 `local_attempt_id != 0` 与单调时钟重叠区间连接三层事实，按 `(kind, resource_id, resource_gen)` 去重共享资源池（R9），并在任一层未编入、关闭、忙或超时时在 `layers` / `missing_layers` 显式标明缺口，其余层仍可独立工作。
+
+## 14. 入站诊断关联（Stage 6）
+
+- `InboundHandoff` 观察框架宿主接纳后的排队阶段；交给分发、提交失败、过期或关闭取消时结束。`InboundDispatch` 区分派发与实际执行协程；邮箱任务可以在派发退出后继续执行。
+- infra 生成的 `local_attempt_id` 仅用于进程内关联，不是 wire `request_id`。宿主将它传给分发，并由 `RequestScopeDiagMeta` 把标识和服务名、代次记入实际执行协程上的 `RequestScopeBinding`。标识为 0 时，仅使用活动框架记录中可证实的协程或作用域关联。
+- 按需链接 `bbt::framework_diag_ext` 并包含 `<bbt/framework/ext/DiagnosticCorrelator.hpp>`，可只读关联 coroutine、infra 和 framework 的快照。核心 `bbt_framework` 不包含扩展头、编译扩展源码或反向依赖扩展。实时查询共享最多 100 ms 的采集预算，不启停任一窗口；快照并非原子采集，缺层仍返回可证实的活动关联，协程归属不继承父协程。

@@ -47,7 +47,7 @@ auto server = std::move(made_server).value();
 
 `NetworkLimits` → `ServerOptions` 的映射是逐字段的（见上）。原生 `Create` 在 Engine `Idle` 时完成限额与配置校验并装配 `Engine`/`TcpClient`/`TcpServer`；`Start` 要求调度器已经启动，启动自有 Engine Run 线程并等待 `Running`，取得原生绑定地址后提交受管协程 owner：HTTP owner 在协程内创建并启动 `http::Server`，RPC owner 在协程内创建 `CoRpcClient`（发布非拥有 `RpcInvoker` 给协程内 `RpcCall`/`RpcSend` 转发），并在安装 RPC handler 时创建、启动 `CoRpcServer` 与接纳派发协程。协议启动成功后才发布 `bound_endpoint()`；同一个监听端口只装配一种协议。
 
-入站没有 envelope/handler 桥：`AdmissionHandler` 把 owning `AdmissionItem` 有界转移到框架自有队列，由 worker 协程执行 `InboundDispatcher::Dispatch(const rpc::Request&)`，再经 `ReplyCompletion::Complete/Fail` 写终态、`AdmissionLease::Release()` 结清。`Request::Context()`（deadline local-min / peer_identity / peer_principal）是唯一入站字段来源；测试侧的同步派发入口是 `DispatchInboundForTest(app, const rpc::Request&)`，不再接收 `IncomingCallContext`。
+入站没有 envelope/handler 桥：`AdmissionHandler` 把 owning `AdmissionItem` 有界转移到框架自有队列，由 worker 协程执行 `InboundDispatcher::Dispatch(const rpc::Request&)`，再经 `ReplyCompletion::Complete/Fail` 写终态、`AdmissionLease::Release()` 结清。`Request::Context()`（deadline local-min / peer_identity / peer_principal）是唯一入站字段来源；测试侧的同步派发入口是 `DispatchInboundForTest(app, const rpc::Request&)`，不再接收 `IncomingCallContext`。编入 `BBT_FRAMEWORK_ENABLE_DIAGNOSTICS` 后，宿主在入队到 `_RunRpc` 移交之间记录 `RelationKind::InboundHandoff`，并将 `AdmissionItem::local_attempt_id`（`BBT_INFRA_ENABLE_DIAGNOSTICS` 未编入时为 `0`）透传给 `InboundDispatcher` 与 `RequestScope`，不改线协议，也不把接纳协程归属为业务 handler。
 
 HTTP 侧不承载 RPC envelope。需要发 HTTP 请求的消费者在各自的受管协程内创建、使用并释放 `http::Client`；宿主只提供原生拨号接缝，不提供 HTTP 客户端。
 

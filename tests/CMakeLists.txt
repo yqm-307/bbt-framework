@@ -109,6 +109,13 @@ add_test(NAME framework.diagnostics COMMAND Test_framework_diagnostics)
 set_tests_properties(framework.diagnostics PROPERTIES
     TIMEOUT 30 LABELS "unit")
 
+add_executable(Test_framework_diag_correlator Test_framework_diag_correlator.cc)
+target_link_libraries(Test_framework_diag_correlator PRIVATE bbt::framework_diag_ext)
+target_compile_options(Test_framework_diag_correlator PRIVATE -Wall -Wextra)
+add_test(NAME framework.diag_correlator COMMAND Test_framework_diag_correlator)
+set_tests_properties(framework.diag_correlator PROPERTIES
+    TIMEOUT 60 LABELS "unit;integration")
+
 # CoApp 装配/校验 + INetworkHost 桩驱动的生命周期状态机断言。
 add_executable(Test_framework_coapp_lifecycle Test_framework_coapp_lifecycle.cc)
 target_link_libraries(Test_framework_coapp_lifecycle PRIVATE bbt::framework)

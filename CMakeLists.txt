@@ -162,6 +162,13 @@ target_link_libraries(bbt_framework_header_selfcheck PRIVATE bbt::framework)
 target_compile_options(bbt_framework_header_selfcheck PRIVATE -Wall -Wextra)
 set_target_properties(bbt_framework_header_selfcheck PROPERTIES LINKER_LANGUAGE CXX)
 
+set(_diag_ext_selfcheck_tu "${_selfcheck_dir}/DiagnosticCorrelator.cc")
+file(WRITE "${_diag_ext_selfcheck_tu}" "#include <bbt/framework/ext/DiagnosticCorrelator.hpp>\n")
+add_library(bbt_framework_diag_ext_header_selfcheck STATIC EXCLUDE_FROM_ALL "${_diag_ext_selfcheck_tu}")
+target_link_libraries(bbt_framework_diag_ext_header_selfcheck PRIVATE bbt::framework_diag_ext)
+target_compile_options(bbt_framework_diag_ext_header_selfcheck PRIVATE -Wall -Wextra)
+set_target_properties(bbt_framework_diag_ext_header_selfcheck PROPERTIES LINKER_LANGUAGE CXX)
+
 # Issue #5：显式开启 dual_service 的 fail-closed 门禁（只增判定，不改默认路径）。
 # 示例挂在 examples 入口（NEED_TEST=ON 且 bbt_infra_rpc_net 可用）之下，svc_a 又
 # 需要真实 Redis/Mongo 两个 infra 模块；四项前置条件任一缺失都必须在这里

@@ -44,3 +44,11 @@ if(NOT TARGET bbt::infra_rpc_net)
     message(FATAL_ERROR "bbt-framework requires bbt::infra_rpc_net (BBT_INFRA_RPC_NET=ON and pinned protobuf prefix)")
 endif()
 target_link_libraries(bbt_framework PUBLIC bbt::infra_rpc_net)
+
+# 可选跨层诊断关联扩展：仅消费三层公开 Diagnostics 头文件，核心 bbt_framework 不依赖本目标。
+add_library(bbt_framework_diag_ext STATIC EXCLUDE_FROM_ALL
+    ext/DiagnosticCorrelator.cc)
+add_library(bbt::framework_diag_ext ALIAS bbt_framework_diag_ext)
+target_link_libraries(bbt_framework_diag_ext PUBLIC bbt::framework)
+target_compile_features(bbt_framework_diag_ext PUBLIC cxx_std_17)
+target_compile_options(bbt_framework_diag_ext PRIVATE -Wall -Wextra)

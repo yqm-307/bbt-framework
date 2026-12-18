@@ -105,6 +105,11 @@ def classify_status(status: str, changed_files) -> str:
 # resource_lifecycle）的并集；旧 framework/ 前缀保留，供迁移前的存量分支
 # 仍选到同一测试集。
 FOCUSED_MAP = (
+    ("bbt/framework/ext/", ("framework.diag_correlator",)),
+    ("bbt/framework/diagnostic/", ("framework.diagnostics", "framework.diag_correlator")),
+    ("tests/Test_framework_diag_correlator.cc", ("framework.diag_correlator",)),
+    ("tests/Test_framework_diagnostics.cc", ("framework.diagnostics",)),
+    ("tests/CMakeLists.txt", ("framework.diagnostics", "framework.diag_correlator")),
     ("bbt/framework/actor/",
      ("framework.actor_mailbox", "framework.ordered_egress",
       "framework.ordered_ingress", "framework.ordered_ingress_rpc")),

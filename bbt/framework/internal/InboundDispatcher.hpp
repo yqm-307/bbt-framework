@@ -163,7 +163,8 @@ public:
      */
     result<bbt::infra::rpc::Response> Dispatch(
         const bbt::infra::rpc::Request& request,
-        const std::function<void()>& on_dispatched = {});
+        const std::function<void()>& on_dispatched = {},
+        std::uint64_t local_attempt_id = 0);
 
 private:
     /**

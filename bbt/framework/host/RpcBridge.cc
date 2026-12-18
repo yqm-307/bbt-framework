@@ -1,5 +1,6 @@
 #include <bbt/framework/internal/RpcBridge.hpp>
 
+#include <cstdint>
 #include <utility>
 
 #include <bbt/framework/internal/AppRuntimeState.hpp>
@@ -8,8 +9,10 @@
 
 namespace bbt::framework {
 void InstallRpcAdmission(InfraHttpHost& host, std::shared_ptr<AppRuntimeState> state) {
-    host.InstallRpcHandler([state = std::move(state)](const bbt::infra::rpc::Request& request, const std::function<void()>& on_dispatched) {
-        auto reply = state->Dispatch(request, on_dispatched);
+    host.InstallRpcHandler([state = std::move(state)](const bbt::infra::rpc::Request& request,
+                                                      const std::function<void()>& on_dispatched,
+                                                      std::uint64_t local_attempt_id) {
+        auto reply = state->Dispatch(request, on_dispatched, local_attempt_id);
         if (!reply) {
             if (auto valid = ValidateErrorAtBoundary(reply.error()); !valid)
                 return result<bbt::infra::rpc::Response>::err(std::move(valid.error()));

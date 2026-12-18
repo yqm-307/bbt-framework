@@ -78,7 +78,7 @@ struct CaptureWindow {
 void StartScheduler() {
     if (!g_scheduler->IsInitialized()) {
         g_bbt_coroutine_config->m_cfg_static_thread_num = 2;
-        g_bbt_coroutine_config->m_cfg_stack_size = 64 * 1024;
+        g_bbt_coroutine_config->m_cfg_stack_size = 256 * 1024;
         g_scheduler->Start();
     }
 }
@@ -136,6 +136,31 @@ diag::RelationSnapshot QueryKind(diag::RelationKind kind) {
         BOOST_CHECK(record.kind == kind);
     for (const auto& record : snapshot.recent_events)
         BOOST_CHECK(record.kind == kind);
+    return snapshot;
+}
+
+diag::RelationSnapshot QueryAttempt(diag::RelationKind kind, std::uint64_t local_attempt_id) {
+    diag::QueryOptions opts;
+    opts.kind_filter = kind;
+    opts.local_attempt_id_filter = local_attempt_id;
+    auto snapshot = diag::QueryRelations(opts);
+    const auto deadline = Clock::now() + kWait;
+    while (snapshot.partial && Clock::now() < deadline) {
+        bbtco_sleep(1);
+        snapshot = diag::QueryRelations(opts);
+    }
+    BOOST_REQUIRE(snapshot.status == diag::SwitchStatus::Ok);
+    BOOST_REQUIRE(!snapshot.timed_out);
+    BOOST_REQUIRE(!snapshot.partial);
+    BOOST_REQUIRE(snapshot.generation != 0);
+    for (const auto& record : snapshot.active_relations) {
+        BOOST_CHECK(record.kind == kind);
+        BOOST_TEST(record.local_attempt_id == local_attempt_id);
+    }
+    for (const auto& record : snapshot.recent_events) {
+        BOOST_CHECK(record.kind == kind);
+        BOOST_TEST(record.local_attempt_id == local_attempt_id);
+    }
     return snapshot;
 }
 
@@ -213,6 +238,67 @@ public:
 
 protected:
     ~GatedService() noexcept override = default;
+
+private:
+    friend class fw::detail::Registry;
+};
+
+struct AttemptGate {
+    co::sync::CoSignal first_entered;
+    co::sync::CoSignal first_release;
+    co::sync::CoSignal second_entered;
+    co::sync::CoSignal second_release;
+    co::sync::CoSignal child_finished;
+    std::atomic<unsigned> calls{0};
+    std::atomic<unsigned> released_leases{0};
+    std::atomic_bool child_submitted{false};
+    std::atomic_bool child_context_invalid{false};
+    std::atomic<std::uint64_t> child_coroutine_id{0};
+    co::sync::CoSignal all_leases_released;
+};
+
+struct AttemptOutcome {
+    std::atomic_bool done{false};
+    std::atomic_bool ok{false};
+    std::atomic<int> error_code{0};
+    co::sync::CoSignal finished;
+};
+
+class AttemptService final : public fw::CoService<> {
+public:
+    static constexpr std::string_view kServiceName = "attempt-service";
+    explicit AttemptService(fw::detail::ConstructKey key) : fw::CoService<>(key) {}
+
+    fw::CoRpcResp Hold(fw::CoRpcReq) {
+        auto state = gate;
+        if (state->calls.fetch_add(1, std::memory_order_relaxed) == 0) {
+            bool submitted = false;
+            g_scheduler->RegistCoroutineTask([state] {
+                state->child_coroutine_id.store(bbt::coroutine::GetLocalCoroutineId());
+                const auto ctx = fw::CurrentRequestContext();
+                state->child_context_invalid.store(!ctx && ctx.error().code == fw::ErrorCode::InvalidContext);
+                state->child_finished.Notify();
+            },
+                                             submitted);
+            state->child_submitted.store(submitted);
+            if (!submitted)
+                state->child_finished.Notify();
+            state->child_finished.Wait({Clock::now() + kWait});
+            state->first_entered.Notify();
+            state->first_release.Wait({Clock::now() + kWait});
+        } else {
+            state->second_entered.Notify();
+            state->second_release.Wait({Clock::now() + kWait});
+        }
+        return fw::CoRpcResp::From(std::tuple<>{});
+    }
+
+    static constexpr auto kRpcMethods = fw::RpcMethods(
+        fw::ActorMethodAt<&AttemptService::Hold, std::string>("hold"));
+    std::shared_ptr<AttemptGate> gate = std::make_shared<AttemptGate>();
+
+protected:
+    ~AttemptService() noexcept override = default;
 
 private:
     friend class fw::detail::Registry;
@@ -515,6 +601,220 @@ BOOST_AUTO_TEST_CASE(actor_dispatch_timeout_keeps_running_relation_until_exit) {
                                            [&](const auto& record) { return record.record_gen == running.record_gen; });
         BOOST_REQUIRE(finished != settled.recent_events.end());
         BOOST_CHECK(finished->phase == diag::RelationPhase::Completed);
+    });
+}
+
+BOOST_AUTO_TEST_CASE(dispatch_local_attempt_id_and_actor_serial_child_scope) {
+    const CaptureWindow cleanup;
+    BOOST_REQUIRE(diag::Enable() == diag::SwitchStatus::Ok);
+    RunInManagedCoroutine([] {
+        auto app = MakeTestApp();
+        BOOST_REQUIRE(app);
+        const auto options = fw::ServiceOptions{}.SetExecution(fw::ExecutionPolicy::ActorSerial)
+                                 .SetMaxInflight(4).SetMaxSerialKeys(4).SetSerialQueueCapacity(4);
+        BOOST_REQUIRE(bbt_co_await app->CoInstallService<AttemptService>(options));
+        auto registry = fw::RegistryForTest(*app);
+        std::shared_ptr<void> owner;
+        std::uint64_t service_generation = 0;
+        {
+            std::lock_guard lock(registry->Mutex());
+            const auto* entry = registry->FindByTypeNameLocked(fw::ObjectKind::Service, AttemptService::kServiceName);
+            BOOST_REQUIRE(entry != nullptr);
+            owner = entry->object;
+            service_generation = entry->generation;
+        }
+        auto* service = static_cast<AttemptService*>(owner.get());
+        auto gate = service->gate;
+        const auto release_on_exit = boost::scope::make_scope_exit([gate]() noexcept {
+            gate->first_release.Notify();
+            gate->second_release.Notify();
+            gate->child_finished.Notify();
+        });
+        fw::InboundDispatcher::ServiceEntry entry;
+        entry.options = options;
+        entry.instance = service;
+        entry.service_generation = service_generation;
+        entry.table = std::make_shared<const fw::RpcMethodTable>(fw::BuildMethodTable<AttemptService>());
+        entry.lease_release = [owner, gate] {
+            if (gate->released_leases.fetch_add(1, std::memory_order_relaxed) + 1 == 2)
+                gate->all_leases_released.Notify();
+        };
+        std::map<std::string, fw::InboundDispatcher::ServiceEntry> services;
+        services.emplace(AttemptService::kServiceName, std::move(entry));
+        auto dispatcher = std::make_shared<fw::InboundDispatcher>(std::move(services));
+
+        const auto payload = fw::CoRpcReq::From(std::tuple{std::string("actor")});
+        BOOST_REQUIRE(payload);
+        auto request = std::make_shared<inf::rpc::Request>();
+        request->SetService(std::string(AttemptService::kServiceName)).SetMethod("hold")
+            .SetRequestId("same-wire-id").SetRequestSchema(std::string(fw::kCoRpcPositionalSchema))
+            .SetResponseSchema(std::string(fw::kCoRpcPositionalSchema))
+            .SetReply(inf::rpc::ReplyMode::Required).SetTraffic(inf::rpc::TrafficClass::Actor)
+            .SetPayload(payload.value().payload());
+        inf::rpc::RequestContext incoming;
+        incoming.deadline = Clock::now() + 2 * kWait;
+        inf::rpc::detail::RequestContextAccess::Set(*request, std::move(incoming));
+
+        constexpr std::uint64_t kFirstAttempt = 41;
+        constexpr std::uint64_t kSecondAttempt = 42;
+        constexpr std::string_view kWireId = "same-wire-id";
+        auto first_outcome = std::make_shared<AttemptOutcome>();
+        auto second_outcome = std::make_shared<AttemptOutcome>();
+        const auto launch = [dispatcher, request](std::uint64_t local_attempt_id,
+                                                   const std::shared_ptr<AttemptOutcome>& outcome) {
+            bool submitted = false;
+            g_scheduler->RegistCoroutineTask([dispatcher, request, local_attempt_id, outcome] {
+                const auto result = dispatcher->Dispatch(*request, {}, local_attempt_id);
+                if (result)
+                    outcome->ok.store(true);
+                else
+                    outcome->error_code.store(static_cast<int>(result.error().code));
+                outcome->done.store(true);
+                outcome->finished.Notify();
+            }, submitted);
+            BOOST_REQUIRE(submitted);
+        };
+        launch(kFirstAttempt, first_outcome);
+        BOOST_REQUIRE(gate->first_entered.Wait({Clock::now() + kWait}) == co::WaitStatus::Completed);
+        launch(kSecondAttempt, second_outcome);
+
+        constexpr auto dispatch_kind = diag::RelationKind::InboundDispatch;
+        const auto wait_for_second_queued = [&] {
+            const auto deadline = Clock::now() + kWait;
+            while (Clock::now() < deadline) {
+                diag::QueryOptions opts;
+                opts.kind_filter = dispatch_kind;
+                opts.local_attempt_id_filter = kSecondAttempt;
+                const auto snapshot = diag::QueryRelations(opts);
+                if (snapshot.status == diag::SwitchStatus::Ok && !snapshot.timed_out && !snapshot.partial &&
+                    snapshot.active_relations.size() == 1 &&
+                    snapshot.active_relations.front().phase == diag::RelationPhase::Queued)
+                    return true;
+                bbtco_sleep(1);
+            }
+            return false;
+        };
+        BOOST_REQUIRE(wait_for_second_queued());
+
+        const auto first_dispatch = QueryAttempt(dispatch_kind, kFirstAttempt);
+        BOOST_REQUIRE_EQUAL(first_dispatch.active_relations.size(), 1u);
+        const auto& first_dispatch_record = first_dispatch.active_relations.front();
+        BOOST_CHECK(first_dispatch_record.phase == diag::RelationPhase::Executing);
+        BOOST_TEST(first_dispatch_record.local_attempt_id == kFirstAttempt);
+        BOOST_TEST(std::string_view(first_dispatch_record.request_id) == kWireId);
+        BOOST_TEST(std::string_view(first_dispatch_record.entity_id) == AttemptService::kServiceName);
+        BOOST_TEST(first_dispatch_record.entity_generation == service_generation);
+        BOOST_TEST(std::string_view(first_dispatch_record.actor_key) == "actor");
+        BOOST_TEST(first_dispatch_record.dispatch_coroutine_id != 0u);
+        BOOST_TEST(first_dispatch_record.exec_coroutine_id != 0u);
+        BOOST_TEST(first_dispatch_record.exec_coroutine_id != first_dispatch_record.dispatch_coroutine_id);
+
+        constexpr auto scope_kind = diag::RelationKind::RequestScopeBinding;
+        const auto first_scope = QueryAttempt(scope_kind, kFirstAttempt);
+        BOOST_REQUIRE_EQUAL(first_scope.active_relations.size(), 1u);
+        const auto& first_scope_record = first_scope.active_relations.front();
+        BOOST_TEST(first_scope_record.local_attempt_id == kFirstAttempt);
+        BOOST_TEST(std::string_view(first_scope_record.request_id) == kWireId);
+        BOOST_TEST(std::string_view(first_scope_record.entity_id) == AttemptService::kServiceName);
+        BOOST_TEST(first_scope_record.entity_generation == service_generation);
+        BOOST_TEST(std::string_view(first_scope_record.actor_key) == "actor");
+        BOOST_TEST(first_scope_record.exec_coroutine_id == first_dispatch_record.exec_coroutine_id);
+        BOOST_TEST(first_scope_record.binding_or_scope_token != 0u);
+        const auto first_scope_token = first_scope_record.binding_or_scope_token;
+
+        const auto second_dispatch = QueryAttempt(dispatch_kind, kSecondAttempt);
+        BOOST_REQUIRE_EQUAL(second_dispatch.active_relations.size(), 1u);
+        const auto& second_dispatch_queued = second_dispatch.active_relations.front();
+        BOOST_CHECK(second_dispatch_queued.phase == diag::RelationPhase::Queued);
+        BOOST_TEST(second_dispatch_queued.local_attempt_id == kSecondAttempt);
+        BOOST_TEST(std::string_view(second_dispatch_queued.request_id) == kWireId);
+        BOOST_TEST(std::string_view(second_dispatch_queued.entity_id) == AttemptService::kServiceName);
+        BOOST_TEST(second_dispatch_queued.entity_generation == service_generation);
+        BOOST_TEST(std::string_view(second_dispatch_queued.actor_key) == "actor");
+
+        const auto second_scope_queued = QueryAttempt(scope_kind, kSecondAttempt);
+        BOOST_CHECK(second_scope_queued.active_relations.empty());
+        BOOST_CHECK(second_scope_queued.recent_events.empty());
+
+        diag::QueryOptions all_dispatches_opts;
+        all_dispatches_opts.kind_filter = dispatch_kind;
+        const auto all_dispatches = diag::QueryRelations(all_dispatches_opts);
+        BOOST_REQUIRE(all_dispatches.status == diag::SwitchStatus::Ok);
+        BOOST_REQUIRE(!all_dispatches.timed_out);
+        BOOST_REQUIRE(!all_dispatches.partial);
+        BOOST_REQUIRE_EQUAL(all_dispatches.active_relations.size(), 2u);
+        for (const auto& record : all_dispatches.active_relations) {
+            BOOST_TEST(std::string_view(record.request_id) == kWireId);
+            BOOST_CHECK(record.local_attempt_id == kFirstAttempt || record.local_attempt_id == kSecondAttempt);
+        }
+
+        BOOST_TEST(gate->child_submitted.load());
+        BOOST_TEST(gate->child_context_invalid.load());
+        const auto child_co_id = gate->child_coroutine_id.load();
+        BOOST_TEST(child_co_id != 0u);
+        BOOST_TEST(child_co_id != first_dispatch_record.exec_coroutine_id);
+        BOOST_TEST(child_co_id != first_dispatch_record.dispatch_coroutine_id);
+        BOOST_TEST(child_co_id != first_scope_record.exec_coroutine_id);
+        diag::QueryOptions child_opts;
+        child_opts.coroutine_id_filter = child_co_id;
+        const auto child_relations = diag::QueryRelations(child_opts);
+        BOOST_REQUIRE(child_relations.status == diag::SwitchStatus::Ok);
+        BOOST_REQUIRE(!child_relations.timed_out);
+        BOOST_REQUIRE(!child_relations.partial);
+        BOOST_CHECK(child_relations.active_relations.empty());
+        BOOST_CHECK(child_relations.recent_events.empty());
+        BOOST_TEST(first_scope_token != 0u);
+
+        bbtco_sleep(1);
+        gate->first_release.Notify();
+        BOOST_REQUIRE(gate->second_entered.Wait({Clock::now() + kWait}) == co::WaitStatus::Completed);
+
+        const auto second_dispatch_exec = QueryAttempt(dispatch_kind, kSecondAttempt);
+        BOOST_REQUIRE_EQUAL(second_dispatch_exec.active_relations.size(), 1u);
+        const auto& second_dispatch_record = second_dispatch_exec.active_relations.front();
+        BOOST_CHECK(second_dispatch_record.phase == diag::RelationPhase::Executing);
+        BOOST_TEST(second_dispatch_record.local_attempt_id == kSecondAttempt);
+        BOOST_TEST(second_dispatch_record.queue_wait_ns > 0u);
+        BOOST_TEST(std::string_view(second_dispatch_record.request_id) == kWireId);
+        BOOST_TEST(std::string_view(second_dispatch_record.entity_id) == AttemptService::kServiceName);
+        BOOST_TEST(second_dispatch_record.entity_generation == service_generation);
+        BOOST_TEST(std::string_view(second_dispatch_record.actor_key) == "actor");
+
+        const auto second_scope_exec = QueryAttempt(scope_kind, kSecondAttempt);
+        BOOST_REQUIRE_EQUAL(second_scope_exec.active_relations.size(), 1u);
+        const auto& second_scope_record = second_scope_exec.active_relations.front();
+        BOOST_TEST(second_scope_record.local_attempt_id == kSecondAttempt);
+        BOOST_TEST(second_scope_record.exec_coroutine_id == second_dispatch_record.exec_coroutine_id);
+        BOOST_TEST(second_scope_record.binding_or_scope_token != 0u);
+        BOOST_TEST(second_scope_record.binding_or_scope_token != first_scope_token);
+        BOOST_TEST(std::string_view(second_scope_record.request_id) == kWireId);
+        BOOST_TEST(std::string_view(second_scope_record.entity_id) == AttemptService::kServiceName);
+        BOOST_TEST(second_scope_record.entity_generation == service_generation);
+        BOOST_TEST(std::string_view(second_scope_record.actor_key) == "actor");
+
+        gate->second_release.Notify();
+        BOOST_REQUIRE(second_outcome->finished.Wait({Clock::now() + kWait}) == co::WaitStatus::Completed);
+        BOOST_REQUIRE(first_outcome->finished.Wait({Clock::now() + kWait}) == co::WaitStatus::Completed);
+        BOOST_REQUIRE(first_outcome->done.load());
+        BOOST_REQUIRE(second_outcome->done.load());
+        BOOST_TEST(first_outcome->ok.load());
+        BOOST_TEST(second_outcome->ok.load());
+        BOOST_REQUIRE(gate->all_leases_released.Wait({Clock::now() + kWait}) == co::WaitStatus::Completed);
+
+        const auto completed_first_scope = QueryAttempt(scope_kind, kFirstAttempt);
+        BOOST_CHECK(completed_first_scope.active_relations.empty());
+        BOOST_REQUIRE_EQUAL(completed_first_scope.recent_events.size(), 1u);
+        BOOST_TEST(completed_first_scope.recent_events.front().local_attempt_id == kFirstAttempt);
+        BOOST_TEST(completed_first_scope.recent_events.front().binding_or_scope_token == first_scope_token);
+        BOOST_CHECK(completed_first_scope.recent_events.front().phase == diag::RelationPhase::Released);
+
+        const auto completed_second_scope = QueryAttempt(scope_kind, kSecondAttempt);
+        BOOST_CHECK(completed_second_scope.active_relations.empty());
+        BOOST_REQUIRE_EQUAL(completed_second_scope.recent_events.size(), 1u);
+        BOOST_TEST(completed_second_scope.recent_events.front().local_attempt_id == kSecondAttempt);
+        BOOST_TEST(completed_second_scope.recent_events.front().binding_or_scope_token ==
+                   second_scope_record.binding_or_scope_token);
+        BOOST_CHECK(completed_second_scope.recent_events.front().phase == diag::RelationPhase::Released);
     });
 }
 

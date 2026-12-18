@@ -48,7 +48,7 @@ RelationToken RecordRelationBegin(std::uint64_t expected_gen, RelationKind kind,
                                   std::uint64_t dispatch_co_id, std::uint64_t exec_co_id,
                                   std::string_view request_id, std::string_view actor_key,
                                   std::uint32_t queued_depth, bool shared_resource,
-                                  std::uint64_t* start_ns = nullptr) noexcept;
+                                  std::uint64_t* start_ns = nullptr, std::uint64_t local_attempt_id = 0) noexcept;
 
 void RecordRelationUpdate(const RelationToken& token, RelationPhase phase, std::uint64_t exec_co_id,
                           std::uint64_t enqueued_ns, std::uint32_t queued_depth, bool dispatch_exited) noexcept;
@@ -77,7 +77,7 @@ inline constexpr std::uint64_t ActiveGeneration() noexcept {
 inline RelationToken RecordRelationBegin(std::uint64_t, RelationKind, RelationPhase, std::string_view, std::uint64_t,
                                          std::string_view, std::uint64_t, std::uint64_t, std::uint64_t,
                                          std::uint64_t, std::uint64_t, std::string_view, std::string_view,
-                                         std::uint32_t, bool, std::uint64_t* = nullptr) noexcept {
+                                         std::uint32_t, bool, std::uint64_t* = nullptr, std::uint64_t = 0) noexcept {
     return {};
 }
 inline void RecordRelationUpdate(const RelationToken&, RelationPhase, std::uint64_t,

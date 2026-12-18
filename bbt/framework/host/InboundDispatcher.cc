@@ -257,7 +257,8 @@ void InboundDispatcher::RemoveService(const std::string& service) {
 }
 
 result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
-    const bbt::infra::rpc::Request& request, const std::function<void()>& on_dispatched) {
+    const bbt::infra::rpc::Request& request, const std::function<void()>& on_dispatched,
+    [[maybe_unused]] std::uint64_t local_attempt_id) {
     using bbt::coroutine::WaitOptions;
     using bbt::coroutine::WaitStatus;
     using bbt::infra::rpc::Response;
@@ -450,14 +451,15 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
     diag::RelationToken relation;
     std::uint64_t dispatch_co_id{0};
-    const auto begin_relation = [&](RelationPhase phase, std::string_view actor_key) noexcept {
+    const auto begin_relation = [&](RelationPhase phase, std::string_view actor_key, std::uint64_t* start_ns = nullptr) noexcept {
         const auto diag_gen = diag::ActiveGeneration();
         if (diag_gen == 0)
             return;
         dispatch_co_id = bbt::coroutine::GetLocalCoroutineId();
         relation = diag::RecordRelationBegin(diag_gen, RelationKind::InboundDispatch, phase,
                                              request.Service(), target.service_generation,
-                                             {}, 0, 0, 0, dispatch_co_id, 0, ctx->request_id, actor_key, 0, false);
+                                             {}, 0, 0, 0, dispatch_co_id, 0, ctx->request_id, actor_key, 0, false,
+                                             start_ns, local_attempt_id);
     };
     const auto end_relation = [&]() noexcept {
         if (relation.valid())
@@ -549,9 +551,6 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
             return finish_error(std::move(error));
         };
 
-#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-        begin_relation(RelationPhase::Queued, key.value());
-#endif
         CoServiceBase* instance = target.instance;
         if (!instance)
             return finish_ordered_error(MakeError(
@@ -586,14 +585,14 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
             bool diag_dispatch_exited{false};
             bool diag_completed{false};
 
-            void StartDiagnosticExecution() noexcept {
+            void StartDiagnosticExecution(std::uint64_t enqueued_ns) noexcept {
                 if (!diag_token.valid())
                     return;
                 std::lock_guard<std::mutex> lock(diag_mtx);
                 diag_executing = true;
                 exec_co_id = bbt::coroutine::GetLocalCoroutineId();
                 const auto phase = diag_dispatch_exited ? RelationPhase::DispatchExitedExecuting : RelationPhase::Executing;
-                diag::RecordRelationUpdate(diag_token, phase, exec_co_id, 0, 0, diag_dispatch_exited);
+                diag::RecordRelationUpdate(diag_token, phase, exec_co_id, enqueued_ns, 0, diag_dispatch_exited);
             }
 
             void MarkDiagnosticDispatchExit() noexcept {
@@ -617,10 +616,6 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
 #endif
         };
         auto slot = std::make_shared<Slot>();
-#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-        slot->diag_token = relation;
-        bool enqueued{false};
-#endif
         bbt::coroutine::sync::CoWaiter::SPtr waiter;
         try {
             waiter = bbt::coroutine::sync::CoWaiter::Create();
@@ -641,9 +636,18 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
         const WaitStatus st = waiter->WaitWithCallback(wo, [&]() -> bool {
             const auto lease_acquire = target.lease_acquire;
             const auto lease_release = target.lease_release;
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+            std::uint64_t enqueued_ns{0};
+            begin_relation(RelationPhase::Queued, key.value(), &enqueued_ns);
+            slot->diag_token = relation;
+#endif
             auto enq = mb->TryEnqueue(
                 [ctx, method = std::move(method_copy), instance, slot, waiter,
                  lease_acquire, lease_release, totals = m_totals, service = svc,
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+                 service_name = request.Service(), service_gen = target.service_generation,
+                 local_attempt_id, enqueued_ns,
+#endif
                  payload = request.Payload()]() mutable {
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
                     auto complete = boost::scope::make_scope_exit([&]() noexcept {
@@ -691,11 +695,15 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                         notify();
                         return;
                     }
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+                    RequestScope scope(ctx, RequestScopeDiagMeta{service_name, service_gen, local_attempt_id});
+#else
                     RequestScope scope(ctx);
+#endif
                     slot->r = [&] {
                         ExecGuard executing(*totals, *service);
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-                        slot->StartDiagnosticExecution();
+                        slot->StartDiagnosticExecution(enqueued_ns);
 #endif
                         return method.invoke(*instance, payload);
                     }();
@@ -707,10 +715,10 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
              * 入队后由邮箱任务结束关系，即使派发已停止等待。
              */
             if (enq) {
-                enqueued = true;
                 complete_relation.set_active(false);
             } else {
                 end_relation();
+                slot->diag_token = {};
             }
 #endif
             if (!enq) {
@@ -723,7 +731,7 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
             return true;
         });
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-        if (enqueued && (st == WaitStatus::TimedOut || st == WaitStatus::Cancelled))
+        if (st != WaitStatus::Completed)
             slot->MarkDiagnosticDispatchExit();
 #endif
         switch (st) {
@@ -815,7 +823,11 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                 ErrorCode::InternalError,
                 "inbound execution registration failed"));
         }
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+        RequestScope scope(ctx, RequestScopeDiagMeta{request.Service(), target.service_generation, local_attempt_id});
+#else
         RequestScope scope(ctx);
+#endif
         ready();
         auto r = [&] {
             ExecGuard executing(*m_totals, *svc);
