@@ -1,7 +1,7 @@
 /**
  * CoApp 装配校验与生命周期：CoStart 相位（组件/服务 hook → 网络宿主
  * Create/Start）、StopAccepting → WaitHandlersDone →（对象收口）→
- *（排空失败时）Close 的调用序列、启动中途失败回退、排空预算耗尽
+ * （排空失败时）Close 的调用序列、启动中途失败回退、排空预算耗尽
  * StopIncomplete 与迟到收口、同进程多实例独立生命周期。
  * 网络组件全部走 INetworkHost 桩（经 internal 测试缝注入）：断言真实调用
  * 序列、每步发生时 coroutine runtime 已初始化、超时与错误路径；无真实
@@ -13,8 +13,10 @@
  *   未被证实（超时/宿主 Close 打断/其他错误）时记 LifecycleFailure、撤销
  *   接纳、同步 Close 宿主并置 StopIncomplete，允许再次以新期限推进
  *   （tests-core-model 交接 S3/S4 同口径）。子进程保活探针随该语义删除。
- * - 排空失败路径的宿主收口是真实 Close（net.close 在断言序列中合法出现，
- *   仅成功排空路径不出现）；再次 CoStop 经 CloseReason 跳过重排空直接推进。
+ * - 成功排空与排空失败路径在 _StopAll/撤销接纳后都通过 _CloseNetwork 收口
+ *   原生网络宿主（Close + FinalizeNative，确保 Engine 物理回收完成再置 Stopped；
+ *   net.close 在正常与失败收口序列中均出现）；再次 CoStop 经 CloseReason 跳过
+ *   重排空直接推进。
  * - 「run 返回码」映射为受管任务内的 rc 约定（见 kExit* 常量注释）。
  */
 #define BOOST_TEST_MAIN
@@ -36,7 +38,6 @@
 #include <vector>
 
 #include <bbt/coroutine/coroutine.hpp>
-#include <bbt/coroutine/object/CoObject.hpp>
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 
 #include <bbt/framework/Framework.hpp>
@@ -584,7 +585,7 @@ bool WaitState(const fw::CoApp& app, fw::AppState want,
 }
 
 const std::vector<std::string> kCleanOrder{
-    "net.create", "net.start", "net.stop_accepting", "net.wait_handlers"};
+    "net.create", "net.start", "net.stop_accepting", "net.wait_handlers", "net.close"};
 
 BOOST_AUTO_TEST_SUITE(framework_f1b1)
 
@@ -937,9 +938,9 @@ CO_TEST_CASE(unconfigured_route_target_rejected) {
     auto send = [sends](std::string_view,
                         const bbt::infra::rpc::Request&,
                         const bbt::infra::CallOptions&)
-        -> bbt_co_async(fw::result<bbt::infra::rpc::Response>) {
+        -> fw::result<bbt::infra::rpc::Response> {
         sends->fetch_add(1, std::memory_order_acq_rel);
-        bbt_co_return fw::result<bbt::infra::rpc::Response>::err(fw::MakeError(
+        return fw::result<bbt::infra::rpc::Response>::err(fw::MakeError(
             fw::ErrorCode::RuntimeUnavailable, "test seam send"));
     };
     auto app = MakeApp(
@@ -1572,7 +1573,7 @@ CO_TEST_CASE(paused_restart_republishes_and_keeps_ordered_state) {
     BOOST_CHECK_EQUAL(ordered_svc->hits->load(), 2);
 
     /**
-     * 最后真正排空：成功排空路径无 net.close。
+     * 最后真正排空并收口原生网络宿主。
      */
     app->RequestShutdown();
     r = bbt_co_await app->CoStop();
@@ -1581,7 +1582,7 @@ CO_TEST_CASE(paused_restart_republishes_and_keeps_ordered_state) {
     BOOST_TEST(host->Names() ==
                std::vector<std::string>({"net.create", "net.start", "net.create",
                                          "net.start", "net.stop_accepting",
-                                         "net.wait_handlers"}));
+                                         "net.wait_handlers", "net.close"}));
 }
 
 /**
@@ -1628,7 +1629,7 @@ CO_TEST_CASE(resume_after_pause_serves_without_republish) {
     BOOST_TEST(host->Names() ==
                std::vector<std::string>({"net.create", "net.start",
                                          "net.stop_accepting",
-                                         "net.wait_handlers"}));
+                                         "net.wait_handlers", "net.close"}));
 }
 
 /**

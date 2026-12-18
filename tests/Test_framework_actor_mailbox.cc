@@ -137,7 +137,7 @@ struct SchedulerFixture {
     }
 };
 
-} // namespace
+}
 
 BOOST_TEST_GLOBAL_FIXTURE(SchedulerFixture);
 
@@ -424,6 +424,10 @@ BOOST_AUTO_TEST_CASE(mailbox_full_returns_overloaded) {
     OrderRecorder rec;
     std::atomic<bool> rejected_ran{false};
 
+    const auto invalid = mb->TryEnqueue({});
+    BOOST_REQUIRE(!invalid);
+    BOOST_CHECK(invalid.error().code == fw::ErrorCode::InvalidArgument);
+
     BOOST_REQUIRE(mb->TryEnqueue([&] {
         entered.Open();
         release.Wait();
@@ -442,6 +446,17 @@ BOOST_AUTO_TEST_CASE(mailbox_full_returns_overloaded) {
     BOOST_REQUIRE(!r);
     BOOST_CHECK(r.error().code == fw::ErrorCode::Overloaded);
     BOOST_TEST(r.error().message.find("mailbox_capacity") != std::string::npos);
+
+    const auto full = mb->Stats();
+    BOOST_TEST(full.capacity == 2u);
+    BOOST_TEST(full.queued == 2u);
+    BOOST_TEST(full.peak_queued == 2u);
+    BOOST_TEST(full.executing);
+    BOOST_TEST(!full.closed);
+    BOOST_TEST(full.enqueued_total == 3u);
+    BOOST_TEST(full.completed_total == 0u);
+    BOOST_TEST(full.rejected_overloaded_total == 1u);
+    BOOST_TEST(full.rejected_invalid_total == 1u);
 
     release.Open();
     BOOST_REQUIRE(done.WaitFor(kWait));
@@ -475,6 +490,16 @@ BOOST_AUTO_TEST_CASE(mailbox_exception_continues_queue) {
     BOOST_REQUIRE(mb->TryEnqueue([&] { rec.Push(2); done3.CountDown(); }));
     BOOST_REQUIRE(done3.WaitFor(kWait));
     BOOST_TEST(rec.Snapshot() == std::vector<int>({0, 1, 2}));
+
+    /**
+     * 任务内的 latch 先于邮箱记录任务终态。
+     */
+    BOOST_REQUIRE(WaitUntil([&] { return !mb->Stats().draining; }, kWait));
+    const auto settled = mb->Stats();
+    BOOST_TEST(settled.enqueued_total == 3u);
+    BOOST_TEST(settled.completed_total == 2u);
+    BOOST_TEST(settled.failed_total == 1u);
+    BOOST_TEST(!settled.executing);
 }
 
 /**
@@ -526,6 +551,11 @@ BOOST_AUTO_TEST_CASE(mailbox_close_stops_admission) {
     BOOST_REQUIRE(!r);
     BOOST_CHECK(r.error().code == fw::ErrorCode::Closed);
 
+    const auto closed = mb->Stats();
+    BOOST_TEST(closed.closed);
+    BOOST_TEST(closed.rejected_closed_total == 1u);
+    BOOST_TEST(closed.enqueued_total == 1u);
+
     release.Open();
     BOOST_REQUIRE(done.WaitFor(kWait));
 }
@@ -542,4 +572,4 @@ BOOST_AUTO_TEST_CASE(mailbox_close_stops_admission) {
 
 BOOST_AUTO_TEST_SUITE_END()
 
-} // namespace
+}

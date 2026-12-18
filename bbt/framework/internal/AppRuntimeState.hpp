@@ -19,6 +19,7 @@
  * 取 dispatcher 本地强引用，锁外执行分发，不与 m_mtx 交互。
  */
 
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -74,7 +75,7 @@ struct AppRuntimeState {
      * 测试缝发送。回调复制本对象的 shared_ptr，不捕获 CoApp this。
      * 真实出站可挂起当前协程，消费端经 bbt_co_await 解包。
      */
-    bbt_co_async(result<bbt::infra::rpc::Response>) Send(
+    bbt_co_async result<bbt::infra::rpc::Response> Send(
         const bbt::infra::rpc::Request& env,
         const bbt::infra::CallOptions& options) const;
 
@@ -95,7 +96,8 @@ struct AppRuntimeState {
      */
     result<bbt::infra::rpc::Response> Dispatch(
         const bbt::infra::rpc::Request& request,
-        const std::function<void()>& on_dispatched = {});
+        const std::function<void()>& on_dispatched = {},
+        std::uint64_t local_attempt_id = 0);
 
     /**
      * 运行期移除单个服务分发表项（卸载路径；在途执行由对象收口经
@@ -104,4 +106,4 @@ struct AppRuntimeState {
     void RemoveDispatch(const std::string& service) noexcept;
 };
 
-} // namespace bbt::framework
+}

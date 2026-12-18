@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-18",
+  "commit": "b9c182d1970ed23d2f8f16b8e60e0d47a9035900",
+  "base": "8a1b98371232bf73e7f09de3b9398e9f8ee6ba09",
+  "result": "pass",
+  "reviewer": "acpx reviewer (read-only)",
+  "summary": "阶段 0/2B/3B/4C/5C/6B 全部经独立只读 reviewer 复审通过（1babf6a..77a412a），最终锁版增量 77a412a..b9c182d（deps.lock 锁定 coroutine b34ea636 与 infra 54b6eb74、bbtools-pub 与上下游对齐 f58129e9）复核 PASS，无 P0/P1 未决项。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "独立只读 reviewer 分阶段全量审查 HttpProtocolOwner/RpcProtocolOwner/RequestScope 执行域收敛、移除 CoObject 继承、常开 Stats/Registry/Dispatcher/Mailbox 统计、编译期裁剪按需诊断与可选跨层只读扩展 bbt::framework_diag_ext，并复核最终锁版提交 b9c182d，均 PASS。",
+      "evidence": {
+        "reviewer": "acpx reviewer (read-only)",
+        "scope": "8a1b98371232bf73e7f09de3b9398e9f8ee6ba09..b9c182d1970ed23d2f8f16b8e60e0d47a9035900: bbt/framework/**, examples/**, tests/**, deps.lock, third-party/bbtools-pub"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": []
+  }
+}

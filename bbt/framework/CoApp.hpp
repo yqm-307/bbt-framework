@@ -7,6 +7,7 @@
  */
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -19,12 +20,13 @@
 #include <vector>
 
 #include <bbt/coroutine/syntax/Async.hpp>
-#include <bbt/coroutine/object/CoObject.hpp>
+#include <bbt/coroutine/object/interface/ICoObject.hpp>
 #include <bbt/coroutine/object/CoRuntimeOnly.hpp>
 
 #include <bbt/framework/Address.hpp>
 #include <bbt/framework/Object.hpp>
 #include <bbt/framework/Result.hpp>
+#include <bbt/framework/Stats.hpp>
 #include <bbt/framework/CoService.hpp>
 #include <bbt/framework/internal/InboundDispatcher.hpp>
 #include <bbt/framework/internal/MethodTable.hpp>
@@ -48,8 +50,7 @@ result<bbt::infra::rpc::Response> DispatchInboundForTest(
 /**
  * Registry 拥有业务对象；App self entry 与观察索引均不反向保活 App。
  */
-class CoApp : public bbt::coroutine::CoObject,
-              public bbt::coroutine::CoRuntimeOnly {
+class CoApp : public bbt::coroutine::CoRuntimeOnly {
     /**
      * 测试缝构造与测试侧入站分发观察口（internal/CoAppSeam.hpp）。
      */
@@ -60,8 +61,7 @@ class CoApp : public bbt::coroutine::CoObject,
 
 public:
     /**
-     * @brief 唯一创建入口：经 coroutine MakeCoObject 接管真实 creator 与
-     *        created/destroyed 统计，返回强引用 owner。
+     * @brief 创建并登记 App，返回强引用 owner；完整构造成功后才计入寿命统计。
      * @pre 必须在受管协程上下文调用（CoRuntimeOnly 强约束，构造期即检查）。
      * @param options 装配选项；AppOptions::Validate 在 Start 时强制校验。
      * @param name 观测名（CoObjectInfo.name；默认 "app"）。
@@ -79,6 +79,13 @@ public:
     CoApp& operator=(const CoApp&) = delete;
 
     /**
+     * @brief 返回对象寿命内不变的 coroutine 身份。
+     *
+     * @return 随 App 存活的非拥有引用。
+     */
+    const bbt::coroutine::CoObjectInfo& GetObjectInfo() const noexcept { return m_object_info; }
+
+    /**
      * @brief 安装受管组件（App/Service/Actor scope）。
      * @tparam C 组件类型，必须继承 CoComponent、构造只接受 ConstructKey、
      *         析构 protected/private（static_assert 强制）。
@@ -93,7 +100,7 @@ public:
      *         App 已 Running 时成功安装后继续 OnStart，失败组件进入 Failed。
      */
     template <class C>
-    bbt_co_async(result<void>) CoInstallComponent(
+    bbt_co_async result<void> CoInstallComponent(
         std::string name, typename C::Options options,
         const ComponentOptions& placement = {},
         const LifecycleOptions& life = {});
@@ -109,7 +116,7 @@ public:
      *         再次调用推进；OnStop 失败同样保留 owner 记 UninstallIncomplete。
      */
     template <class C>
-    bbt_co_async(result<void>) CoUninstallComponent(
+    bbt_co_async result<void> CoUninstallComponent(
         std::string_view name, const ComponentOptions& placement = {},
         const LifecycleOptions& life = {});
     /**
@@ -124,7 +131,7 @@ public:
      *         App 已 Running 时成功后继续 OnStart，失败服务进入 Failed。
      */
     template <class S>
-    bbt_co_async(result<void>) CoInstallService(ServiceOptions options = {});
+    bbt_co_async result<void> CoInstallService(ServiceOptions options = {});
     /**
      * @brief 卸载服务。
      * @tparam S 服务类型（以 kServiceName 定位）。
@@ -134,7 +141,7 @@ public:
      *         任一收口步超时/失败保留 owner 记 UninstallIncomplete。
      */
     template <class S>
-    bbt_co_async(result<void>) CoUninstallService(const LifecycleOptions& life = {});
+    bbt_co_async result<void> CoUninstallService(const LifecycleOptions& life = {});
     /**
      * @brief 登记 Actor 类型（不创建实例）。
      * @tparam A Actor 类型，必须继承 CoActor 并声明非空 kActorType。
@@ -143,18 +150,18 @@ public:
      *         选项无效、类型重复或缺 kActorType 返回 InvalidArgument。
      */
     template <class A>
-    bbt_co_async(result<void>) CoRegisterActorType(ActorOptions options = {});
+    bbt_co_async result<void> CoRegisterActorType(ActorOptions options = {});
 
     /** @brief CoRegisterActorType 的兼容入口。 */
     template <class A>
-    bbt_co_async(result<void>) CoInstallActor(ActorOptions options = {});
+    bbt_co_async result<void> CoInstallActor(ActorOptions options = {});
     /**
      * @brief 卸载 Actor 类型。
      * @tparam A Actor 类型。
      * @return 成功 ok；类型未注册 NotFound；仍有存活实例 Overloaded。
      */
     template <class A>
-    bbt_co_async(result<void>) CoUninstallActor(const LifecycleOptions& life = {});
+    bbt_co_async result<void> CoUninstallActor(const LifecycleOptions& life = {});
 
     /**
      * @brief 按服务名查非拥有句柄。
@@ -196,7 +203,7 @@ public:
      *         通知抛异常只记 LifecycleFailure，绑定结果保持不变。
      */
     template <class C>
-    bbt_co_async(result<ComponentHandle<C>>) CoBindComponent(
+    bbt_co_async result<ComponentHandle<C>> CoBindComponent(
         const ObjectHandle& subject, std::string_view name,
         const ComponentOptions& placement = {},
         const LifecycleOptions& life = {});
@@ -205,7 +212,7 @@ public:
      * @return 新绑定的快照；验证失败时保留原关系。
      */
     template <class C>
-    bbt_co_async(result<ComponentHandle<C>>) CoRebindComponent(
+    bbt_co_async result<ComponentHandle<C>> CoRebindComponent(
         const ObjectHandle& subject, std::string_view slot, std::string_view target_name,
         const ComponentOptions& placement = {});
     /**
@@ -213,7 +220,7 @@ public:
      * placement 匹配当前目标归属。已取得的 Borrow 可继续使用原资源。
      */
     template <class C>
-    bbt_co_async(result<void>) CoUnbindComponent(
+    bbt_co_async result<void> CoUnbindComponent(
         const ObjectHandle& subject, std::string_view slot,
         const ComponentOptions& placement = {});
     /**
@@ -221,21 +228,21 @@ public:
      * 超时保留该代以供四参数入口重试。普通 shared_ptr 不参与排空。
      */
     template <class C>
-    bbt_co_async(result<void>) CoUnbindComponent(
+    bbt_co_async result<void> CoUnbindComponent(
         const ObjectHandle& subject, std::string_view slot,
         const ComponentOptions& placement, const LifecycleOptions& life);
     /**
      * @brief 非拥有关系边（本切片未实现）。
      * @return 恒 UnsupportedRoute。
      */
-    bbt_co_async(result<void>) CoBindObject(const ObjectHandle& subject,
-                                            const ObjectHandle& target);
+    bbt_co_async result<void> CoBindObject(const ObjectHandle& subject,
+                                           const ObjectHandle& target);
     /**
      * @brief 解绑非拥有关系边（本切片未实现）。
      * @return 恒 UnsupportedRoute。
      */
-    bbt_co_async(result<void>) CoUnbindObject(const ObjectHandle& subject,
-                                              const ObjectHandle& target);
+    bbt_co_async result<void> CoUnbindObject(const ObjectHandle& subject,
+                                             const ObjectHandle& target);
 
     /**
      * @brief 订阅 target 的状态事件。
@@ -245,16 +252,16 @@ public:
      *        Revoke 后不再新派发，已派发的在途回调由 callback lease 排空）。
      * @return 成功 ObserverToken（析构即 Revoke）；额度满/对象失效返回错误。
      */
-    bbt_co_async(result<ObserverToken>) CoObserve(const ObjectHandle& observer,
-                                                  const ObjectHandle& target,
-                                                  ObjectObserver callback);
+    bbt_co_async result<ObserverToken> CoObserve(const ObjectHandle& observer,
+                                                 const ObjectHandle& target,
+                                                 ObjectObserver callback);
 
     /**
      * @brief 本 App 在 Registry 中的非拥有句柄。
      */
     ObjectHandle Handle() const;
 
-    bbt_co_async(result<void>) CoWaitShutdownRequest(
+    bbt_co_async result<void> CoWaitShutdownRequest(
         const bbt::coroutine::WaitOptions& wait = {});
 
     /**
@@ -300,15 +307,15 @@ public:
      *      本 App hook 执行中的协程再调同对象生命周期入口同样
      *      InvalidContext（自等待）。
      */
-    bbt_co_async(result<void>) CoStart(const LifecycleOptions& life = {});
+    bbt_co_async result<void> CoStart(const LifecycleOptions& life = {});
     /**
      * @brief 受管协程暂停入口（语义同 Pause；上下文约束同 CoStart）。
      */
-    bbt_co_async(result<void>) CoPause(const LifecycleOptions& life = {});
+    bbt_co_async result<void> CoPause(const LifecycleOptions& life = {});
     /**
      * @brief 受管协程恢复入口（语义同 Resume；上下文约束同 CoStart）。
      */
-    bbt_co_async(result<void>) CoResume(const LifecycleOptions& life = {});
+    bbt_co_async result<void> CoResume(const LifecycleOptions& life = {});
     /**
      * @brief 停止接收请求并等待在途请求结束，再依次清理服务、Actor、局部组件和应用级组件。
      * 服务按逆序停止，组件按依赖的逆序停止；先等待对象的借用归还，再调用停止回调。
@@ -317,7 +324,7 @@ public:
      * 返回 ok 后仍须检查 State()：Stopped 表示清理完成；网络未排空或仍有对象待清理时为 StopIncomplete，可用新期限重试。
      * 可通过 PendingCleanup 和 LifecycleFailures 查看原因。
      */
-    bbt_co_async(result<void>) CoStop(const LifecycleOptions& life = {});
+    bbt_co_async result<void> CoStop(const LifecycleOptions& life = {});
     /**
      * @brief 外部线程请求关闭（幂等、noexcept；唤醒 shutdown 等待，不执行 Stop）。
      */
@@ -337,6 +344,20 @@ public:
     std::vector<LifecycleFailure> LifecycleFailures() const;
 
     /**
+     * @brief 从任意执行域读取 Registry 存量与累计计数。
+     *
+     * @return 不持有业务对象的值快照。
+     */
+    RegistryStats GetRegistryStats() const noexcept;
+
+    /**
+     * @brief 从任意执行域读取入站分发快照。
+     *
+     * @return App 累计值与当前发布的服务明细，未发布时 active 为 false。
+     */
+    DispatcherStats GetDispatcherStats() const noexcept;
+
+    /**
      * @brief 兼容既有测试。新测试使用 internal/CoAppSeam.hpp。
      */
     std::shared_ptr<detail::Registry> RegistryForTest() const {
@@ -347,15 +368,11 @@ private:
     /**
      * @brief 受控构造：仅 Create 工厂可调用（private + friend 自身静态成员）。
      */
-    explicit CoApp(AppOptions options);
+    CoApp(AppOptions options, std::string name);
     /**
      * 测试缝构造：显式注入宿主与出站发送；仅 MakeCoAppForTest 可达。
      */
     CoApp(AppOptions options, struct CoAppSeam seam);
-    /**
-     * @brief shared_ptr 本体的删除同样只经 Create 返回的 owner（不开放 new/delete）。
-     */
-    friend struct std::default_delete<CoApp>;
 
     /**
      * Service/Component 共用执行体，仅在 App.cc 实例化；hook 成员指针保留类型。
@@ -491,9 +508,13 @@ private:
      * native 辅助线程执行（infra rpc 服务器 Start 要求 native host
      * context），deadline 由调用方给出。
      */
-    static result<void> _RunNetworkTask(std::function<result<void>()> task,
-                                        bbt::coroutine::Deadline deadline,
-                                        const char* timeout_message);
+    enum class NetworkTask {
+        Start,
+        Drain,
+        Close
+    };
+    result<void> _RunNetworkTask(NetworkTask task, bbt::coroutine::Deadline deadline,
+                                 const char* timeout_message);
     result<void> _StartNetworkPhase(bbt::coroutine::Deadline deadline);
     /**
      * 收口期网络步骤：StopAccepting → 在 native 辅助线程等宿主排空
@@ -501,6 +522,7 @@ private:
      * 或宿主 Close 打断都表示「排空未被证实」，如实透出错误。
      */
     result<void> _DrainNetwork(bbt::coroutine::Deadline deadline);
+    bool _CloseNetwork(bbt::coroutine::Deadline deadline);
     /**
      * 入站分发入口（机器面）：由入站线桥（InstallRpcAdmission）在
      * 受管协程内调用；未启动/已收束 → err(RuntimeUnavailable)。
@@ -552,8 +574,12 @@ private:
                                const ObjectId& target_id) const;
 
     const AppOptions m_options;
+    const bbt::coroutine::CoObjectInfo m_object_info;
     std::shared_ptr<detail::Registry> m_registry;
     std::atomic<AppState> m_state{AppState::Created};
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    [[maybe_unused]] std::uint8_t m_diag_flag : 1;
+#endif
 
     /**
      * ---- 网络面（构造期装配，CoStart 期启动，CoStop 期收口）----
@@ -573,6 +599,10 @@ private:
      */
     bool m_seam_host{false};
     std::shared_ptr<AppRuntimeState> m_runtime;
+
+    /* 跨分发表发布共享；旧分发可在摘表后继续记账。 */
+    const std::shared_ptr<InboundDispatcher::Totals> m_dispatcher_totals{std::make_shared<InboundDispatcher::Totals>()};
+
     /**
      * 安装簿持有描述直到服务移除。安装写选项和方法表，第一次网络装配
      * 在 m_net_mtx 下挂上已授权的有序入口，各次发布只读共享该描述。
@@ -600,6 +630,6 @@ private:
         std::make_shared<std::atomic<std::uint64_t>>(0);
 };
 
-} // namespace bbt::framework
+}
 
 #include <bbt/framework/__TCoApp.hpp>

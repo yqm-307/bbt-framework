@@ -14,6 +14,8 @@ add_library(bbt_framework STATIC
     host/CoAppNetwork.cc
     host/CoServiceCall.cc
     host/DynamicRouteTable.cc
+    host/HttpProtocolOwner.cc
+    host/RpcProtocolOwner.cc
     host/InboundDispatcher.cc
     host/InfraHttpHost.cc
     host/Object.cc
@@ -32,8 +34,21 @@ target_link_libraries(bbt_framework PUBLIC bbt::infra_common bbt::infra_http_net
 target_compile_features(bbt_framework PUBLIC cxx_std_17)
 target_compile_options(bbt_framework PRIVATE -Wall -Wextra)
 
+if(BBT_FRAMEWORK_ENABLE_DIAGNOSTICS)
+    target_compile_definitions(bbt_framework PUBLIC BBT_FRAMEWORK_ENABLE_DIAGNOSTICS)
+    target_sources(bbt_framework PRIVATE diagnostic/Diagnostics.cc)
+endif()
+
 # RPC 是框架必需能力：只有公开 V2 target，没有 header 或旧传输降级。
 if(NOT TARGET bbt::infra_rpc_net)
     message(FATAL_ERROR "bbt-framework requires bbt::infra_rpc_net (BBT_INFRA_RPC_NET=ON and pinned protobuf prefix)")
 endif()
 target_link_libraries(bbt_framework PUBLIC bbt::infra_rpc_net)
+
+# 可选跨层诊断关联扩展：仅消费三层公开 Diagnostics 头文件，核心 bbt_framework 不依赖本目标。
+add_library(bbt_framework_diag_ext STATIC EXCLUDE_FROM_ALL
+    ext/DiagnosticCorrelator.cc)
+add_library(bbt::framework_diag_ext ALIAS bbt_framework_diag_ext)
+target_link_libraries(bbt_framework_diag_ext PUBLIC bbt::framework)
+target_compile_features(bbt_framework_diag_ext PUBLIC cxx_std_17)
+target_compile_options(bbt_framework_diag_ext PRIVATE -Wall -Wextra)

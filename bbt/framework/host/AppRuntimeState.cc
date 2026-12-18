@@ -22,12 +22,12 @@ result<std::string> AppRuntimeState::FindRoute(
     return result<std::string>::ok(it->second);
 }
 
-bbt_co_async(result<bbt::infra::rpc::Response>) AppRuntimeState::Send(
+bbt_co_async result<bbt::infra::rpc::Response> AppRuntimeState::Send(
     const bbt::infra::rpc::Request& env,
     const bbt::infra::CallOptions& options) const {
     auto endpoint = FindRoute(env.Service());
     if (!endpoint)
-        bbt_co_return result<bbt::infra::rpc::Response>::err(std::move(endpoint.error()));
+        return result<bbt::infra::rpc::Response>::err(std::move(endpoint.error()));
 
     const std::string target = "tcp://" + endpoint.value();
 
@@ -41,11 +41,11 @@ bbt_co_async(result<bbt::infra::rpc::Response>) AppRuntimeState::Send(
         auto d = rpc_policy->Preflight(
             RpcCallView{target, env, opt.deadline});
         if (!d)
-            bbt_co_return result<bbt::infra::rpc::Response>::err(d.error());
+            return result<bbt::infra::rpc::Response>::err(d.error());
         const auto& decision = d.value();
 
         if (decision.kind == RpcPolicyDecision::Kind::Reject)
-            bbt_co_return result<bbt::infra::rpc::Response>::err(decision.reject_error);
+            return result<bbt::infra::rpc::Response>::err(decision.reject_error);
 
         /**
          * 只收紧：框架取 min(原期限, 收紧值)，绝不放大策略结果。
@@ -59,17 +59,17 @@ bbt_co_async(result<bbt::infra::rpc::Response>) AppRuntimeState::Send(
          * 此处复查的是策略生效后的期限。
          */
         if (opt.deadline <= std::chrono::steady_clock::now())
-            bbt_co_return result<bbt::infra::rpc::Response>::err(
+            return result<bbt::infra::rpc::Response>::err(
                 MakeError(ErrorCode::TimedOut,
                           "rpc policy tightened deadline already expired"));
     }
     if (default_egress)
-        bbt_co_return bbt_co_await default_egress->Call(target, env, opt);
+        return bbt_co_await default_egress->Call(target, env, opt);
     if (!seam_send)
-        bbt_co_return result<bbt::infra::rpc::Response>::err(MakeError(
+        return result<bbt::infra::rpc::Response>::err(MakeError(
             ErrorCode::RuntimeUnavailable,
             "CoApp: rpc_send egress not configured"));
-    bbt_co_return bbt_co_await seam_send(target, env, opt);
+    return bbt_co_await seam_send(target, env, opt);
 }
 
 void AppRuntimeState::Publish(std::shared_ptr<InboundDispatcher> d) {
@@ -99,7 +99,8 @@ void AppRuntimeState::RemoveDispatch(const std::string& service) noexcept {
 }
 
 result<bbt::infra::rpc::Response> AppRuntimeState::Dispatch(
-    const bbt::infra::rpc::Request& request, const std::function<void()>& on_dispatched) {
+    const bbt::infra::rpc::Request& request, const std::function<void()>& on_dispatched,
+    std::uint64_t local_attempt_id) {
     std::shared_ptr<InboundDispatcher> dispatcher;
     {
         std::lock_guard<std::mutex> lock(mtx);
@@ -109,7 +110,7 @@ result<bbt::infra::rpc::Response> AppRuntimeState::Dispatch(
         return result<bbt::infra::rpc::Response>::err(MakeError(
             ErrorCode::RuntimeUnavailable,
             "dispatch runtime not published or already released"));
-    return dispatcher->Dispatch(request, on_dispatched);
+    return dispatcher->Dispatch(request, on_dispatched, local_attempt_id);
 }
 
-} // namespace bbt::framework
+}

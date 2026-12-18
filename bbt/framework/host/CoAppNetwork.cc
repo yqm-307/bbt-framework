@@ -46,7 +46,7 @@ CoServiceBase::RpcSendFn CoApp::_MakeEgress() {
     auto state = m_runtime;
     return [state = std::move(state)](const bbt::infra::rpc::Request& env,
                                       const bbt::infra::CallOptions& options)
-               -> bbt_co_async(result<bbt::infra::rpc::Response>) {
+               -> result<bbt::infra::rpc::Response> {
         return state->Send(env, options);
     };
 }
@@ -72,7 +72,10 @@ result<void> CoApp::_StartNetworkPhase(bbt::coroutine::Deadline deadline) {
         std::lock_guard<std::mutex> lk(m_net_mtx);
         for (const auto& [name, description] : m_service_descriptions) {
             const auto& ordered = description->options.OrderedIngress();
-            // 首次装配才安装流授权。后续发布共享已有入口及其流状态。
+
+            /**
+             * 首次装配才安装流授权。后续发布共享已有入口及其流状态。
+             */
             if (ordered.enabled && !description->ordered_ingress) {
                 auto ingress = OrderedIngress::Create(OrderedIngressConfig{
                     name, ordered.max_ordered_streams, ordered.max_cached_results,
@@ -87,8 +90,9 @@ result<void> CoApp::_StartNetworkPhase(bbt::coroutine::Deadline deadline) {
                 }
                 description->ordered_ingress = std::move(ingress.value());
             }
+
             /**
-             * 实例与 id 同在 Registry 锁内取得。每次发布单独绑定实例和租约，
+             * 实例、id 与诊断所需代次同在 Registry 锁内取得。每次发布单独绑定实例和租约，
              * 已持有旧记录的派发继续使用原绑定。
              */
             std::unique_lock<std::mutex> rlk(m_registry->Mutex());
@@ -99,14 +103,21 @@ result<void> CoApp::_StartNetworkPhase(bbt::coroutine::Deadline deadline) {
                                                    "network bind: service entry vanished: " + name));
             auto* svc = static_cast<CoServiceBase*>(e->object.get());
             const ObjectId service_id = e->id;
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+            const auto service_generation = e->generation;
+#endif
             rlk.unlock();
             auto reg = m_registry;
-            dispatch.emplace(name, InboundDispatcher::ServiceBinding{
-                                       description,
-                                       {svc,
-                                        [reg, service_id] { return reg->AcquireDispatchLease(service_id); },
-                                        [reg, service_id] { reg->NoteHookSettled(service_id); }}});
+            InboundDispatcher::ServiceTarget target{
+                svc,
+                [reg, service_id] { return reg->AcquireDispatchLease(service_id); },
+                [reg, service_id] { reg->ReleaseDispatchLease(service_id); }};
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+            target.service_generation = service_generation;
+#endif
+            dispatch.emplace(name, InboundDispatcher::ServiceBinding{description, std::move(target)});
         }
+
         /**
          * 授权已由各服务的有序入口持有，清掉启动前暂存。
          */
@@ -117,14 +128,9 @@ result<void> CoApp::_StartNetworkPhase(bbt::coroutine::Deadline deadline) {
      * Publish 最后开放接纳：宿主 Start 之前 dispatcher 已可分发
      * （测试缝入站路径在宿主外驱动），真实入站在宿主 Start 后到达。
      */
-    m_runtime->Publish(std::make_shared<InboundDispatcher>(std::move(dispatch)));
+    m_runtime->Publish(std::make_shared<InboundDispatcher>(std::move(dispatch), m_dispatcher_totals));
 
-    // RPC 接纳启动要求 native host context。等待结束后仍须回收辅助线程。
-    auto r = _RunNetworkTask([host = m_network_host] {
-        auto started = host->Create();
-        return started ? host->Start() : started;
-    },
-                             deadline, "start: network host create/start wait did not complete");
+    auto r = _RunNetworkTask(NetworkTask::Start, deadline, "start: network host create/start wait did not complete");
     if (!r) {
         m_runtime->Release();
         return r;
@@ -134,11 +140,7 @@ result<void> CoApp::_StartNetworkPhase(bbt::coroutine::Deadline deadline) {
 }
 
 result<void> CoApp::_DrainNetwork(bbt::coroutine::Deadline deadline) {
-    // WaitHandlersDone 在 native 线程等待。协程等待结束后仍须确认线程退出。
-    return _RunNetworkTask([host = m_network_host, deadline] {
-        return host->WaitHandlersDone(deadline);
-    },
-                           deadline, "stop: handler drain wait did not complete");
+    return _RunNetworkTask(NetworkTask::Drain, deadline, "stop: handler drain wait did not complete");
 }
 
 result<bbt::infra::rpc::Response> CoApp::dispatch_inbound(
@@ -185,4 +187,4 @@ std::string CoApp::BoundEndpoint() const {
                           : std::string{};
 }
 
-} // namespace bbt::framework
+}

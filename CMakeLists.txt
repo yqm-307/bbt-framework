@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(NEED_TEST "编译本仓 unit test 文件" OFF)
+option(BBT_FRAMEWORK_ENABLE_DIAGNOSTICS "Enable on-demand framework diagnostics" OFF)
 option(NEED_EXAMPLE "编译 examples/ 下的可运行示例（Issue #5）" ON)
 
 # Issue #5：双服务资源示例的显式能力开关（默认 OFF）。语义固定为：
@@ -66,12 +67,9 @@ else()
     endif()
 endif()
 
-# bbt_co_async/bbt_co_await 的误用默认只有编译器警告兜底，对本仓代码必须当作错误：
-#   - return-type：bbt_co_async(void) 函数走到末尾不写 `return {};` 是未定义行为；
-#   - unused-result：漏写 bbt_co_await 时函数体仍会执行，只有 AsyncReturn 的
-#     [[nodiscard]] 报 -Wunused-result。
-# 放在 infra/coroutine 接入之后：directory 级 COMPILE_OPTIONS 只作用于之后创建的
-# 目标，不改变上游源码。依据见 bbtools-coroutine 的 bbt/coroutine/syntax/Async.hpp。
+# bbt_co_async 和 bbt_co_await 只标记函数和调用点；返回与求值遵循普通 C++ 规则。
+# 本仓禁止遗漏非 void 函数的返回值或忽略 [[nodiscard]] 结果。放在依赖接入之后，
+# 使这些编译选项只作用于本仓目标。
 add_compile_options(-Werror=return-type -Werror=unused-result)
 
 # bbt::infra_common 就绪后定义框架库目标（STATIC + bbt::framework 别名）
@@ -83,6 +81,8 @@ set(BBT_FRAMEWORK_PUBLIC_HEADERS
     Address.hpp
     AppOptions.hpp
     Object.hpp
+    Stats.hpp
+    Diagnostics.hpp
     Component.hpp
     Actor.hpp
     CoService.hpp
@@ -108,6 +108,9 @@ function(bbt_framework_resource name backend resource)
         target_link_libraries(bbt_framework_${name} PRIVATE bbt::infra_common ${backend})
         target_compile_features(bbt_framework_${name} PRIVATE cxx_std_17)
         target_compile_options(bbt_framework_${name} PRIVATE -Wall -Wextra)
+        if(BBT_FRAMEWORK_ENABLE_DIAGNOSTICS)
+            target_compile_definitions(bbt_framework_${name} PRIVATE BBT_FRAMEWORK_ENABLE_DIAGNOSTICS)
+        endif()
         target_sources(bbt_framework PRIVATE $<TARGET_OBJECTS:bbt_framework_${name}>)
 
         set(_tu "${CMAKE_CURRENT_BINARY_DIR}/header_selfcheck/${resource}.cc")
@@ -129,6 +132,7 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/framework-resource-headers.txt" "${_reso
 # MethodTable.hpp，属宿主头而非本汇总头。
 set(BBT_FRAMEWORK_INTERNAL_HEADERS
     internal/AppRuntimeState.hpp
+    internal/DiagHooks.hpp
     internal/MethodTable.hpp
     internal/RequestScope.hpp
     internal/CallOptionsAdapter.hpp
@@ -157,6 +161,13 @@ add_library(bbt_framework_header_selfcheck STATIC ${_selfcheck_srcs})
 target_link_libraries(bbt_framework_header_selfcheck PRIVATE bbt::framework)
 target_compile_options(bbt_framework_header_selfcheck PRIVATE -Wall -Wextra)
 set_target_properties(bbt_framework_header_selfcheck PROPERTIES LINKER_LANGUAGE CXX)
+
+set(_diag_ext_selfcheck_tu "${_selfcheck_dir}/DiagnosticCorrelator.cc")
+file(WRITE "${_diag_ext_selfcheck_tu}" "#include <bbt/framework/ext/DiagnosticCorrelator.hpp>\n")
+add_library(bbt_framework_diag_ext_header_selfcheck STATIC EXCLUDE_FROM_ALL "${_diag_ext_selfcheck_tu}")
+target_link_libraries(bbt_framework_diag_ext_header_selfcheck PRIVATE bbt::framework_diag_ext)
+target_compile_options(bbt_framework_diag_ext_header_selfcheck PRIVATE -Wall -Wextra)
+set_target_properties(bbt_framework_diag_ext_header_selfcheck PROPERTIES LINKER_LANGUAGE CXX)
 
 # Issue #5：显式开启 dual_service 的 fail-closed 门禁（只增判定，不改默认路径）。
 # 示例挂在 examples 入口（NEED_TEST=ON 且 bbt_infra_rpc_net 可用）之下，svc_a 又

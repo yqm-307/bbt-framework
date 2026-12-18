@@ -1,46 +1,55 @@
 #pragma once
-/**
- * 受管请求上下文的登记/取出（机器面，internal/）。
- * this->co_rpc_call 从当前受管请求取得隐式上下文；非受管请求协程调用返回
- * InvalidContext。启动代码要调用远端，必须由宿主显式建立受管请求上下文
- * （构造 RequestScope）。
- *
- * 绑定键设计（不是 thread_local）：
- * - 协程内登记：键 = 协程 id（运行时下单调分配、存活期不重用）。协程
- * 挂起后恢复即使换了 worker，协程 id 不变，上下文仍可取——缓存随
- * 协程走，满足「禁止 thread_local 跨挂起缓存」。
- * - 非协程执行（宿主启动代码）：键 = 线程 id；无线程迁移问题。
- * RequestScope 为 RAII：构造时压栈登记、析构时退出，允许嵌套（内层遮蔽
- * 外层）。受管作用域必须在所属协程/逻辑请求结束前析构。
- */
 
 #include <cstdint>
 #include <memory>
-#include <thread>
+#include <string_view>
 
+#include <bbt/coroutine/object/CoRuntimeOnly.hpp>
 #include <bbt/framework/RequestContext.hpp>
-#include <bbt/framework/Result.hpp>
+#include <bbt/framework/Stats.hpp>
+
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+#include <bbt/framework/internal/DiagHooks.hpp>
+#endif
 
 namespace bbt::framework {
 
-class RequestScope {
+/**
+ * @brief 入站执行的本地诊断标识；服务名只借用到作用域构造返回。
+ */
+struct RequestScopeDiagMeta {
+    std::string_view service_name{};
+    std::uint64_t service_generation{0};
+    std::uint64_t local_attempt_id{0};
+};
+
+/**
+ * @brief 将请求上下文绑定到当前受管协程，挂起恢复或跨 worker 时仍可读取。
+ *
+ * 内层作用域遮蔽外层；必须在所属协程退出前析构。不支持原生线程绑定。
+ */
+class RequestScope : public bbt::coroutine::CoRuntimeOnly {
 public:
     /**
-     * ctx 为 null 时不登记（空作用域）。
+     * @brief 绑定当前协程；上下文为空或不在受管协程时不登记。
+     *
+     * @param ctx 由作用域共享持有的请求上下文。
+     * @param diag_meta 可选的本地诊断标识；服务名仅在构造调用期间借用。
      */
-    explicit RequestScope(std::shared_ptr<const RequestContext> ctx);
+    explicit RequestScope(std::shared_ptr<const RequestContext> ctx, RequestScopeDiagMeta diag_meta = {});
+
     ~RequestScope();
     RequestScope(const RequestScope&) = delete;
     RequestScope& operator=(const RequestScope&) = delete;
 
 private:
     std::shared_ptr<const RequestContext> ctx_;
-    /**
-     * 登记键类型：协程 id or 线程 id
-     */
-    bool co_bound_ = false;
-    std::uint64_t co_id_ = 0;
-    std::thread::id thread_id_;
+    std::uint64_t co_id_{0};
+    std::uint64_t token_{0};
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    [[maybe_unused]] std::uint8_t m_diag_flag : 1;
+    diagnostics::detail::RelationToken diag_token_;
+#endif
 };
 
-} // namespace bbt::framework
+}

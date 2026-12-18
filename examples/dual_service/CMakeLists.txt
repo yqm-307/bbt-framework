@@ -4,9 +4,8 @@
 #   svc_a  storage（put/get/del/sleep_ms；经 CoApp::CoInstallComponent 装配真实
 #          RedisNetResource "cache"（新 net 入口 bbt::infra::redis::CoRedisCli，
 #          OnStart 拉起自有 Engine + 装配 client，服务 OnStart 显式 Connect，
-#          OnStop 同步物理收口）+ MongoDbResource "docs"（新 owner/句柄入口
-#          bbt::infra::mongo::CoMongoDb+CoMongoColl，owner Close 同步物理
-#          收口），服务经 ServiceOptions::BindComponent 声明绑定、handler 经
+#          OnStop 同步物理收口）+ MongoDbResource "docs"（MongoClient/Collection，
+#          OnStop 封口并限时等待客户端回收），服务经 ServiceOptions::BindComponent 声明绑定、handler 经
 #          GetComponent+Borrow 取用，无 KvStore 替身）
 #   svc_b  gateway（handler 内 CoServiceBase::call 跨进程到 svc_a；
 #          static_routes 显式白名单唯一出口）

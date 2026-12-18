@@ -489,8 +489,7 @@ CO_TEST_CASE(service_identity_and_egress_gate) {
 }
 
 /**
- * 非协程上下文消费 call：CallOut 内 bbt_co_await 在函数体执行前
- * 完成环境检查，native 线程抛 std::logic_error（AwaitHelper 前置协议），
+ * call 在入口检查协程上下文；原生线程调用抛 std::logic_error，
  * 不触达路由门或发送链。
  */
 BOOST_AUTO_TEST_CASE(native_thread_call_await_throws_logic_error) {

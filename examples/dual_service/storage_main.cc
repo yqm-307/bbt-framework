@@ -6,8 +6,8 @@
  * bbt::infra::redis::CoRedisCli，经框架 RedisNetResource 适配进受管组件
  * 生命周期：OnStart 拉起自有 Engine Run 线程并装配 client，OnStop 同步
  * 物理收口到 Engine Phase==Stopped）与 MongoDB（"docs"，新 owner/句柄入口
- * bbt::infra::mongo::CoMongoDb + CoMongoColl，经框架 MongoDbResource 适配
- * 进同一收口序列；owner Close 返回即 ops 清空 + worker 全退），handler 经
+ * bbt::infra::mongo::MongoClient + Collection，经框架 MongoDbResource 适配
+ * 进同一收口序列；owner Close() 请求封口、不等待，Shutdown(deadline) 限时等 worker 退出），handler 经
  * GetComponent + Borrow 取用。不再使用进程内 KvStore 替身：put/get/del 落
  * 到真实后端往返，两端地址由命令行显式传入（Redis 不可达 →
  * StorageSvc::OnStart 显式 Connect 失败 → 服务 Failed 并参与启动失败
@@ -17,7 +17,7 @@
  * V2 会话（SessionFrame + u32be + Hello/HelloAck）真实接入。
  *
  * 方法表：
- * put(key, value)   写 Redis SET + Mongo upsert；空 key → InvalidArgument。
+ * put(key, value)   写 Redis SET + Mongo 更新或插入；空 key → InvalidArgument。
  * get(key)          先查 Redis，miss 回退 Mongo；都未命中 → 业务错误
  * NotFound（非传输错误）。
  * del(key)          Redis DEL + Mongo DeleteOne；命中回 int32 1。
@@ -51,8 +51,6 @@
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
 
-#include <bbt/infra/mongo/CoMongoColl.hpp>
-#include <bbt/infra/mongo/CoMongoDb.hpp>
 #include <bbt/infra/mongo/MongoTypes.hpp>
 #include <bbt/infra/net/Address.hpp>
 
@@ -82,7 +80,7 @@ fw::CoRpcResp ResErr(const fw::Error& err) {
 
 /**
  * Mongo 值文档：把 string value 编进 {_id:key, v:value} 的最小 BSON。
- * MongoDocument 是 owning bytes；只编码本服务用的 string 元素。
+ * Document 是 owning bytes；只编码本服务用的 string 元素。
  */
 void BsonPutI32(std::vector<std::uint8_t>& b, std::int32_t v) {
     b.push_back(static_cast<std::uint8_t>(v & 0xFF));
@@ -105,22 +103,23 @@ void BsonElemString(std::vector<std::uint8_t>& b,
     BsonPutI32(b, static_cast<std::int32_t>(val.size() + 1));
     BsonPutCStr(b, val);
 }
-inf::mongo::MongoDocument DocKey(std::string_view key) {
+inf::mongo::Document DocKey(std::string_view key) {
     std::vector<std::uint8_t> body;
     BsonElemString(body, "_id", key);
-    inf::mongo::MongoDocument doc;
+    std::vector<std::uint8_t> bytes;
     const std::int32_t total =
         static_cast<std::int32_t>(body.size() + 5);
-    doc.bytes.reserve(static_cast<std::size_t>(total));
-    BsonPutI32(doc.bytes, total);
-    doc.bytes.insert(doc.bytes.end(), body.begin(), body.end());
-    doc.bytes.push_back(0x00);
-    return doc;
+    bytes.reserve(static_cast<std::size_t>(total));
+    BsonPutI32(bytes, total);
+    bytes.insert(bytes.end(), body.begin(), body.end());
+    bytes.push_back(0x00);
+    return inf::mongo::Document{std::move(bytes)};
 }
+
 /**
- * update 文档：{$set:{v:value}}，upsert 语义由 UpdateOne 承担。
+ * update 文档：{$set:{v:value}}。
  */
-inf::mongo::MongoDocument DocSet(std::string_view val) {
+inf::mongo::Document DocSet(std::string_view val) {
     std::vector<std::uint8_t> inner;
     BsonElemString(inner, "v", val);
     std::vector<std::uint8_t> body;
@@ -132,14 +131,25 @@ inf::mongo::MongoDocument DocSet(std::string_view val) {
     BsonPutI32(body, static_cast<std::int32_t>(inner.size() + 5));
     body.insert(body.end(), inner.begin(), inner.end());
     body.push_back(0x00);
-    inf::mongo::MongoDocument doc;
+    std::vector<std::uint8_t> bytes;
     const std::int32_t total =
         static_cast<std::int32_t>(body.size() + 5);
-    doc.bytes.reserve(static_cast<std::size_t>(total));
-    BsonPutI32(doc.bytes, total);
-    doc.bytes.insert(doc.bytes.end(), body.begin(), body.end());
-    doc.bytes.push_back(0x00);
-    return doc;
+    bytes.reserve(static_cast<std::size_t>(total));
+    BsonPutI32(bytes, total);
+    bytes.insert(bytes.end(), body.begin(), body.end());
+    bytes.push_back(0x00);
+    return inf::mongo::Document{std::move(bytes)};
+}
+
+inf::mongo::Document DocValue(std::string_view key, std::string_view val) {
+    std::vector<std::uint8_t> body;
+    BsonElemString(body, "_id", key);
+    BsonElemString(body, "v", val);
+    std::vector<std::uint8_t> bytes;
+    BsonPutI32(bytes, static_cast<std::int32_t>(body.size() + 5));
+    bytes.insert(bytes.end(), body.begin(), body.end());
+    bytes.push_back(0x00);
+    return inf::mongo::Document{std::move(bytes)};
 }
 
 /**
@@ -218,15 +228,22 @@ public:
         if (!budget)
             return fw::CoRpcResp::Error(budget.error());
         const inf::CallOptions& o = budget.value();
+
         /**
-         * 真实双写：Redis SET 与 Mongo upsert 都成功才回写好的值。
+         * 真实双写：Redis SET 与 Mongo 写入都确认才回复成功；两者不具备原子性。
          */
         if (auto r = bbt_co_await cache_b.value().Get().Set(key, value, o); !r)
             return fw::CoRpcResp::Error(r.error());
-        if (auto r = bbt_co_await docs_b.value().Get().UpdateOne(
-                DocKey(key), DocSet(value), o);
-            !r)
-            return fw::CoRpcResp::Error(r.error());
+        auto& mongo = docs_b.value().Get();
+        auto changed = bbt_co_await mongo.UpdateOne(DocKey(key), DocSet(value), o);
+        if (!changed)
+            return fw::CoRpcResp::Error(changed.error());
+        if (!changed.value().acknowledged || !changed.value().matched_count.has_value())
+            return fw::CoRpcResp::Error(fw::MakeError(fw::ErrorCode::OutcomeUnknown, "storage.put: mongo match count unknown"));
+        if (*changed.value().matched_count == 0) {
+            if (auto inserted = bbt_co_await mongo.InsertOne(DocValue(key, value), o); !inserted)
+                return fw::CoRpcResp::Error(inserted.error());
+        }
         std::printf("[svc_a] put key=%s (redis+mongo)\n", key.c_str());
         return fw::CoRpcResp::From(value);
     }
@@ -307,7 +324,7 @@ public:
             DocKey(args.value()), o);
         if (!mn)
             return fw::CoRpcResp::Error(mn.error());
-        const bool removed = (rn.value() + mn.value()) > 0;
+        const bool removed = rn.value() > 0 || mn.value() > 0;
         return fw::CoRpcResp::From(static_cast<std::int32_t>(removed ? 1 : 0));
     }
 
@@ -463,13 +480,12 @@ int main(int argc, char** argv) {
         return 64;
     }
 
-    /**
-     * Mongo：新 owner/句柄入口——MongoRuntimeConfig 只携带连接预算，
+    /*
+     * Mongo：新 owner/句柄入口——MongoClientOptions 只携带连接预算，
      * database/collection 目标值由 MongoDbResource::Options 绑定为集合
-     * 句柄（组件 OnStart 内 Validate + owner Create/Start + Collection
-     * 绑定一次完成；owner Close 是同步物理收口）。
+     * 句柄（组件 OnStart 创建并启动客户端，随后取得集合）。
      */
-    inf::mongo::MongoRuntimeConfig mcfg;
+    inf::mongo::MongoClientOptions mcfg;
     mcfg.uri = mongo_uri;
     mcfg.worker_threads = 2;
     mcfg.max_queue = 256;
@@ -477,7 +493,6 @@ int main(int argc, char** argv) {
     mcfg.connect_timeout = std::chrono::milliseconds{5000};
     mcfg.socket_timeout = std::chrono::milliseconds{5000};
     mcfg.wait_queue_timeout = std::chrono::milliseconds{5000};
-    const inf::mongo::MongoTarget mtarget{"bbt_dual_service", "kv"};
 
     InstallSignals();
     g_scheduler->Start();
@@ -519,7 +534,7 @@ int main(int argc, char** argv) {
 
     bool submitted = false;
     g_scheduler->RegistCoroutineTask(
-        [options = std::move(options), redis_address, mcfg, mtarget,
+        [options = std::move(options), redis_address, mcfg,
          redis_desc, &rc_slot, &app_handle, &app_mtx, &app_done]() mutable {
             auto finish = [&](int rc) {
                 app_done.store(true, std::memory_order_release);
@@ -550,7 +565,8 @@ int main(int argc, char** argv) {
                 bbt_co_await app->CoInstallComponent<fw::MongoDbResource>(
                     "docs", fw::MongoDbResource::Options{}
                                 .SetConfig(mcfg)
-                                .SetTarget(mtarget));
+                                .SetDatabase("bbt_dual_service")
+                                .SetCollection("kv"));
             if (!docs_install) {
                 std::fprintf(stderr,
                              "[svc_a] CoInstallComponent(docs) failed: %s\n",

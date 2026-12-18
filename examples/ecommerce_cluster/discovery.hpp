@@ -1,10 +1,12 @@
-#pragma once
 /**
- * Consul 发现组件（应用侧组装，不属于框架核心）。
+ * @file discovery.hpp
+ * @brief Consul 发现组件（应用侧组装，不属于框架核心）。
  *
  * 职责：
- * - 拥有一个专属 net::Engine（独立 Run 线程）+ 专属 http::Client +
- * bbt::infra::consul::Client（infra 已验收的 adapter，不重写协议）；
+ * - 借用宿主提供的 net::Engine（Run/Close/FinalizeNative 归原生宿主所有）；
+ * 单一 owner 协程在自己的栈帧内创建、使用并释放专属 http::Client +
+ * bbt::infra::consul::Client（infra 已验收的 adapter，不重写协议），查询与
+ * 登记请求经受控请求队列借用给 owner 串行执行；
  * - 对每个 watch 的逻辑服务跑一个阻塞查询循环，把权威快照整体发布到
  * framework::DynamicRouteTable（出站数据面只读内存）；
  * - 可选自注册/注销：业务进程把自身监听端点登记为某个逻辑服务名。
@@ -16,25 +18,29 @@
  * - 注册中心只接受 loopback 数值地址（infra adapter 的 fail-closed 校验）；
  * - 查询失败不刷新新鲜度，也不清空 last-known-good；超过路由表陈旧边界后
  * 由 Resolve 显式失败（RuntimeUnavailable），绝不无限使用陈旧地址；
- * - Close 顺序固定：停 watcher（有界等待当前查询）→ 同步封口 consul Client
- * → 停 Engine 线程；必须在调度器仍能推进在途操作时调用。
+ * - Create/Start/Close 与协议对象的创建、使用、关闭和释放都限受管协程；
+ * owner 在自身退出前 Close 并 reset 协议对象；watcher 与登记请求只借用
+ * raw this，Close 等待 watcher 与 owner 全部退出后调用方才可销毁组件。此时
+ * 调度器必须仍在推进，宿主 Engine 仍处于 Running；本组件不关闭宿主 Engine，
+ * 也不持有 CoRuntimeOnly 字段。
  */
+#pragma once
 
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <vector>
 
+#include <bbt/coroutine/sync/CoWaiter.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/consul/Client.hpp>
-#include <bbt/infra/http/Client.hpp>
 #include <bbt/infra/net/Engine.hpp>
 
 #include <bbt/framework/DynamicRouteTable.hpp>
@@ -58,7 +64,8 @@ public:
 
     static bbt::infra::result<std::shared_ptr<ConsulDiscoveryComponent>> Create(
         Options options,
-        std::shared_ptr<bbt::framework::DynamicRouteTable> table);
+        std::shared_ptr<bbt::framework::DynamicRouteTable> table,
+        std::shared_ptr<bbt::infra::net::Engine> engine);
 
     ~ConsulDiscoveryComponent() noexcept;
 
@@ -66,25 +73,29 @@ public:
     ConsulDiscoveryComponent& operator=(const ConsulDiscoveryComponent&) = delete;
 
     /**
-     * 启动口（宿主线程调用；Scheduler 已启动、服务装配与网络装配之前）：
-     * 拉起 watcher 并等待每个 watch 服务的首个权威快照。任一失败 →
-     * 进程启动失败（fail-closed，不留「静默无视图」）。
+     * 启动口（受管协程调用；Scheduler 已启动、服务装配与网络装配之前）：
+     * 等待借用 Engine 进入 Running，拉起 owner 与 watcher 并等待每个 watch
+     * 服务的首个权威快照。任一失败 → 进程启动失败（fail-closed，不留「静默无视图」）。
      */
-    bbt::infra::result<void> Start();
+    bbt_co_async bbt::infra::result<void> Start();
 
     /**
      * 自注册（受管协程上下文）：成功后记住 instance id 供 DeregisterSelf 使用。
      */
-    bbt_co_async(bbt::infra::result<void>) RegisterSelf(
+    bbt_co_async bbt::infra::result<void> RegisterSelf(
         std::string service, std::string instance_id, std::string address,
         std::uint16_t port);
 
     /**
      * 注销本进程的登记（受管协程上下文，幂等）。
      */
-    bbt_co_async(bbt::infra::result<void>) DeregisterSelf();
+    bbt_co_async bbt::infra::result<void> DeregisterSelf();
 
-    void Close() noexcept;
+    /**
+     * 关闭口（受管协程调用，幂等）：等待 watcher 全部退出、owner 关闭并释放
+     * 协议对象后返回，并读取 owner 的完成结果；不关闭借用的宿主 Engine。
+     */
+    bbt_co_async bbt::infra::result<void> Close();
     bool IsClosed() const noexcept;
 
     /**
@@ -113,37 +124,69 @@ private:
         std::string first_error;
     };
 
-    ConsulDiscoveryComponent(Options options,
-                             std::shared_ptr<bbt::framework::DynamicRouteTable> table);
+    /**
+     * 受控请求：owner 协程串行消费，调用协程等待完成结果。
+     */
+    struct Request {
+        enum class Kind {
+            Watch,
+            Register,
+            Deregister
+        };
 
-    bbt::infra::result<void> _StartEngine();
-    bbt_co_async(void) _WatchLoop(std::size_t watch_index);
+        Kind kind{Kind::Watch};
+        std::string service;
+        std::uint64_t index{0};
+        bbt::infra::consul::ServiceRegistration registration;
+        std::string instance_id;
+        std::mutex mtx;
+        bool done{false};
+        std::optional<bbt::infra::result<void>> void_result;
+        std::optional<bbt::infra::result<bbt::infra::consul::ServiceSnapshot>> snapshot_result;
+        bbt::coroutine::sync::CoWaiter::SPtr waiter;
+    };
+
+    ConsulDiscoveryComponent(Options options,
+                             std::shared_ptr<bbt::framework::DynamicRouteTable> table,
+                             std::shared_ptr<bbt::infra::net::Engine> engine);
+
+    bbt_co_async void _RunClients();
+    bbt_co_async bbt::infra::result<bbt::infra::consul::ServiceSnapshot> _WatchOnce(
+        std::string service, std::uint64_t index);
+    bbt_co_async bbt::infra::result<void> _RegisterOnce(
+        bbt::infra::consul::ServiceRegistration registration);
+    bbt_co_async bbt::infra::result<void> _DeregisterOnce(std::string instance_id);
+    bbt::infra::result<void> _EnqueueRequest(const std::shared_ptr<Request>& request);
+    bbt_co_async bbt::infra::result<void> _AwaitVoidRequest(
+        const std::shared_ptr<Request>& request);
+    bbt_co_async bbt::infra::result<bbt::infra::consul::ServiceSnapshot> _AwaitWatchRequest(
+        const std::shared_ptr<Request>& request);
+    bbt_co_async void _WatchLoop(std::size_t watch_index);
     void _SetLastError(std::string message);
-    void _SleepWhileActive(std::chrono::milliseconds budget);
+    bbt_co_async void _SleepWhileActive(std::chrono::milliseconds budget);
 
     Options m_options;
     std::shared_ptr<bbt::framework::DynamicRouteTable> m_table;
-
     std::shared_ptr<bbt::infra::net::Engine> m_engine;
-    std::thread m_engine_thread;
-    std::error_code m_engine_error;
-    std::atomic<bool> m_engine_returned{false};
-    std::shared_ptr<bbt::infra::http::Client> m_http;
-    std::shared_ptr<bbt::infra::consul::Client> m_consul;
 
-    /**
-     * 保护 m_watches/m_last_error/m_registered_id
-     */
+    /* 保护 m_watches/m_requests/m_last_error/m_registered_id 与 owner 状态。 */
     mutable std::mutex m_mtx;
-    /**
-     * Start 首快照与 Close watcher 退出
-     */
-    std::condition_variable m_cv;
     std::vector<Watch> m_watches;
+    std::deque<std::shared_ptr<Request>> m_requests;
     std::size_t m_watchers_active{0};
     std::string m_last_error;
     std::string m_registered_id;
     std::string m_registered_service;
+
+    bbt::coroutine::sync::CoWaiter m_owner_wake;
+    bbt::coroutine::sync::CoWaiter m_owner_start_wake;
+    bbt::coroutine::sync::CoWaiter m_owner_done_wake;
+    bool m_owner_started{false};
+    bool m_owner_ready{false};
+    bool m_owner_start_done{false};
+    std::optional<bbt::infra::result<void>> m_owner_start_result;
+    bool m_owner_done{false};
+    std::optional<bbt::infra::result<void>> m_owner_result;
 
     std::atomic<bool> m_stop{false};
     std::atomic<bool> m_closed{false};

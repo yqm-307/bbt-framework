@@ -409,7 +409,7 @@ void RegisterResources(const std::shared_ptr<fw::CoApp>& app) {
     BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<fw::RedisNetResource>(
         "cache", fw::RedisNetResource::Options{}.SetAddress(address)));
 
-    inf::mongo::MongoRuntimeConfig rcfg;
+    inf::mongo::MongoClientOptions rcfg;
     rcfg.uri = EnvOr("BBT_TEST_MONGO_URI");
     rcfg.worker_threads = 2;
     rcfg.max_queue = 256;
@@ -417,11 +417,11 @@ void RegisterResources(const std::shared_ptr<fw::CoApp>& app) {
     rcfg.connect_timeout = std::chrono::milliseconds{5000};
     rcfg.socket_timeout = std::chrono::milliseconds{5000};
     rcfg.wait_queue_timeout = std::chrono::milliseconds{5000};
-    const inf::mongo::MongoTarget target{"bbt_f8_combined", "kv"};
     BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<fw::MongoDbResource>(
         "docs", fw::MongoDbResource::Options{}
                     .SetConfig(rcfg)
-                    .SetTarget(target)));
+                    .SetDatabase("bbt_f8_combined")
+                    .SetCollection("kv")));
 }
 
 /**
@@ -499,7 +499,7 @@ CombinedBox StartCombined(std::chrono::milliseconds incoming_timeout,
     box.client_rt = crt;
     BOOST_REQUIRE(box.client_rt->Create());
     BOOST_REQUIRE(box.client_rt->Start());
-    BOOST_REQUIRE(box.client_rt->rpc_client() != nullptr);
+    BOOST_REQUIRE(box.client_rt->has_rpc_client());
     box.client = std::make_shared<fw::RpcEgress>(box.client_rt);
     return box;
 }
@@ -1311,4 +1311,4 @@ BOOST_AUTO_TEST_CASE(combined_backend_inflight_deadline) {
 }
 
 BOOST_AUTO_TEST_SUITE_END()
-} // namespace
+}

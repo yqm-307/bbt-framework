@@ -17,7 +17,42 @@
 namespace bbt::framework {
 namespace detail {
 
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+namespace {
+
+namespace diag = diagnostics::detail;
+using diagnostics::RelationKind;
+using diagnostics::RelationPhase;
+
+void RecordBindingRetiring(const Binding& binding) noexcept {
+    if (binding.diag_token.valid() && !binding.retiring)
+        diag::RecordRelationUpdate(binding.diag_token, RelationPhase::Retiring, 0, 0, 0, false);
+}
+
+void EndBindingRelation(const Binding& binding) noexcept {
+    if (binding.diag_token.valid())
+        diag::RecordRelationEnd(binding.diag_token, RelationPhase::Released);
+}
+
+}
+
+Registry::~Registry() {
+    if (diag::ActiveGeneration() == 0)
+        return;
+    for (const auto& entry : m_entries) {
+        for (const auto& binding : entry.bindings)
+            EndBindingRelation(binding);
+        if (entry.diag_token.valid())
+            diag::RecordRelationEnd(entry.diag_token, RelationPhase::Destroyed);
+    }
+}
+#endif
+
 BindingLease::~BindingLease() {
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    if (diag_token.valid())
+        diag::RecordRelationEnd(diag_token, RelationPhase::Released);
+#endif
     auto reg = reg_w.lock();
     if (!reg)
         return;
@@ -57,7 +92,10 @@ bbt::coroutine::WaitStatus Registry::WaitList::WaitUntilReady(std::mutex& mutex,
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 m_waiters.push_back(waiter);
-                // 状态可能在协程登记前已变化，登记后须在同一临界区复查。
+
+                /**
+                 * 状态可能在协程登记前已变化，登记后须在同一临界区复查。
+                 */
                 done = ready();
             }
             if (done)
@@ -115,6 +153,18 @@ result<RegistryEntry*> Registry::CreateEntryLocked(
         m_entries.pop_back();
         throw;
     }
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    if (const auto diag_gen = diag::ActiveGeneration(); diag_gen != 0) {
+        auto& entry = m_entries[idx];
+
+        /**
+         * 生命周期没有对端；用 target_id 保存对象类别。
+         */
+        entry.diag_token = diag::RecordRelationBegin(
+            diag_gen, RelationKind::EntityLifecycle, RelationPhase::Active, entry.id, entry.generation,
+            KindPrefix(entry.kind), 0, 0, 0, 0, 0, {}, {}, 0, false);
+    }
+#endif
     return result<RegistryEntry*>::ok(&m_entries[idx]);
 }
 
@@ -225,6 +275,20 @@ Registry::SetStateLocked(RegistryEntry& e, ObjectState s,
     if (err)
         e.last_error = std::move(err);
     ++e.revision;
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    if (e.diag_token.valid()) {
+        if (s == ObjectState::Destroyed) {
+            diag::RecordRelationEnd(e.diag_token, RelationPhase::Destroyed);
+            e.diag_token = {};
+        } else {
+            const bool retiring = s == ObjectState::Stopping || s == ObjectState::StopIncomplete ||
+                                  s == ObjectState::Stopped || s == ObjectState::Uninstalling ||
+                                  s == ObjectState::UninstallIncomplete;
+            diag::RecordRelationUpdate(e.diag_token, retiring ? RelationPhase::Retiring : RelationPhase::Active,
+                                       0, 0, 0, false);
+        }
+    }
+#endif
 
     ObjectStateEvent ev;
     ev.id = e.id;
@@ -443,8 +507,10 @@ bool Registry::_ObserversDrainedLocked(const ObjectId& observer_id) const {
     });
 }
 
+/**
+ * 逐条摘出，闭包析构在锁外执行，避免析构回入 Registry 时死锁。
+ */
 void Registry::_EraseInactiveObserversOf(const ObjectId& observer_id) {
-    // 逐条摘出，闭包析构在锁外执行，避免析构回入 Registry 时死锁。
     for (;;) {
         decltype(m_observers)::node_type retired;
         {
@@ -568,7 +634,10 @@ result<std::uint64_t> Registry::BindLocked(RegistryEntry& target,
         subject.state == ObjectState::UninstallIncomplete)
         return BindResult::err(MakeError(ErrorCode::Closed,
                                          "BindComponent: subject is closing"));
-    // 只有同一临界区内可以立即回收的旧代，才能把配额让给新代。
+
+    /**
+     * 只有同一临界区内可以立即回收的旧代，才能把配额让给新代。
+     */
     if (CountBindingsLocked() >= m_limits.max_bindings &&
         (!previous_binding || previous_binding->borrows != 0))
         return BindResult::err(MakeError(ErrorCode::Overloaded,
@@ -576,13 +645,25 @@ result<std::uint64_t> Registry::BindLocked(RegistryEntry& target,
 
     const auto generation = m_next_generation++;
     target.bindings.push_back(Binding{subject.id, generation, std::string(slot)});
-    // 新代插入可能抛异常，必须成功后再摘旧代；换绑的两条记录位于不同目标。
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    if (const auto diag_gen = diag::ActiveGeneration(); diag_gen != 0)
+        target.bindings.back().diag_token = diag::RecordRelationBegin(
+            diag_gen, RelationKind::ComponentBinding, RelationPhase::Active, subject.id, subject.generation,
+            target.id, target.generation, generation, 0, 0, 0, {}, {}, 0, false);
+#endif
+
+    /**
+     * 新代插入可能抛异常，必须成功后再摘旧代；换绑的两条记录位于不同目标。
+     */
     if (previous)
         RetireBindingLocked(*previous, *previous_binding, false);
     return BindResult::ok(generation);
 }
 
 void Registry::RetireBindingLocked(RegistryEntry& target, Binding& binding, bool drain) {
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    RecordBindingRetiring(binding);
+#endif
     binding.retiring = true;
     binding.drain_requested = drain;
     if (!drain && binding.borrows == 0)
@@ -597,12 +678,20 @@ void Registry::RetireSubjectBindingsLocked(const ObjectId& subject_id) {
             if (binding.subject_id == subject_id) {
                 if (component_subject && !binding.retiring)
                     binding.cleanup_dependency = true;
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+                RecordBindingRetiring(binding);
+#endif
                 binding.retiring = true;
                 binding.drain_requested = false;
             }
         }
         bindings.erase(std::remove_if(bindings.begin(), bindings.end(), [&](const Binding& binding) {
-                           return binding.subject_id == subject_id && binding.borrows == 0 && !binding.cleanup_dependency;
+                           const bool erase = binding.subject_id == subject_id && binding.borrows == 0 && !binding.cleanup_dependency;
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+                           if (erase)
+                               EndBindingRelation(binding);
+#endif
+                           return erase;
                        }),
                        bindings.end());
     }
@@ -610,10 +699,19 @@ void Registry::RetireSubjectBindingsLocked(const ObjectId& subject_id) {
 
 void Registry::RetireTargetBindingsLocked(RegistryEntry& target) {
     auto& bindings = target.bindings;
-    for (auto& binding : bindings)
+    for (auto& binding : bindings) {
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+        RecordBindingRetiring(binding);
+#endif
         binding.retiring = true;
+    }
     bindings.erase(std::remove_if(bindings.begin(), bindings.end(), [](const Binding& binding) {
-                       return !binding.drain_requested && binding.borrows == 0 && !binding.cleanup_dependency;
+                       const bool erase = !binding.drain_requested && binding.borrows == 0 && !binding.cleanup_dependency;
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+                       if (erase)
+                           EndBindingRelation(binding);
+#endif
+                       return erase;
                    }),
                    bindings.end());
 }
@@ -637,8 +735,10 @@ void Registry::ReleaseBorrow(const ObjectId& component_id,
     RegistryEntry* e = FindEntryLocked(component_id);
     if (!e)
         return;
-    if (e->component_borrows > 0)
+    if (e->component_borrows > 0) {
         --e->component_borrows;
+        ++m_cumulative_stats.borrows_released_total;
+    }
 
     for (auto& b : e->bindings) {
         if (b.subject_id == subject_id && b.generation == binding_generation) {
@@ -700,6 +800,9 @@ bool Registry::EraseBindingLocked(RegistryEntry& target,
     });
     if (binding == bindings.end())
         return false;
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    EndBindingRelation(*binding);
+#endif
     bindings.erase(binding);
     return true;
 }
@@ -723,10 +826,25 @@ bool Registry::InBindingCallback(std::uint64_t coroutine_id) {
 }
 
 void Registry::NoteHookSettled(const ObjectId& id, bool stop_completed) noexcept {
+    _NoteExecutionSettled(id, stop_completed, false);
+}
+
+void Registry::ReleaseDispatchLease(const ObjectId& id) noexcept {
+    _NoteExecutionSettled(id, false, true);
+}
+
+void Registry::_NoteExecutionSettled(const ObjectId& id, bool stop_completed,
+                                     bool dispatch_lease) noexcept {
     std::shared_ptr<bbt::coroutine::sync::CoWaiter> w;
     {
         std::lock_guard<std::mutex> lk(m_mtx);
         auto* e = FindEntryLocked(id);
+        if (dispatch_lease) {
+            if (!e || e->exec_leases == 0)
+                return;
+            --e->exec_leases;
+            ++m_cumulative_stats.exec_leases_released_total;
+        }
         if (e && stop_completed)
             e->stop_hook_done = true;
         if (e && e->hooks_in_flight > 0)
@@ -746,10 +864,61 @@ void Registry::NoteHookSettled(const ObjectId& id, bool stop_completed) noexcept
 bool Registry::AcquireDispatchLease(const ObjectId& id) {
     std::lock_guard<std::mutex> lk(m_mtx);
     auto* e = FindEntryLocked(id);
-    if (!e || e->gate_closed)
+    if (!e || e->gate_closed) {
+        ++m_cumulative_stats.exec_leases_rejected_total;
         return false;
+    }
     ++e->hooks_in_flight;
+    ++e->exec_leases;
+    ++m_cumulative_stats.exec_leases_acquired_total;
     return true;
+}
+
+void Registry::_RegisterInboundExecution(std::uint64_t coroutine_id) {
+    if (coroutine_id == 0)
+        return;
+    std::lock_guard<std::mutex> lk(m_mtx);
+    ++m_inbound_coroutines[coroutine_id];
+}
+
+void Registry::_UnregisterInboundExecution(std::uint64_t coroutine_id) noexcept {
+    if (coroutine_id == 0)
+        return;
+    std::lock_guard<std::mutex> lk(m_mtx);
+    auto it = m_inbound_coroutines.find(coroutine_id);
+    if (it == m_inbound_coroutines.end())
+        return;
+    if (--it->second == 0)
+        m_inbound_coroutines.erase(it);
+}
+
+bool Registry::_IsInboundExecution(std::uint64_t coroutine_id) const noexcept {
+    if (coroutine_id == 0)
+        return false;
+    std::lock_guard<std::mutex> lk(m_mtx);
+    return m_inbound_coroutines.find(coroutine_id) != m_inbound_coroutines.end();
+}
+
+bool Registry::IsInboundExecution() const noexcept {
+    return _IsInboundExecution(bbt::coroutine::GetLocalCoroutineId());
+}
+
+std::shared_ptr<Registry> Registry::FromObjectHandle(const ObjectHandle& handle) noexcept {
+    return handle.m_reg.lock();
+}
+
+Registry::InboundExecutionGuard::InboundExecutionGuard(
+    std::shared_ptr<Registry> registry)
+    : m_registry(std::move(registry)) {
+    if (!m_registry)
+        return;
+    m_coroutine_id = bbt::coroutine::GetLocalCoroutineId();
+    m_registry->_RegisterInboundExecution(m_coroutine_id);
+}
+
+Registry::InboundExecutionGuard::~InboundExecutionGuard() noexcept {
+    if (m_registry)
+        m_registry->_UnregisterInboundExecution(m_coroutine_id);
 }
 
 Registry::ComponentDependencies Registry::ComponentDependenciesLocked() const {
@@ -823,7 +992,9 @@ result<RegistryEntry*> Registry::BeginDestroyLocked(std::string_view id) {
         return result<RegistryEntry*>::err(MakeError(ErrorCode::NotFound,
                                                      "BeginDestroy: object not found"));
 
-    // 已摘除的普通旧代只需排空借用；关闭依赖必须等使用者收口。
+    /**
+     * 已摘除的普通旧代只需排空借用；关闭依赖必须等使用者收口。
+     */
     if (e->kind == ObjectKind::Component &&
         std::any_of(e->bindings.begin(), e->bindings.end(),
                     [](const Binding& binding) { return !binding.retiring || binding.cleanup_dependency; }))
@@ -846,7 +1017,12 @@ Registry::FinishDestroyLocked(RegistryEntry& e) {
         for (auto& target : m_entries) {
             auto& bindings = target.bindings;
             bindings.erase(std::remove_if(bindings.begin(), bindings.end(), [&](const Binding& binding) {
-                               return binding.cleanup_dependency && binding.subject_id == e.id;
+                               const bool erase = binding.cleanup_dependency && binding.subject_id == e.id;
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+                               if (erase)
+                                   EndBindingRelation(binding);
+#endif
+                               return erase;
                            }),
                            bindings.end());
         }
@@ -859,6 +1035,10 @@ Registry::FinishDestroyLocked(RegistryEntry& e) {
     }
     std::shared_ptr<void> obj;
     if (it != m_entries.end()) {
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+        for (const auto& binding : it->bindings)
+            EndBindingRelation(binding);
+#endif
         obj = std::move(it->object);
         m_entries.erase(it);
     }
@@ -887,11 +1067,81 @@ std::vector<CleanupInfo> Registry::PendingCleanup() const {
         ci.generation = e.generation;
         ci.phase = e.destroy_phase;
         ci.pending_borrows = e.component_borrows;
-        ci.pending_tasks = e.exec_leases + e.hooks_in_flight;
+        ci.pending_tasks = e.hooks_in_flight;
         ci.code = e.last_error ? e.last_error->code : ErrorCode::TimedOut;
         out.push_back(std::move(ci));
     }
     return out;
+}
+
+RegistryStats Registry::Stats() const noexcept {
+    std::lock_guard<std::mutex> lk(m_mtx);
+    auto stats = m_cumulative_stats;
+    for (const auto& e : m_entries) {
+        KindInventory* inventory = nullptr;
+        switch (e.kind) {
+        case ObjectKind::App:
+            inventory = &stats.apps;
+            break;
+        case ObjectKind::Service:
+            inventory = &stats.services;
+            break;
+        case ObjectKind::Component:
+            inventory = &stats.components;
+            break;
+        case ObjectKind::Actor:
+            inventory = &stats.actors;
+            break;
+        }
+        if (inventory) {
+            ++inventory->total;
+            switch (e.state) {
+            case ObjectState::Running:
+                ++inventory->running;
+                break;
+            case ObjectState::Stopped:
+                ++inventory->stopped;
+                break;
+            case ObjectState::Failed:
+            case ObjectState::InstallFailed:
+                ++inventory->failed;
+                break;
+            case ObjectState::StopIncomplete:
+            case ObjectState::UninstallIncomplete:
+                ++inventory->incomplete;
+                break;
+            case ObjectState::Created:
+            case ObjectState::Installing:
+            case ObjectState::Installed:
+            case ObjectState::Starting:
+            case ObjectState::Paused:
+            case ObjectState::Stopping:
+            case ObjectState::Uninstalling:
+                ++inventory->transitional;
+                break;
+            case ObjectState::Destroyed:
+            case ObjectState::Invalidated:
+            case ObjectState::Unknown:
+                --inventory->total;
+                break;
+            }
+        }
+        for (const auto& binding : e.bindings) {
+            if (binding.retiring)
+                ++stats.retiring_bindings;
+            else
+                ++stats.active_bindings;
+        }
+        stats.active_borrows += e.component_borrows;
+        stats.active_exec_leases += e.exec_leases;
+        stats.hooks_in_flight += e.hooks_in_flight;
+    }
+    for (const auto& [_, observer] : m_observers) {
+        if (observer.active)
+            ++stats.active_observers;
+        stats.observer_callbacks_inflight += observer.in_flight;
+    }
+    return stats;
 }
 
 void Registry::RecordFailure(LifecycleFailure f) {
@@ -899,11 +1149,16 @@ void Registry::RecordFailure(LifecycleFailure f) {
      * bounded ring：上限取 max_objects（超出丢弃并计 dropped）。
      */
     const std::size_t cap = m_limits.max_objects;
-    if (m_failures.size() >= cap) {
-        m_failures.pop_front();
-        ++m_failures_dropped;
+    if (cap == 0) {
+        ++m_cumulative_stats.lifecycle_failures_dropped_total;
+        return;
     }
     m_failures.push_back(std::move(f));
+    ++m_cumulative_stats.lifecycle_failures_recorded_total;
+    if (m_failures.size() > cap) {
+        m_failures.pop_front();
+        ++m_cumulative_stats.lifecycle_failures_dropped_total;
+    }
 }
 
 std::vector<LifecycleFailure> Registry::Failures() const {
@@ -938,13 +1193,15 @@ result<std::pair<std::shared_ptr<void>, CoComponent*>> BorrowImpl(
         return BorrowResult::err(
             MakeError(ErrorCode::Closed, "Borrow: registry closed"));
     std::lock_guard<std::mutex> lk(reg->Mutex());
+    const auto reject = [&](ErrorCode code, const char* message) {
+        ++reg->m_cumulative_stats.borrows_rejected_total;
+        return BorrowResult::err(MakeError(code, message));
+    };
     RegistryEntry* e = reg->FindEntryLocked(object.m_id);
     if (!e)
-        return BorrowResult::err(
-            MakeError(ErrorCode::Closed, "Borrow: object destroyed"));
+        return reject(ErrorCode::Closed, "Borrow: object destroyed");
     if (e->generation != object.m_generation)
-        return BorrowResult::err(
-            MakeError(ErrorCode::Closed, "Borrow: generation stale"));
+        return reject(ErrorCode::Closed, "Borrow: generation stale");
     /**
      * subject 取自命中的边，确保借用计数归属于句柄对应的那一代绑定。
      */
@@ -956,12 +1213,10 @@ result<std::pair<std::shared_ptr<void>, CoComponent*>> BorrowImpl(
         }
     }
     if (!edge || edge->retiring)
-        return BorrowResult::err(
-            MakeError(ErrorCode::Closed, "Borrow: binding invalidated"));
+        return reject(ErrorCode::Closed, "Borrow: binding invalidated");
 
     if (e->gate_closed)
-        return BorrowResult::err(
-            MakeError(ErrorCode::Closed, "Borrow: component gate closed"));
+        return reject(ErrorCode::Closed, "Borrow: component gate closed");
 
     /**
      * 装配窗口由 subject 状态推导：subject 正处于 Installing（OnInstall
@@ -992,21 +1247,28 @@ result<std::pair<std::shared_ptr<void>, CoComponent*>> BorrowImpl(
              * 未 Running 且非装配窗口
              */
             code = ErrorCode::Overloaded;
-        return BorrowResult::err(MakeError(code,
-                                           "Borrow: component not borrowable in current state"));
+        return reject(code, "Borrow: component not borrowable in current state");
     }
     auto lease = std::make_shared<BindingLease>();
-    lease->reg_w = reg->weak_from_this();
     lease->owner = e->object;
     lease->component_id = e->id;
     lease->subject_id = edge->subject_id;
     lease->binding_generation = binding_generation;
     ++e->component_borrows;
     ++edge->borrows;
+    ++reg->m_cumulative_stats.borrows_acquired_total;
+    lease->reg_w = reg->weak_from_this();
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    if (const auto diag_gen = diag::ActiveGeneration(); diag_gen != 0)
+        lease->diag_token = diag::RecordRelationBegin(
+            diag_gen, RelationKind::ComponentBorrow, RelationPhase::Active, e->id, e->generation,
+            edge->subject_id, subj ? subj->generation : 0, binding_generation, 0,
+            0, bbt::coroutine::GetLocalCoroutineId(), {}, {}, 0, e->scope == ComponentScope::App);
+#endif
     return BorrowResult::ok(
         std::make_pair(std::shared_ptr<void>(std::move(lease)),
                        static_cast<CoComponent*>(e->object.get())));
 }
 
-} // namespace detail
-} // namespace bbt::framework
+}
+}

@@ -6,6 +6,7 @@
 
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/coroutine/sync/CoWaiter.hpp>
+#include <bbt/infra/net/TcpClient.hpp>
 
 namespace bbt::framework {
 
@@ -17,38 +18,38 @@ struct RedisNetResource::EngineExit {
 RedisNetResource::RedisNetResource(detail::ConstructKey key, Options options)
     : CoComponent(std::move(key)), m_options(std::move(options)) {}
 
-bbt_co_async(bbt::infra::result<void>) RedisNetResource::Connect(
+bbt_co_async bbt::infra::result<void> RedisNetResource::Connect(
     const bbt::infra::CallOptions& options) {
-    bbt_co_return detail::WithPublishedResource(m_client, [&](auto& cli) { return bbt_co_await cli.Connect(options); });
+    return detail::WithPublishedResource(m_client, [&](auto& cli) { return bbt_co_await cli.Connect(options); });
 }
 
-bbt_co_async(bbt::infra::result<void>) RedisNetResource::Ping(
+bbt_co_async bbt::infra::result<void> RedisNetResource::Ping(
     const bbt::infra::CallOptions& options) {
-    bbt_co_return detail::WithPublishedResource(m_client, [&](auto& cli) { return bbt_co_await cli.Ping(options); });
+    return detail::WithPublishedResource(m_client, [&](auto& cli) { return bbt_co_await cli.Ping(options); });
 }
 
-bbt_co_async(bbt::infra::result<std::optional<std::string>>) RedisNetResource::Get(
+bbt_co_async bbt::infra::result<std::optional<std::string>> RedisNetResource::Get(
     std::string_view key,
     const bbt::infra::CallOptions& options) {
-    bbt_co_return detail::WithPublishedResource(m_client, [&](auto& cli) { return bbt_co_await cli.Get(key, options); });
+    return detail::WithPublishedResource(m_client, [&](auto& cli) { return bbt_co_await cli.Get(key, options); });
 }
 
-bbt_co_async(bbt::infra::result<void>) RedisNetResource::Set(
+bbt_co_async bbt::infra::result<void> RedisNetResource::Set(
     std::string_view key, std::string_view value,
     const bbt::infra::CallOptions& options) {
-    bbt_co_return detail::WithPublishedResource(m_client, [&](auto& cli) { return bbt_co_await cli.Set(key, value, options); });
+    return detail::WithPublishedResource(m_client, [&](auto& cli) { return bbt_co_await cli.Set(key, value, options); });
 }
 
-bbt_co_async(bbt::infra::result<bool>) RedisNetResource::Exists(
+bbt_co_async bbt::infra::result<bool> RedisNetResource::Exists(
     std::string_view key,
     const bbt::infra::CallOptions& options) {
-    bbt_co_return detail::WithPublishedResource(m_client, [&](auto& cli) { return bbt_co_await cli.Exists(key, options); });
+    return detail::WithPublishedResource(m_client, [&](auto& cli) { return bbt_co_await cli.Exists(key, options); });
 }
 
-bbt_co_async(bbt::infra::result<std::uint64_t>) RedisNetResource::Delete(
+bbt_co_async bbt::infra::result<std::uint64_t> RedisNetResource::Delete(
     std::vector<std::string> keys,
     const bbt::infra::CallOptions& options) {
-    bbt_co_return detail::WithPublishedResource(m_client, [&](auto& cli) { return bbt_co_await cli.Delete(std::move(keys), options); });
+    return detail::WithPublishedResource(m_client, [&](auto& cli) { return bbt_co_await cli.Delete(std::move(keys), options); });
 }
 
 bool RedisNetResource::IsClosed() const noexcept {
@@ -100,7 +101,7 @@ result<void> RedisNetResource::OnStart() {
     if (m_engine->Phase() != bbt::infra::net::EnginePhase::Running)
         return fail_start(MakeError(ErrorCode::RuntimeUnavailable, "redis-net: engine not running"));
     auto created = bbt::infra::redis::CoRedisCli::Create(
-        m_engine, m_options.Address());
+        std::make_shared<bbt::infra::net::TcpClient>(m_engine), m_options.Address());
     if (!created)
         return fail_start(std::move(created.error()));
     std::atomic_store(&m_client, std::move(created.value()));
@@ -118,7 +119,7 @@ std::error_code RedisNetResource::Close() noexcept try {
     if (!IsClosed())
         m_closure.store(Closure::Sealed);
     if (client)
-        client->Close();
+        (void)client->Close();
     if (!m_engine)
         return {};
     m_engine->Close();

@@ -11,7 +11,11 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <functional>
 #include <mutex>
 #include <unordered_set>
 #include <utility>
@@ -22,6 +26,7 @@
 #include <boost/scope/scope_fail.hpp>
 
 #include <bbt/coroutine/coroutine.hpp>
+#include <bbt/coroutine/object/CoObject.hpp>
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 
 #include <bbt/framework/CoApp.hpp>
@@ -34,6 +39,55 @@
 namespace bbt::framework {
 
 namespace {
+
+std::mutex g_entity_stats_mtx;
+EntityLifecycleStats g_entity_stats[4];
+
+EntityLifecycleStats* EntityStatsBucket(ObjectKind kind) noexcept {
+    switch (kind) {
+    case ObjectKind::App:
+        return &g_entity_stats[0];
+    case ObjectKind::Service:
+        return &g_entity_stats[1];
+    case ObjectKind::Component:
+        return &g_entity_stats[2];
+    case ObjectKind::Actor:
+        return &g_entity_stats[3];
+    }
+    return nullptr;
+}
+
+void OnEntityCreated(ObjectKind kind) noexcept {
+    std::lock_guard<std::mutex> lock(g_entity_stats_mtx);
+    auto& stats = *EntityStatsBucket(kind);
+    ++stats.created_total;
+    stats.peak_alive = std::max(stats.peak_alive, ++stats.alive);
+}
+
+void OnEntityDestroyed(ObjectKind kind) noexcept {
+    std::lock_guard<std::mutex> lock(g_entity_stats_mtx);
+    auto& stats = *EntityStatsBucket(kind);
+    ++stats.destroyed_total;
+    --stats.alive;
+}
+
+/**
+ * 类型化删除在最后一个 owner 归还时执行；控制块分配失败或登记失败不记账。
+ */
+template <ObjectKind Kind, class T, class Destroy>
+std::shared_ptr<T> MakeEntityOwner(T* object, Destroy destroy,
+                                   const std::shared_ptr<std::atomic<bool>>& armed) {
+    return std::shared_ptr<T>(object, [armed, destroy = std::move(destroy)](T* ptr) noexcept {
+        destroy(ptr);
+        if (armed->exchange(false, std::memory_order_acq_rel))
+            OnEntityDestroyed(Kind);
+    });
+}
+
+void CommitEntity(ObjectKind kind, std::atomic<bool>& armed) noexcept {
+    OnEntityCreated(kind);
+    armed.store(true, std::memory_order_release);
+}
 
 bool IsStopState(AppState state) {
     return state == AppState::Stopping || state == AppState::StopIncomplete || state == AppState::Stopped;
@@ -58,18 +112,21 @@ result<void> RunHookCaught(F&& fn) {
     }
 }
 
-} // namespace
+}
 
-/**
- * ---- 构造/析构（构造 private；唯一入口 CoApp::Create，见 App.hpp）----
- */
+EntityLifecycleStats GetEntityLifecycleStats(ObjectKind kind) noexcept {
+    std::lock_guard<std::mutex> lock(g_entity_stats_mtx);
+    const auto* stats = EntityStatsBucket(kind);
+    return stats ? *stats : EntityLifecycleStats{};
+}
 
 std::shared_ptr<CoApp> CoApp::Create(AppOptions options, std::string name) {
-    return bbt::coroutine::MakeCoObject<CoApp>(
-        "framework.CoApp", std::move(name),
-        [opts = std::move(options)]() mutable {
-            return std::shared_ptr<CoApp>(new CoApp(std::move(opts)));
-        });
+    bbt::coroutine::RequireCoroutineContext();
+    auto armed = std::make_shared<std::atomic<bool>>(false);
+    auto app = MakeEntityOwner<ObjectKind::App>(
+        new CoApp(std::move(options), std::move(name)), std::default_delete<CoApp>{}, armed);
+    CommitEntity(ObjectKind::App, *armed);
+    return app;
 }
 
 namespace {
@@ -89,9 +146,14 @@ std::shared_ptr<detail::Registry> MakeRegistry(const AppOptions& options) {
 
 } // namespace
 
-CoApp::CoApp(AppOptions options)
-    : m_options(std::move(options)) {
-    bbt::coroutine::RequireCoroutineContext();
+CoApp::CoApp(AppOptions options, std::string name)
+    : m_options(std::move(options)),
+      m_object_info(bbt::coroutine::CreateObjectInfo("framework.CoApp", std::move(name)))
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+      ,
+      m_diag_flag(0)
+#endif
+{
     m_registry = MakeRegistry(m_options);
     auto registered = _RegisterAppObject();
     if (!registered)
@@ -121,8 +183,13 @@ CoApp::CoApp(AppOptions options)
 }
 
 CoApp::CoApp(AppOptions options, struct CoAppSeam seam)
-    : m_options(std::move(options)) {
-    bbt::coroutine::RequireCoroutineContext();
+    : m_options(std::move(options)),
+      m_object_info(bbt::coroutine::CreateObjectInfo("framework.CoApp", "app"))
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+      ,
+      m_diag_flag(0)
+#endif
+{
     m_registry = MakeRegistry(m_options);
     auto registered = _RegisterAppObject();
     if (!registered)
@@ -142,11 +209,12 @@ CoApp::CoApp(AppOptions options, struct CoAppSeam seam)
 }
 
 std::shared_ptr<CoApp> MakeCoAppForTest(AppOptions options, CoAppSeam seam) {
-    /**
-     * 测试缝构造是 private：唯一构造口在本处（CoApp 的友元）。
-     */
-    return std::shared_ptr<CoApp>(
-        new CoApp(std::move(options), std::move(seam)));
+    bbt::coroutine::RequireCoroutineContext();
+    auto armed = std::make_shared<std::atomic<bool>>(false);
+    auto app = MakeEntityOwner<ObjectKind::App>(
+        new CoApp(std::move(options), std::move(seam)), std::default_delete<CoApp>{}, armed);
+    CommitEntity(ObjectKind::App, *armed);
+    return app;
 }
 
 result<bbt::infra::rpc::Response> DispatchInboundForTest(
@@ -164,6 +232,19 @@ result<bbt::infra::rpc::Response> DispatchInboundForTest(
  * 只释放自身 owner，不隐式执行 hook 或等待。
  */
 CoApp::~CoApp() = default;
+
+RegistryStats CoApp::GetRegistryStats() const noexcept {
+    return m_registry->Stats();
+}
+
+DispatcherStats CoApp::GetDispatcherStats() const noexcept {
+    std::shared_ptr<InboundDispatcher> dispatcher;
+    {
+        std::lock_guard<std::mutex> lock(m_runtime->mtx);
+        dispatcher = m_runtime->dispatcher;
+    }
+    return dispatcher ? dispatcher->Stats() : m_dispatcher_totals->Stats();
+}
 
 result<void> CoApp::_RegisterAppObject() {
     std::unique_lock<std::mutex> lk(m_registry->Mutex());
@@ -215,12 +296,12 @@ result<ObjectHandle> CoApp::_FindComponentImpl(
     return result<ObjectHandle>::ok(m_registry->MakeHandleLocked(*e));
 }
 
-bbt_co_async(result<ObserverToken>) CoApp::CoObserve(const ObjectHandle& observer,
-                                                     const ObjectHandle& target,
-                                                     ObjectObserver callback) {
+bbt_co_async result<ObserverToken> CoApp::CoObserve(const ObjectHandle& observer,
+                                                    const ObjectHandle& target,
+                                                    ObjectObserver callback) {
     if (auto ctx = _CheckCoContext(); !ctx)
-        bbt_co_return result<ObserverToken>::err(std::move(ctx.error()));
-    bbt_co_return m_registry->Observe(observer, target, std::move(callback));
+        return result<ObserverToken>::err(std::move(ctx.error()));
+    return m_registry->Observe(observer, target, std::move(callback));
 }
 
 ObjectHandle CoApp::Handle() const {
@@ -253,8 +334,7 @@ result<void> CoApp::_CheckCoContext() const {
  * 上挂起（不阻塞 worker）。Notify 与「读取 done」的先后竞争由等待
  * 侧 on_registered 复查关闭（CoWaiter 对挂起前到达的 Notify 走
  * PENDING 早到路径，不丢唤醒）；等待超时返回后发布方仍可写槽——
- * 槽由发布方经 shared_ptr 保活。槽只做结果交付：线程 join 与迟到
- * 结果仍归各调用方（hook 任务、start/drain 辅助线程各自回收）。
+ * 槽由发布方经 shared_ptr 保活。槽只做结果交付，迟到的任务仍负责完成本次操作。
  */
 struct Completion {
     std::mutex mtx;
@@ -282,6 +362,55 @@ struct Completion {
         std::lock_guard<std::mutex> lk(mtx);
         return std::move(rc);
     }
+};
+
+class NativeNetworkControl {
+public:
+    static NativeNetworkControl& Instance() {
+        static NativeNetworkControl control;
+        return control;
+    }
+
+    void Submit(std::function<void()> task) {
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            m_tasks.push_back(std::move(task));
+        }
+        m_cv.notify_one();
+    }
+
+private:
+    NativeNetworkControl() : m_runner([this] { _Run(); }) {}
+
+    ~NativeNetworkControl() {
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            m_stopping = true;
+        }
+        m_cv.notify_one();
+        m_runner.join();
+    }
+
+    void _Run() {
+        for (;;) {
+            std::function<void()> task;
+            {
+                std::unique_lock<std::mutex> lock(m_mtx);
+                m_cv.wait(lock, [this] { return m_stopping || !m_tasks.empty(); });
+                if (m_tasks.empty())
+                    return;
+                task = std::move(m_tasks.front());
+                m_tasks.pop_front();
+            }
+            task();
+        }
+    }
+
+    std::mutex m_mtx;
+    std::condition_variable m_cv;
+    std::deque<std::function<void()>> m_tasks;
+    bool m_stopping{false};
+    std::thread m_runner;
 };
 
 /**
@@ -405,10 +534,10 @@ struct LifecycleActiveGuard {
     ~LifecycleActiveGuard() { active.store(false, std::memory_order_release); }
 };
 
-bbt_co_async(result<void>) CoApp::CoStart(const LifecycleOptions& life) {
+bbt_co_async result<void> CoApp::CoStart(const LifecycleOptions& life) {
     if (auto ctx = _CheckCoContext(); !ctx)
-        bbt_co_return result<void>::err(std::move(ctx.error()));
-    bbt_co_return _StartImpl(life);
+        return result<void>::err(std::move(ctx.error()));
+    return _StartImpl(life);
 }
 
 result<void> CoApp::_StartImpl(const LifecycleOptions& life) {
@@ -551,10 +680,10 @@ result<void> CoApp::_StartImpl(const LifecycleOptions& life) {
     return result<void>::ok();
 }
 
-bbt_co_async(result<void>) CoApp::CoPause(const LifecycleOptions& life) {
+bbt_co_async result<void> CoApp::CoPause(const LifecycleOptions& life) {
     if (auto ctx = _CheckCoContext(); !ctx)
-        bbt_co_return result<void>::err(std::move(ctx.error()));
-    bbt_co_return _PauseImpl(life);
+        return result<void>::err(std::move(ctx.error()));
+    return _PauseImpl(life);
 }
 
 result<void> CoApp::_PauseImpl(const LifecycleOptions& life) {
@@ -589,10 +718,10 @@ result<void> CoApp::_PauseImpl(const LifecycleOptions& life) {
     return result<void>::ok();
 }
 
-bbt_co_async(result<void>) CoApp::CoResume(const LifecycleOptions& life) {
+bbt_co_async result<void> CoApp::CoResume(const LifecycleOptions& life) {
     if (auto ctx = _CheckCoContext(); !ctx)
-        bbt_co_return result<void>::err(std::move(ctx.error()));
-    bbt_co_return _ResumeImpl(life);
+        return result<void>::err(std::move(ctx.error()));
+    return _ResumeImpl(life);
 }
 
 result<void> CoApp::_ResumeImpl(const LifecycleOptions& life) {
@@ -627,13 +756,15 @@ result<void> CoApp::_ResumeImpl(const LifecycleOptions& life) {
     return result<void>::ok();
 }
 
-bbt_co_async(result<void>) CoApp::CoStop(const LifecycleOptions& life) {
+bbt_co_async result<void> CoApp::CoStop(const LifecycleOptions& life) {
     if (auto ctx = _CheckCoContext(); !ctx)
-        bbt_co_return result<void>::err(std::move(ctx.error()));
-    bbt_co_return _StopImpl(life);
+        return result<void>::err(std::move(ctx.error()));
+    return _StopImpl(life);
 }
 
 result<void> CoApp::_StopImpl(const LifecycleOptions& life) {
+    if (m_registry->IsInboundExecution() || (m_network_host && m_network_host->IsCurrentHandler()))
+        return result<void>::err(MakeError(ErrorCode::InvalidContext, "Stop: inbound handler cannot wait for itself"));
     if (m_lifecycle_active.exchange(true, std::memory_order_acq_rel))
         return result<void>::err(MakeError(ErrorCode::Overloaded,
                                            "Stop: lifecycle transition in progress"));
@@ -641,34 +772,41 @@ result<void> CoApp::_StopImpl(const LifecycleOptions& life) {
     const AppState s = m_state.load();
     if (s == AppState::Stopped)
         return result<void>::ok();
+
+    /**
+     * 与绑定发布使用同一把锁，停止快照之后不会出现新依赖。
+     */
     {
-        // 与绑定发布使用同一把锁，停止快照之后不会出现新依赖。
         std::lock_guard<std::mutex> lk(m_registry->Mutex());
         m_state.store(AppState::Stopping);
     }
     const auto deadline = m_registry->ResolveShutdownDeadline(life);
 
-    /**
+    /*
      * 网络收口先于业务对象（旧宿主顺序的对应物）：拒新接纳 → 等已接纳
      * handler 排空。本轮关闭的总期限是上方单一绝对 deadline（未显式
      * SetDeadline 时为 shutdown_budget）：_DrainNetwork 与 _StopAll 的
      * 全部子步骤共享它，不得重置。排空被证实才允许继续对象收口；排空
      * 未被证实（预算耗尽/宿主 Close 打断/其他错误）→ 记失败项、撤销
-     * 接纳、同步 Close 网络宿主，但**不销毁业务对象**：owner 与资源版本
+     * 接纳并请求立即关闭，但**不销毁业务对象**：owner 与资源版本
      * 保留，App 置 StopIncomplete，允许再次以更晚期限 CoStop 推进
      * （真实排空责任不因超时消失）。
      */
+    bool network_closed = false;
+
+    /**
+     * Close 打断后不能由业务对象的租约推断宿主在途归零（例如 HTTP handler
+     * 不借 Service）。先用本轮期限验证原生回收，再继续清理业务对象。
+     */
     if (m_network_host != nullptr) {
-        /**
-         * 宿主已 Close（前次排空超时的收口或启动回退）：WaitHandlersDone
-         * 只会立即返回已发布 close_reason，重试排空永远到不了对象收口。
-         * 拒新已由 Close 完成，迟到 handler 的真实终态由 _StopAll 各对象
-         * 收口的 borrow/hook 等待负责——直接以本次新 deadline 推进
-         * （Release 已在前次失败分支完成，幂等）。
-         */
-        // 未发布网络的 StopIncomplete（包括启动回退）只需继续对象收口。
-        if (!(s == AppState::StopIncomplete && !m_network_published) &&
-            !m_network_host->CloseReason().has_value()) {
+        if (m_network_host->CloseReason() || (s == AppState::StopIncomplete && !m_network_published)) {
+            m_runtime->Release();
+            if (!_CloseNetwork(deadline)) {
+                m_state.store(AppState::StopIncomplete);
+                return result<void>::ok();
+            }
+            network_closed = true;
+        } else {
             m_network_host->StopAccepting();
             if (auto drained = _DrainNetwork(deadline); !drained) {
                 LifecycleFailure f;
@@ -678,12 +816,16 @@ result<void> CoApp::_StopImpl(const LifecycleOptions& life) {
                 f.code = drained.error().code;
                 f.at = std::chrono::system_clock::now();
                 f.message = drained.error().message;
-                m_registry->RecordFailure(std::move(f));
+                {
+                    std::lock_guard<std::mutex> lk(m_registry->Mutex());
+                    m_registry->RecordFailure(std::move(f));
+                }
                 m_runtime->Release();
-                m_network_host->Close();
+                m_network_host->Close(std::move(drained.error()));
                 m_state.store(AppState::StopIncomplete);
                 return result<void>::ok();
             }
+
             /**
              * 排空已证实：撤销接纳（Publish/Release 配对），此后业务对象
              * 收口不再有新入站在途。
@@ -693,7 +835,8 @@ result<void> CoApp::_StopImpl(const LifecycleOptions& life) {
     }
 
     _StopAll(deadline);
-    const bool incomplete = !m_registry->PendingCleanup().empty();
+    network_closed = network_closed || _CloseNetwork(deadline);
+    const bool incomplete = !network_closed || !m_registry->PendingCleanup().empty();
     m_state.store(incomplete ? AppState::StopIncomplete : AppState::Stopped);
     return result<void>::ok();
 }
@@ -709,18 +852,18 @@ void CoApp::RequestShutdown() noexcept {
         waiter->Notify();
 }
 
-bbt_co_async(result<void>) CoApp::CoWaitShutdownRequest(
+bbt_co_async result<void> CoApp::CoWaitShutdownRequest(
     const bbt::coroutine::WaitOptions& wait) {
     if (auto ctx = _CheckCoContext(); !ctx)
-        bbt_co_return ctx;
+        return ctx;
     auto waiter = bbt::coroutine::sync::CoWaiter::Create();
     {
         std::lock_guard<std::mutex> lk(m_run_mtx);
         if (m_shutdown_waiter)
-            bbt_co_return result<void>::err(MakeError(ErrorCode::Overloaded,
-                                                      "shutdown request already has a waiter"));
+            return result<void>::err(MakeError(ErrorCode::Overloaded,
+                                               "shutdown request already has a waiter"));
         if (m_shutdown_req.load(std::memory_order_acquire))
-            bbt_co_return result<void>::ok();
+            return result<void>::ok();
         m_shutdown_waiter = waiter;
     }
     const auto status = waiter->WaitWithCallback(wait, [this, waiter] {
@@ -733,13 +876,13 @@ bbt_co_async(result<void>) CoApp::CoWaitShutdownRequest(
         m_shutdown_waiter.reset();
     }
     if (status == bbt::coroutine::WaitStatus::Completed)
-        bbt_co_return result<void>::ok();
+        return result<void>::ok();
     if (status == bbt::coroutine::WaitStatus::TimedOut)
-        bbt_co_return result<void>::err(MakeError(ErrorCode::TimedOut, "shutdown request timed out"));
+        return result<void>::err(MakeError(ErrorCode::TimedOut, "shutdown request timed out"));
     if (status == bbt::coroutine::WaitStatus::Cancelled)
-        bbt_co_return result<void>::err(MakeError(ErrorCode::Cancelled, "shutdown request cancelled"));
-    bbt_co_return result<void>::err(MakeError(ErrorCode::RuntimeUnavailable,
-                                              "shutdown request wait unavailable"));
+        return result<void>::err(MakeError(ErrorCode::Cancelled, "shutdown request cancelled"));
+    return result<void>::err(MakeError(ErrorCode::RuntimeUnavailable,
+                                       "shutdown request wait unavailable"));
 }
 
 namespace {
@@ -807,14 +950,13 @@ void CoApp::_RollbackStart(const std::vector<ObjectId>& started,
             std::lock_guard<std::mutex> lk(m_registry->Mutex());
             m_state.store(AppState::Stopping);
         }
-        if (m_network_host != nullptr)
-            m_network_host->Close();
+        const bool network_closed = _CloseNetwork(deadline);
         if (m_network_published) {
             m_runtime->Release();
             m_network_published = false;
         }
         if (started.empty()) {
-            m_state.store(AppState::Stopped);
+            m_state.store(network_closed ? AppState::Stopped : AppState::StopIncomplete);
             return;
         }
 
@@ -835,7 +977,7 @@ void CoApp::_RollbackStart(const std::vector<ObjectId>& started,
             }
         }
 
-        bool incomplete = false;
+        bool incomplete = !network_closed;
         std::vector<const ObjectId*> services_to_finish;
         services_to_finish.reserve(services.size());
         auto release = boost::scope::make_scope_fail([&] {
@@ -1470,13 +1612,14 @@ result<void> CoApp::_InstallComponentImpl(
     if (auto r = _ValidateOwner(placement, &owner_id); !r)
         return r;
 
+    std::shared_ptr<std::atomic<bool>> armed;
     std::shared_ptr<void> obj;
     try {
-        obj = bbt::coroutine::MakeCoObject<CoComponent>(
-            "framework.CoComponent", name, [&] {
-                return std::shared_ptr<CoComponent>(
-                    make(detail::ConstructKey{}), std::move(destroy));
-            });
+        armed = std::make_shared<std::atomic<bool>>(false);
+        auto component = MakeEntityOwner<ObjectKind::Component>(
+            make(detail::ConstructKey{}), std::move(destroy), armed);
+        component->m_object_info = bbt::coroutine::CreateObjectInfo("framework.CoComponent", name);
+        obj = std::move(component);
     } catch (const std::exception& e) {
         return result<void>::err(MakeError(ErrorCode::InternalError,
                                            std::string("InstallComponent: ctor threw: ") + e.what()));
@@ -1509,12 +1652,16 @@ result<void> CoApp::_InstallComponentImpl(
                                                "InstallComponent: duplicate component '" + name + "'"));
         auto r = m_registry->CreateEntryLocked(
             ObjectKind::Component, ctype.name(), name, placement.Scope(),
-            owner_id, ctype, std::move(obj));
+            owner_id, ctype, obj);
         if (!r)
             return result<void>::err(std::move(r.error()));
+        CommitEntity(ObjectKind::Component, *armed);
         auto* e = r.value();
         id = e->id;
-        // 收口若遇到已登记而尚未结束的安装，保留条目供后续重试。
+
+        /**
+         * 收口若遇到已登记而尚未结束的安装，保留条目供后续重试。
+         */
         m_registry->BeginOpLocked(*e);
         static_cast<CoComponent*>(e->object.get())
             ->_Bind(m_registry->MakeHandleLocked(*e));
@@ -1522,6 +1669,7 @@ result<void> CoApp::_InstallComponentImpl(
         lk.unlock();
         m_registry->DispatchEvents(std::move(ev));
     }
+    obj.reset();
 
     auto r = _RunHook(id, &CoComponent::OnInstall, "install");
     if (!r) {
@@ -1660,13 +1808,14 @@ result<void> CoApp::_InstallServiceImpl(
         return result<void>::err(MakeError(ErrorCode::Closed,
                                            "InstallService: app stopped"));
 
+    std::shared_ptr<std::atomic<bool>> armed;
     std::shared_ptr<void> obj;
     try {
-        obj = bbt::coroutine::MakeCoObject<CoServiceBase>(
-            "framework.CoService", service_name, [&] {
-                return std::shared_ptr<CoServiceBase>(
-                    make(detail::ConstructKey{}), std::move(destroy));
-            });
+        armed = std::make_shared<std::atomic<bool>>(false);
+        auto service = MakeEntityOwner<ObjectKind::Service>(
+            make(detail::ConstructKey{}), std::move(destroy), armed);
+        service->m_object_info = bbt::coroutine::CreateObjectInfo("framework.CoService", service_name);
+        obj = std::move(service);
     } catch (const std::exception& e) {
         return result<void>::err(MakeError(ErrorCode::InternalError,
                                            std::string("InstallService: ctor threw: ") + e.what()));
@@ -1679,15 +1828,19 @@ result<void> CoApp::_InstallServiceImpl(
     ObjectHandle svc_handle;
     {
         std::unique_lock<std::mutex> lk(m_registry->Mutex());
+        if (IsStopState(m_state.load()))
+            return result<void>::err(MakeError(ErrorCode::Closed,
+                                               "InstallService: app is stopping or stopped"));
         if (m_registry->FindByTypeNameLocked(ObjectKind::Service,
                                              service_name))
             return result<void>::err(MakeError(ErrorCode::InvalidArgument,
                                                "InstallService: duplicate service '" + service_name + "'"));
         auto r = m_registry->CreateEntryLocked(
             ObjectKind::Service, service_name, service_name,
-            ComponentScope::App, {}, stype, std::move(obj));
+            ComponentScope::App, {}, stype, obj);
         if (!r)
             return result<void>::err(std::move(r.error()));
+        CommitEntity(ObjectKind::Service, *armed);
         auto* e = r.value();
         id = e->id;
         svc_handle = m_registry->MakeHandleLocked(*e);
@@ -1696,6 +1849,8 @@ result<void> CoApp::_InstallServiceImpl(
         lk.unlock();
         m_registry->DispatchEvents(std::move(ev));
     }
+
+    obj.reset();
 
     if (auto r = _ApplyServiceBindings(svc_handle, decls, options.Life());
         !r) {
@@ -2075,35 +2230,82 @@ result<void> CoApp::_UnbindComponentImpl(
     return result<void>::ok();
 }
 
-bbt_co_async(result<void>) CoApp::CoBindObject(const ObjectHandle& subject,
-                                               const ObjectHandle& target) {
+bbt_co_async result<void> CoApp::CoBindObject(const ObjectHandle& subject,
+                                              const ObjectHandle& target) {
     if (auto ctx = _CheckCoContext(); !ctx)
-        bbt_co_return result<void>::err(std::move(ctx.error()));
+        return result<void>::err(std::move(ctx.error()));
     (void)subject;
     (void)target;
-    bbt_co_return result<void>::err(MakeError(ErrorCode::UnsupportedRoute,
-                                              "BindObject: non-owning relationship edges are not supported"));
+    return result<void>::err(MakeError(ErrorCode::UnsupportedRoute,
+                                       "BindObject: non-owning relationship edges are not supported"));
 }
 
-bbt_co_async(result<void>) CoApp::CoUnbindObject(const ObjectHandle& subject,
-                                                 const ObjectHandle& target) {
+bbt_co_async result<void> CoApp::CoUnbindObject(const ObjectHandle& subject,
+                                                const ObjectHandle& target) {
     if (auto ctx = _CheckCoContext(); !ctx)
-        bbt_co_return result<void>::err(std::move(ctx.error()));
+        return result<void>::err(std::move(ctx.error()));
     (void)subject;
     (void)target;
-    bbt_co_return result<void>::err(MakeError(ErrorCode::UnsupportedRoute,
-                                              "UnbindObject: non-owning relationship edges are not supported"));
+    return result<void>::err(MakeError(ErrorCode::UnsupportedRoute,
+                                       "UnbindObject: non-owning relationship edges are not supported"));
 }
 
-result<void> CoApp::_RunNetworkTask(std::function<result<void>()> task,
+bool CoApp::_CloseNetwork(bbt::coroutine::Deadline deadline) {
+    if (!m_network_host)
+        return true;
+    if (std::chrono::steady_clock::now() >= deadline && !m_network_host->CloseReason())
+        m_network_host->Close();
+    auto closed = _RunNetworkTask(NetworkTask::Close, deadline, "stop: network finalization did not complete");
+    if (closed)
+        return true;
+    const auto handle = Handle();
+    std::lock_guard<std::mutex> lk(m_registry->Mutex());
+    m_registry->RecordFailure(LifecycleFailure{
+        handle.Id(), handle.Generation(), "stop", "finalize_network", closed.error().code,
+        std::chrono::system_clock::now(), closed.error().message});
+    return false;
+}
+
+result<void> CoApp::_RunNetworkTask(NetworkTask task,
                                     bbt::coroutine::Deadline deadline,
                                     const char* timeout_message) {
     auto slot = std::make_shared<Completion>();
-    std::thread runner([slot, task = std::move(task)] {
-        slot->Publish(task());
-    });
+    try {
+        NativeNetworkControl::Instance().Submit([slot, host = m_network_host, task, deadline, timeout_message] {
+            try {
+                if (task != NetworkTask::Close && std::chrono::steady_clock::now() >= deadline) {
+                    slot->Publish(result<void>::err(MakeError(ErrorCode::TimedOut, timeout_message)));
+                    return;
+                }
+                switch (task) {
+                case NetworkTask::Start: {
+                    auto created = host->Create();
+                    if (created && std::chrono::steady_clock::now() >= deadline)
+                        created = result<void>::err(MakeError(ErrorCode::TimedOut, timeout_message));
+                    slot->Publish(created ? host->Start() : std::move(created));
+                    break;
+                }
+                case NetworkTask::Drain:
+                    slot->Publish(host->WaitHandlersDone(deadline));
+                    break;
+                case NetworkTask::Close:
+                    if (!host->CloseReason())
+                        host->Close();
+                    slot->Publish(host->FinalizeNative(deadline));
+                    break;
+                }
+            } catch (const std::exception& e) {
+                slot->Publish(result<void>::err(MakeError(ErrorCode::InternalError, e.what())));
+            } catch (...) {
+                slot->Publish(result<void>::err(MakeError(ErrorCode::InternalError, "network host task failed")));
+            }
+        });
+    } catch (const std::system_error& e) {
+        return result<void>::err(MakeError(ErrorCode::RuntimeUnavailable, e.what()));
+    }
+
+    /* 超时只结束本次等待，不取消原生操作。控制线程持有宿主，串行处理迟到结果与同代重试。 */
     const auto status = AwaitCompletion(slot, deadline);
-    runner.join();
     if (status != bbt::coroutine::WaitStatus::Completed)
         return result<void>::err(MakeError(ErrorCode::TimedOut,
                                            std::string(timeout_message) + " (status " +

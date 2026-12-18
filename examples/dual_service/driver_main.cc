@@ -48,8 +48,8 @@
 
 #include <bbt/coroutine/coroutine.hpp>
 
-#include <bbt/infra/CloseOptions.hpp>
 #include <bbt/infra/net/Engine.hpp>
+#include <bbt/infra/net/TcpClient.hpp>
 #include <bbt/infra/rpc/CoRpcClient.hpp>
 #include <bbt/infra/rpc/Options.hpp>
 #include <bbt/infra/rpc/Request.hpp>
@@ -133,13 +133,19 @@ const char* CodeName(fw::ErrorCode c) {
 }
 
 /**
- * 全局运行态：main 建立；协程里执行 Call。
- * 必须是可显式释放的全局：若留在静态析构阶段，Engine/Client 的析构会发生在
- * g_scheduler->Stop() 之后，访问已停调度器导致崩溃。main 返回前 reset()。
+ * 全局运行态：main 持有 Engine 与原生 runner，CoRpcClient 仅在受管协程栈上创建与释放，
+ * 出站调用通过非拥有 RpcInvoker 转发。main 返回前显式 StopRuntime()。
  */
 struct DriverRuntime {
     std::shared_ptr<net::Engine> engine;
-    std::shared_ptr<rpc::CoRpcClient> client;
+    rpc::RpcInvoker invoker;
+    std::mutex mtx;
+    std::condition_variable cv;
+    bbt::coroutine::sync::CoWaiter stop;
+    bool stop_requested{false};
+    bool client_started{false};
+    bool client_released{false};
+    std::string client_error;
     std::thread runner;
     std::shared_future<std::error_code> finished;
 };
@@ -148,7 +154,53 @@ std::string g_endpoint;
 std::uint32_t g_seq = 0;
 
 /**
- * 启动 client-only Engine（本代网络资源）并装配 V2 会话客户端。
+ * 统一收口：先等受管协程 owner 确认释放 CoRpcClient，再关闭 Engine 并核验物理 Stopped。
+ * 若超时未等到 owner 释放，保留本代对象不提前关闭 Engine，避免违背协议先于传输释放的顺序。
+ */
+bool TeardownRuntime(const std::shared_ptr<DriverRuntime>& rt, bool owner_submitted) {
+    if (!rt)
+        return true;
+    if (owner_submitted) {
+        {
+            std::lock_guard<std::mutex> lk(rt->mtx);
+            rt->stop_requested = true;
+        }
+        rt->stop.Notify();
+        std::unique_lock<std::mutex> lk(rt->mtx);
+        if (!rt->cv.wait_for(lk, std::chrono::seconds{5}, [&] { return rt->client_released; })) {
+            std::fprintf(stderr, "[driver] timed out waiting for rpc client owner release\n");
+            static std::mutex retained_mtx;
+            static auto* const retained = new std::vector<std::shared_ptr<DriverRuntime>>();
+            std::lock_guard<std::mutex> keep(retained_mtx);
+            retained->push_back(rt);
+            return false;
+        }
+    }
+    if (rt->engine)
+        rt->engine->Close();
+    if (rt->runner.joinable())
+        rt->runner.join();
+    if (rt->finished.valid())
+        (void)rt->finished.get();
+    bool clean = true;
+    if (rt->engine) {
+        if (rt->engine->Phase() == net::EnginePhase::Closing) {
+            if (const auto ec = rt->engine->FinalizeNative()) {
+                std::fprintf(stderr, "[driver] engine FinalizeNative failed: %s\n", ec.message().c_str());
+                clean = false;
+            }
+        }
+        if (rt->engine->Phase() != net::EnginePhase::Stopped || rt->engine->CountConnections() != 0) {
+            std::fprintf(stderr, "[driver] engine did not reach clean Stopped phase\n");
+            clean = false;
+        }
+        rt->engine.reset();
+    }
+    return clean;
+}
+
+/**
+ * 启动 client-only Engine（本代网络资源）并在受管协程内装配 V2 会话客户端。
  */
 bool StartRuntime() {
     auto rt = std::make_shared<DriverRuntime>();
@@ -174,53 +226,108 @@ bool StartRuntime() {
         if (rt->finished.wait_for(std::chrono::milliseconds{0}) ==
             std::future_status::ready) {
             std::fprintf(stderr, "[driver] engine Run failed before Running\n");
-            rt->runner.join();
+            (void)TeardownRuntime(rt, false);
             return false;
         }
         if (Clock::now() >= until) {
             std::fprintf(stderr, "[driver] engine startup timed out\n");
-            rt->engine->Close();
-            rt->runner.join();
+            (void)TeardownRuntime(rt, false);
             return false;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds{1});
     }
 
-    rpc::ClientOptions options;
-    options.SetLocalIdentity("dual-service-driver")
-        .SetTrustedNetworkPlaintext(true)
-        .SetMaxSessions(8)
-        .SetMaxFrameBytes(65536);
-    auto client = rpc::CoRpcClient::Create(rt->engine, std::move(options));
-    if (!client) {
-        std::fprintf(stderr, "[driver] rpc client create failed: %s\n",
-                     client.error().message.c_str());
-        rt->engine->Close();
-        rt->runner.join();
+    auto dialer = std::make_shared<net::TcpClient>(rt->engine);
+    bool submitted = false;
+    bbtco_noexcept(&submitted) [rt, dialer]() mutable {
+        {
+            std::lock_guard<std::mutex> lk(rt->mtx);
+            if (rt->stop_requested) {
+                rt->client_error = "stopped before client creation";
+                rt->client_started = true;
+                rt->client_released = true;
+                rt->cv.notify_all();
+                return;
+            }
+        }
+        rpc::ClientOptions options;
+        options.SetLocalIdentity("dual-service-driver")
+            .SetTrustedNetworkPlaintext(true)
+            .SetMaxSessions(8)
+            .SetMaxFrameBytes(65536);
+        auto created = rpc::CoRpcClient::Create(std::move(dialer), std::move(options));
+        if (!created) {
+            {
+                std::lock_guard<std::mutex> lk(rt->mtx);
+                rt->client_error = created.error().message;
+                rt->client_started = true;
+                rt->client_released = true;
+            }
+            rt->cv.notify_all();
+            return;
+        }
+        auto client = std::move(created).value();
+        {
+            std::lock_guard<std::mutex> lk(rt->mtx);
+            rt->invoker = client->Invoker();
+            rt->client_started = true;
+        }
+        rt->cv.notify_all();
+
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> lk(rt->mtx);
+                if (rt->stop_requested)
+                    break;
+            }
+            const auto waited = bbt_co_await rt->stop.WaitWithCallback(
+                {},
+                [rt] {
+                    bool stop_now = false;
+                    {
+                        std::lock_guard<std::mutex> lk(rt->mtx);
+                        stop_now = rt->stop_requested;
+                    }
+                    if (stop_now)
+                        rt->stop.Notify();
+                    return true;
+                },
+                nullptr);
+            if (waited != bbt::coroutine::WaitStatus::Completed)
+                break;
+        }
+        (void)client->Close();
+        client.reset();
+        {
+            std::lock_guard<std::mutex> lk(rt->mtx);
+            rt->invoker = rpc::RpcInvoker{};
+            rt->client_released = true;
+        }
+        rt->cv.notify_all();
+    };
+    if (!submitted) {
+        std::fprintf(stderr, "[driver] failed to submit rpc client owner\n");
+        (void)TeardownRuntime(rt, false);
         return false;
     }
-    rt->client = std::move(client).value();
+    {
+        std::unique_lock<std::mutex> lk(rt->mtx);
+        if (!rt->cv.wait_for(lk, std::chrono::seconds{5}, [&] { return rt->client_started; }) ||
+            !rt->client_error.empty()) {
+            const std::string err = rt->client_error.empty() ? "startup timed out" : rt->client_error;
+            lk.unlock();
+            std::fprintf(stderr, "[driver] rpc client create failed: %s\n", err.c_str());
+            (void)TeardownRuntime(rt, true);
+            return false;
+        }
+    }
     g_runtime = std::move(rt);
     return true;
 }
 
-void StopRuntime() {
-    if (!g_runtime)
-        return;
-
-    /**
-     * 控制线程不在协程域：RPC 的 Close 是须 await 的惰性操作，这里用同步的
-     * CloseImmediate 立即封口；连接物理回收由 Engine Close 后 Run 返回收口。
-     */
-    if (g_runtime->client)
-        (void)g_runtime->client->CloseImmediate(bbt::infra::CloseOptions::Immediate());
-    if (g_runtime->engine)
-        g_runtime->engine->Close();
-    if (g_runtime->runner.joinable())
-        g_runtime->runner.join();
-    g_runtime->client.reset();
-    g_runtime->engine.reset();
-    g_runtime.reset();
+bool StopRuntime() {
+    auto rt = std::move(g_runtime);
+    return TeardownRuntime(rt, true);
 }
 
 Reply Send(const std::string& service, const std::string& method,
@@ -253,10 +360,22 @@ Reply Send(const std::string& service, const std::string& method,
         Reply reply;
     };
     auto slot = std::make_shared<Slot>();
-    bbtco [request, slot, budget, want_request_id]() mutable {
+    rpc::RpcInvoker invoker;
+    if (g_runtime) {
+        std::lock_guard<std::mutex> lk(g_runtime->mtx);
+        if (!g_runtime->stop_requested && !g_runtime->client_released)
+            invoker = g_runtime->invoker;
+    }
+    if (invoker.Expired()) {
+        out.ok = false;
+        out.error = fw::MakeError(fw::ErrorCode::RuntimeUnavailable, "driver rpc client unavailable");
+        out.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0);
+        return out;
+    }
+    bbtco [invoker, request, slot, budget, want_request_id]() mutable {
         inf::CallOptions o;
         o.deadline = Clock::now() + budget;
-        auto res = bbt_co_await g_runtime->client->Call(
+        auto res = bbt_co_await invoker.Call(
             "tcp://" + g_endpoint, std::move(request), o);
         Reply r;
         if (!res) {
@@ -462,10 +581,7 @@ int main(int argc, char** argv) {
     std::printf("\n[driver] %d passed, %d failed\n", g_pass, g_fail);
     std::fflush(stdout);
 
-    /**
-     * 收口：Client CloseImmediate 后 Engine Close，Run 返回才表示本代网络资源
-     * 收口；显式 reset 后于 Close 即可（coroutine Scheduler 无 Stop）。
-     */
-    StopRuntime();
-    return g_fail == 0 ? 0 : 1;
+    /* 收口：先等协程 owner 释放 CoRpcClient，再关闭 Engine、join Run 并核验 Stopped。 */
+    const bool stopped_clean = StopRuntime();
+    return (g_fail == 0 && stopped_clean) ? 0 : 1;
 }

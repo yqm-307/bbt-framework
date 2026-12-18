@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <shared_mutex>
 #include <limits>
+#include <new>
 #include <optional>
 #include <string_view>
 #include <utility>
@@ -16,16 +17,26 @@
 #include <bbt/framework/internal/OrderedIngress.hpp>
 
 #include <bbt/framework/internal/ErrorDomainRule.hpp>
+#include <bbt/framework/internal/Registry.hpp>
 #include <bbt/framework/internal/RequestScope.hpp>
 #include <bbt/framework/Route.hpp>
+
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+#include <bbt/coroutine/coroutine.hpp>
+#include <bbt/framework/internal/DiagHooks.hpp>
+#endif
 
 namespace bbt::framework {
 
 namespace {
 
-/**
- * 限制每个请求可携带的路由字段数量及每个字段的大小。
- */
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+namespace diag = diagnostics::detail;
+using diagnostics::RelationKind;
+using diagnostics::RelationPhase;
+#endif
+
+/* 限制每个请求可携带的路由字段数量及每个字段的大小。 */
 constexpr std::size_t kMaxRouteFieldCount = 16;
 constexpr std::size_t kMaxRouteKeyBytes = 64;
 constexpr std::size_t kMaxRouteValueBytes = 256;
@@ -33,7 +44,7 @@ constexpr std::size_t kMaxRouteValueBytes = 256;
 constexpr std::string_view kRoutePrefix = "route.";
 constexpr std::string_view kFwTraceId = "fw.trace_id";
 
-/**
+/*
  * Request::Context().deadline 是整个在途交换的硬看门：读、排队、处理
  * 直到回包写出共用同一时刻，infra 到点即取消并切断回复路径。若
  * handler 可见期限与之同点，恰在到期时刻产出的结果必然无法送达——
@@ -72,12 +83,12 @@ bool ParseUnsignedDecimal(std::string_view s, std::uint64_t& out) {
     return true;
 }
 
+/**
+ * 长度前缀避免分隔符碰撞；这是协议内一致性标识，不宣称密码学哈希。
+ */
 std::string OrderedRequestDigest(std::string_view method,
                                  std::string_view actor_key,
                                  const std::vector<std::uint8_t>& payload) {
-    /**
-     * 长度前缀避免分隔符碰撞；这是协议内一致性标识，不宣称密码学哈希。
-     */
     std::string digest;
     digest.reserve(method.size() + actor_key.size() + payload.size() + 32);
     const auto append = [&digest](const void* data, std::size_t size) {
@@ -99,7 +110,74 @@ Error ErrInvalid(std::string what) {
     return MakeError(ErrorCode::InvalidArgument, std::move(what));
 }
 
-} // namespace
+}
+
+template <class StatsType>
+void InboundDispatcher::RequestCounters::ReadInto(StatsType& stats) const noexcept {
+    stats.executing = executing.load(std::memory_order_relaxed);
+    stats.peak_executing = peak_executing.load(std::memory_order_relaxed);
+    stats.admitted_total = admitted_total.load(std::memory_order_relaxed);
+    stats.started_total = started_total.load(std::memory_order_relaxed);
+    stats.completed_total = completed_total.load(std::memory_order_relaxed);
+    stats.error_total = error_total.load(std::memory_order_relaxed);
+    stats.cancelled_total = cancelled_total.load(std::memory_order_relaxed);
+    stats.timed_out_total = timed_out_total.load(std::memory_order_relaxed);
+    stats.rejected_overloaded_total = rejected_overloaded_total.load(std::memory_order_relaxed);
+    stats.rejected_closed_total = rejected_closed_total.load(std::memory_order_relaxed);
+    stats.rejected_invalid_total = rejected_invalid_total.load(std::memory_order_relaxed);
+    stats.ordered_replayed_total = ordered_replayed_total.load(std::memory_order_relaxed);
+}
+
+void InboundDispatcher::RequestCounters::StartExecution() noexcept {
+    const auto current = executing.fetch_add(1, std::memory_order_relaxed) + 1;
+    auto peak = peak_executing.load(std::memory_order_relaxed);
+    while (peak < current &&
+           !peak_executing.compare_exchange_weak(peak, current, std::memory_order_relaxed)) {
+    }
+    started_total.fetch_add(1, std::memory_order_relaxed);
+}
+
+InboundDispatcher::ExecGuard::ExecGuard(Totals& totals, PerService& service) noexcept
+    : app_counts(totals.requests), service_counts(service.counts) {
+    app_counts.StartExecution();
+    service_counts.StartExecution();
+}
+
+InboundDispatcher::ExecGuard::~ExecGuard() noexcept {
+    service_counts.executing.fetch_sub(1, std::memory_order_relaxed);
+    app_counts.executing.fetch_sub(1, std::memory_order_relaxed);
+}
+
+DispatcherStats InboundDispatcher::Totals::Stats() const noexcept {
+    DispatcherStats stats;
+    stats.invalid_envelope_total = invalid_envelope_total.load(std::memory_order_relaxed);
+    stats.unknown_service_total = unknown_service_total.load(std::memory_order_relaxed);
+    requests.ReadInto(stats);
+    return stats;
+}
+
+bool InboundDispatcher::PerService::TryAdmit(std::size_t limit) noexcept {
+    auto current = inflight.load(std::memory_order_relaxed);
+    while (current < limit) {
+        const auto admitted = current + 1;
+        if (!inflight.compare_exchange_weak(current, admitted, std::memory_order_acq_rel,
+                                            std::memory_order_relaxed))
+            continue;
+        auto peak = peak_inflight.load(std::memory_order_relaxed);
+        while (peak < admitted &&
+               !peak_inflight.compare_exchange_weak(peak, admitted, std::memory_order_relaxed)) {
+        }
+        return true;
+    }
+    return false;
+}
+
+void InboundDispatcher::_CountRequest(Totals& totals, PerService* svc,
+                                      std::atomic_uint64_t RequestCounters::* counter) noexcept {
+    (totals.requests.*counter).fetch_add(1, std::memory_order_relaxed);
+    if (svc)
+        (svc->counts.*counter).fetch_add(1, std::memory_order_relaxed);
+}
 
 InboundDispatcher::InboundDispatcher(
     std::map<std::string, ServiceEntry> services)
@@ -116,9 +194,45 @@ InboundDispatcher::InboundDispatcher(
       }()) {}
 
 InboundDispatcher::InboundDispatcher(
-    std::map<std::string, ServiceBinding> services) {
+    std::map<std::string, ServiceBinding> services, std::shared_ptr<Totals> totals)
+    : m_totals(totals ? std::move(totals) : std::make_shared<Totals>()) {
     for (auto& [name, binding] : services)
         m_services.emplace(name, std::make_shared<PerService>(std::move(binding)));
+}
+
+DispatcherStats InboundDispatcher::Stats() const noexcept {
+    auto stats = m_totals->Stats();
+    stats.active = true;
+    try {
+        std::shared_lock<std::shared_mutex> services_lock(m_services_mtx);
+        stats.services.reserve(m_services.size());
+        for (const auto& [name, svc] : m_services) {
+            auto& service = stats.services.emplace_back();
+            service.service_name = name;
+            service.inflight = svc->inflight.load(std::memory_order_relaxed);
+            service.peak_inflight = svc->peak_inflight.load(std::memory_order_relaxed);
+            svc->counts.ReadInto(service);
+
+            /**
+             * 锁序为分发表 → 服务邮箱表 → 单个邮箱；不在锁内执行任务。
+             */
+            std::lock_guard<std::mutex> mailboxes_lock(svc->mb_mtx);
+            service.closed = svc->closed;
+            service.active_mailboxes = svc->mailboxes.size();
+            for (const auto& [_, mb] : svc->mailboxes) {
+                const auto mailbox = mb->Stats();
+                service.queued_mailbox_items += mailbox.queued;
+                service.mailbox_enqueued_total += mailbox.enqueued_total;
+                service.mailbox_completed_total += mailbox.completed_total;
+                service.mailbox_failed_total += mailbox.failed_total;
+                service.mailbox_rejected_overloaded_total += mailbox.rejected_overloaded_total;
+                service.mailbox_rejected_closed_total += mailbox.rejected_closed_total;
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        stats.services.clear();
+    }
+    return stats;
 }
 
 void InboundDispatcher::RemoveService(const std::string& service) {
@@ -131,6 +245,7 @@ void InboundDispatcher::RemoveService(const std::string& service) {
         removed = std::move(it->second);
         m_services.erase(it);
     }
+
     /**
      * 移除登记后，新请求找不到该服务。已取得记录的请求仍可能来查邮箱，
      * 所以必须在创建邮箱所用的同一把锁下标记关闭。已入队的任务仍会被取出，执行前再检查服务是否允许进入。
@@ -142,14 +257,13 @@ void InboundDispatcher::RemoveService(const std::string& service) {
 }
 
 result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
-    const bbt::infra::rpc::Request& request, const std::function<void()>& on_dispatched) {
+    const bbt::infra::rpc::Request& request, const std::function<void()>& on_dispatched,
+    [[maybe_unused]] std::uint64_t local_attempt_id) {
     using bbt::coroutine::WaitOptions;
     using bbt::coroutine::WaitStatus;
     using bbt::infra::rpc::Response;
 
-    /**
-     * 调度门只覆盖同步校验和 Actor 入队；业务挂起之前必须放行后续请求。
-     */
+    /* 调度门只覆盖同步校验和 Actor 入队；业务挂起之前必须放行后续请求。 */
     bool dispatched = false;
     const auto ready = [&] {
         if (!dispatched) {
@@ -160,17 +274,20 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
     };
     auto dispatch_guard = boost::scope::make_scope_exit(ready);
     const auto& incoming = request.Context();
+    const auto reject_envelope = [&](std::string message) {
+        m_totals->invalid_envelope_total.fetch_add(1, std::memory_order_relaxed);
+        _CountRequest(*m_totals, nullptr, &RequestCounters::rejected_invalid_total);
+        return result<Response>::err(ErrInvalid(std::move(message)));
+    };
 
     /**
      * 1. envelope 基本字段：service/method/request_id 为分发的最小事实。
      */
     if (request.Service().empty() || request.Method().empty())
-        return result<Response>::err(
-            ErrInvalid("inbound envelope missing service/method"));
+        return reject_envelope("inbound envelope missing service/method");
     if (request.RequestId().empty() &&
         (request.Reply() == bbt::infra::rpc::ReplyMode::Required || request.MessageId().empty()))
-        return result<Response>::err(
-            ErrInvalid("inbound envelope missing request_id"));
+        return reject_envelope("inbound envelope missing request_id");
 
     /**
      * 2. metadata：route.* 之外的键一律不接受；fw.* 只收白名单。
@@ -185,19 +302,17 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
     bool has_sequence_field = false;
     std::unordered_set<std::string> metadata_keys;
     if (request.Metadata().size() > 32)
-        return result<Response>::err(ErrInvalid("too many metadata entries"));
+        return reject_envelope("too many metadata entries");
     for (const auto& [k, v] : request.Metadata()) {
         if (k.empty() || k.size() > 64 || v.size() > 256 || !metadata_keys.insert(k).second)
-            return result<Response>::err(ErrInvalid("invalid or duplicate metadata entry"));
+            return reject_envelope("invalid or duplicate metadata entry");
         if (k.compare(0, kRoutePrefix.size(), kRoutePrefix) == 0) {
             const std::string name = k.substr(kRoutePrefix.size());
             if (name.empty() || name.size() > kMaxRouteKeyBytes ||
                 v.size() > kMaxRouteValueBytes)
-                return result<Response>::err(
-                    ErrInvalid("route.* field out of bounds"));
+                return reject_envelope("route.* field out of bounds");
             if (custom.values.size() >= kMaxRouteFieldCount)
-                return result<Response>::err(
-                    ErrInvalid("too many route.* fields"));
+                return reject_envelope("too many route.* fields");
             custom.values.emplace_back(name, v);
         } else if (k == kFwTraceId) {
             trace_id = v;
@@ -206,15 +321,12 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
              * 受限系统字段：格式校验（有序流语义由 OrderedIngress 消费）。
              */
             if (v.empty())
-                return result<Response>::err(
-                    ErrInvalid("malformed " + k));
+                return reject_envelope("malformed " + k);
             if (k == "fw.sequence") {
                 if (!IsUnsignedDecimal(v))
-                    return result<Response>::err(
-                        ErrInvalid("fw.sequence must be unsigned decimal"));
+                    return reject_envelope("fw.sequence must be unsigned decimal");
                 if (!ParseUnsignedDecimal(v, ordered_sequence))
-                    return result<Response>::err(
-                        ErrInvalid("fw.sequence exceeds uint64 range"));
+                    return reject_envelope("fw.sequence exceeds uint64 range");
                 has_sequence_field = true;
             } else if (k == "fw.producer_id") {
                 ordered_producer_id = v;
@@ -224,10 +336,10 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                 ordered_receiver_epoch = v;
             }
         } else if (k.compare(0, 6, "trace.") != 0) {
-            return result<Response>::err(
-                ErrInvalid("metadata key outside framework namespaces: " + k));
+            return reject_envelope("metadata key outside framework namespaces: " + k);
         }
     }
+
     /**
      * 不驱动路由策略；custom 只验签不收进上下文。
      */
@@ -242,35 +354,78 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
     {
         std::shared_lock<std::shared_mutex> lk(m_services_mtx);
         auto svc_it = m_services.find(request.Service());
-        if (svc_it == m_services.end())
+        if (svc_it == m_services.end()) {
+            m_totals->unknown_service_total.fetch_add(1, std::memory_order_relaxed);
             return result<Response>::err(MakeError(ErrorCode::NotFound,
                                                    "inbound dispatch: unregistered service '" + request.Service() + "'"));
+        }
         svc = svc_it->second;
     }
+    const auto count = [&](std::atomic_uint64_t RequestCounters::* counter) noexcept {
+        _CountRequest(*m_totals, svc.get(), counter);
+    };
     const auto& description = *svc->binding.description;
     const auto& target = svc->binding.target;
     const RpcMethod* method = description.table->find(request.Method());
-    if (method == nullptr)
+    if (method == nullptr) {
+        count(&RequestCounters::rejected_invalid_total);
         return result<Response>::err(MakeError(ErrorCode::NotFound,
                                                "inbound dispatch: unknown method '" + request.Method() +
                                                    "' on service '" + request.Service() + "'"));
+    }
     if (request.RequestSchema() != method->request_schema ||
-        request.ResponseSchema() != method->response_schema)
+        request.ResponseSchema() != method->response_schema) {
+        count(&RequestCounters::rejected_invalid_total);
         return result<Response>::err(MakeError(ErrorCode::TypeMismatch,
                                                "inbound dispatch: request schema mismatch on '" +
                                                    request.Service() + "." + request.Method() + "'"));
+    }
 
     /**
      * 4. 服务级接纳上限：容量耗尽拒绝，不无限排队。
      */
-    if (svc->inflight.fetch_add(1, std::memory_order_acq_rel) >=
-        description.options.MaxInflight()) {
-        svc->inflight.fetch_sub(1, std::memory_order_acq_rel);
+    if (!svc->TryAdmit(description.options.MaxInflight())) {
+        count(&RequestCounters::rejected_overloaded_total);
         return result<Response>::err(MakeError(ErrorCode::Overloaded,
                                                "inbound dispatch: service '" + request.Service() +
                                                    "' reached max_inflight"));
     }
     InflightGuard guard(svc->inflight);
+    count(&RequestCounters::admitted_total);
+
+    /* 未构造出终态就抛异常时仍记一次 error；拒绝计数只在对应的框架拒绝点更新。 */
+    std::optional<ErrorCode> terminal_error{ErrorCode::InternalError};
+    auto terminal_guard = boost::scope::make_scope_exit([&]() noexcept {
+        if (!terminal_error) {
+            count(&RequestCounters::completed_total);
+        } else {
+            count(&RequestCounters::error_total);
+            if (*terminal_error == ErrorCode::Cancelled)
+                count(&RequestCounters::cancelled_total);
+            else if (*terminal_error == ErrorCode::TimedOut)
+                count(&RequestCounters::timed_out_total);
+        }
+    });
+    const auto finish_error = [&](Error error) {
+        auto response = result<Response>::err(std::move(error));
+        terminal_error = response.error().code;
+        return response;
+    };
+    const auto finish_success = [&](std::vector<std::uint8_t> payload) {
+        auto reply = Response::FromRequest(request);
+        reply.SetPayload(std::move(payload));
+        auto response = result<Response>::ok(std::move(reply));
+        terminal_error.reset();
+        return response;
+    };
+    const auto count_mailbox_rejection = [&](ErrorCode code) noexcept {
+        if (code == ErrorCode::Overloaded)
+            count(&RequestCounters::rejected_overloaded_total);
+        else if (code == ErrorCode::Closed)
+            count(&RequestCounters::rejected_closed_total);
+        else if (code == ErrorCode::InvalidArgument)
+            count(&RequestCounters::rejected_invalid_total);
+    };
 
     /**
      * 5. 请求上下文：字段只取已验证来源（infra 换算的 deadline、已验证
@@ -290,8 +445,29 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
      * 但 handler 可见期限已过」。
      */
     if (ctx->deadline <= std::chrono::steady_clock::now())
-        return result<Response>::err(MakeError(ErrorCode::TimedOut,
-                                               "inbound request budget already expired before handler entry"));
+        return finish_error(MakeError(ErrorCode::TimedOut,
+                                      "inbound request budget already expired before handler entry"));
+
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    diag::RelationToken relation;
+    std::uint64_t dispatch_co_id{0};
+    const auto begin_relation = [&](RelationPhase phase, std::string_view actor_key, std::uint64_t* start_ns = nullptr) noexcept {
+        const auto diag_gen = diag::ActiveGeneration();
+        if (diag_gen == 0)
+            return;
+        dispatch_co_id = bbt::coroutine::GetLocalCoroutineId();
+        relation = diag::RecordRelationBegin(diag_gen, RelationKind::InboundDispatch, phase,
+                                             request.Service(), target.service_generation,
+                                             {}, 0, 0, 0, dispatch_co_id, 0, ctx->request_id, actor_key, 0, false,
+                                             start_ns, local_attempt_id);
+    };
+    const auto end_relation = [&]() noexcept {
+        if (relation.valid())
+            diag::RecordRelationEnd(relation, RelationPhase::Completed);
+        relation = {};
+    };
+    auto complete_relation = boost::scope::make_scope_exit(end_relation);
+#endif
 
     std::vector<std::uint8_t> reply_payload;
 
@@ -300,8 +476,10 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
          * ActorSerial：key 由解码请求的提取器得出（不从 metadata 伪造）。
          */
         auto key = method->extract_key(request.Payload());
-        if (!key)
-            return result<Response>::err(std::move(key.error()));
+        if (!key) {
+            count(&RequestCounters::rejected_invalid_total);
+            return finish_error(std::move(key.error()));
+        }
         ctx->actor_key = key.value();
 
         std::shared_ptr<OrderedIngress> ordered_ingress;
@@ -309,7 +487,7 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
         if (description.options.OrderedIngress().enabled) {
             ordered_ingress = description.ordered_ingress;
             if (!ordered_ingress)
-                return result<Response>::err(MakeError(
+                return finish_error(MakeError(
                     ErrorCode::RuntimeUnavailable,
                     "ordered ingress is not bound for service '" +
                         request.Service() + "'"));
@@ -329,8 +507,9 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
 
             auto admitted = ordered_ingress->Admit(ordered_request);
             if (!admitted)
-                return result<Response>::err(std::move(admitted.error()));
+                return finish_error(std::move(admitted.error()));
             if (admitted.value().kind == OrderedIngress::DecisionKind::Replay) {
+                count(&RequestCounters::ordered_replayed_total);
                 const auto& replay = admitted.value().replay;
                 if (!replay.is_ok) {
                     /**
@@ -345,14 +524,9 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                         safe = v.error();
                         rep = &safe;
                     }
-                    return result<Response>::err(*rep);
+                    return finish_error(*rep);
                 }
-                /**
-                 * 重放仍从本次请求复制五个关联字段，不沿用缓存的请求身份。
-                 */
-                auto reply = Response::FromRequest(request);
-                reply.SetPayload(std::vector<std::uint8_t>(replay.payload.begin(), replay.payload.end()));
-                return result<Response>::ok(std::move(reply));
+                return finish_success({replay.payload.begin(), replay.payload.end()});
             }
             ordered_admission = std::move(admitted.value());
         }
@@ -366,15 +540,15 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
             if (auto valid = ValidateErrorAtBoundary(error); !valid)
                 error = std::move(valid.error());
             if (!ordered_admission)
-                return result<Response>::err(std::move(error));
+                return finish_error(std::move(error));
             OrderedTerminalReply terminal;
             terminal.is_ok = false;
             terminal.error = error;
             auto completed = ordered_ingress->Complete(
                 *ordered_admission, std::move(terminal));
             if (!completed)
-                return result<Response>::err(std::move(completed.error()));
-            return result<Response>::err(std::move(error));
+                return finish_error(std::move(completed.error()));
+            return finish_error(std::move(error));
         };
 
         CoServiceBase* instance = target.instance;
@@ -382,9 +556,11 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
             return finish_ordered_error(MakeError(
                 ErrorCode::RuntimeUnavailable,
                 "service instance not bound"));
-        auto mailbox = _MailboxFor(*svc, key.value());
-        if (!mailbox)
+        auto mailbox = _MailboxFor(*svc, request.Service(), key.value());
+        if (!mailbox) {
+            count_mailbox_rejection(mailbox.error().code);
             return finish_ordered_error(std::move(mailbox.error()));
+        }
         auto mb = std::move(mailbox.value());
 
         /**
@@ -397,6 +573,47 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
             result<std::vector<std::uint8_t>> r =
                 result<std::vector<std::uint8_t>>::err(MakeError(
                     ErrorCode::InternalError, "actor task produced no result"));
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+
+            /* 发布前写入，此后只读。 */
+            diag::RelationToken diag_token;
+
+            /* 串行化阶段转换与对应的诊断写入。 */
+            std::mutex diag_mtx;
+            std::uint64_t exec_co_id{0};
+            bool diag_executing{false};
+            bool diag_dispatch_exited{false};
+            bool diag_completed{false};
+
+            void StartDiagnosticExecution(std::uint64_t enqueued_ns) noexcept {
+                if (!diag_token.valid())
+                    return;
+                std::lock_guard<std::mutex> lock(diag_mtx);
+                diag_executing = true;
+                exec_co_id = bbt::coroutine::GetLocalCoroutineId();
+                const auto phase = diag_dispatch_exited ? RelationPhase::DispatchExitedExecuting : RelationPhase::Executing;
+                diag::RecordRelationUpdate(diag_token, phase, exec_co_id, enqueued_ns, 0, diag_dispatch_exited);
+            }
+
+            void MarkDiagnosticDispatchExit() noexcept {
+                if (!diag_token.valid())
+                    return;
+                std::lock_guard<std::mutex> lock(diag_mtx);
+                if (diag_completed)
+                    return;
+                diag_dispatch_exited = true;
+                const auto phase = diag_executing ? RelationPhase::DispatchExitedExecuting : RelationPhase::Queued;
+                diag::RecordRelationUpdate(diag_token, phase, exec_co_id, 0, 0, true);
+            }
+
+            void CompleteDiagnostic() noexcept {
+                if (!diag_token.valid())
+                    return;
+                std::lock_guard<std::mutex> lock(diag_mtx);
+                diag::RecordRelationEnd(diag_token, RelationPhase::Completed);
+                diag_completed = true;
+            }
+#endif
         };
         auto slot = std::make_shared<Slot>();
         bbt::coroutine::sync::CoWaiter::SPtr waiter;
@@ -409,26 +626,47 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
         }
         WaitOptions wo;
         wo.deadline = ctx->deadline;
-        /**
-         * 邮箱任务可能比等待结果的 Dispatch 活得更久，因此按值持有方法和
-         * 租约回调。实例裸指针只在成功取得 Registry 租约后才解引用。
-         */
+
         RpcMethod method_copy = *method;
+
+        /**
+         * 邮箱任务可能比 Dispatch 活得更久：持有原发布的服务记录与 App 计数，
+         * 直到任务被 drain 取出并执行完毕。实例裸指针只在取得 Registry 租约后解引用。
+         */
         const WaitStatus st = waiter->WaitWithCallback(wo, [&]() -> bool {
             const auto lease_acquire = target.lease_acquire;
             const auto lease_release = target.lease_release;
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+            std::uint64_t enqueued_ns{0};
+            begin_relation(RelationPhase::Queued, key.value(), &enqueued_ns);
+            slot->diag_token = relation;
+#endif
             auto enq = mb->TryEnqueue(
                 [ctx, method = std::move(method_copy), instance, slot, waiter,
-                 lease_acquire, lease_release,
+                 lease_acquire, lease_release, totals = m_totals, service = svc,
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+                 service_name = request.Service(), service_gen = target.service_generation,
+                 local_attempt_id, enqueued_ns,
+#endif
                  payload = request.Payload()]() mutable {
-                    /**
-                     * 入队不代表一定执行。轮到该请求时若服务已开始拒绝执行，则返回 Closed，不调用业务方法。
-                     */
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+                    auto complete = boost::scope::make_scope_exit([&]() noexcept {
+                        slot->CompleteDiagnostic();
+                    });
+#endif
+                    const auto notify = [&] {
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+                        slot->CompleteDiagnostic();
+                        complete.set_active(false);
+#endif
+                        waiter->Notify();
+                    };
                     if (lease_acquire && !lease_acquire()) {
+                        _CountRequest(*totals, service.get(), &RequestCounters::rejected_closed_total);
                         slot->r = result<std::vector<std::uint8_t>>::err(
                             MakeError(ErrorCode::Closed,
                                       "actor handler refused: service closing"));
-                        waiter->Notify();
+                        notify();
                         return;
                     }
                     struct LeaseGuard {
@@ -438,11 +676,53 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                                 release();
                         }
                     } lease_guard{lease_release};
+
+                    /* 自等待识别登记在实际执行的邮箱 drain 协程上。 */
+                    std::optional<detail::Registry::InboundExecutionGuard> inbound_guard;
+                    try {
+                        inbound_guard.emplace(
+                            detail::Registry::FromObjectHandle(instance->Handle()));
+                    } catch (const std::exception& e) {
+                        slot->r = result<std::vector<std::uint8_t>>::err(
+                            MakeError(ErrorCode::InternalError,
+                                      std::string("inbound execution registration failed: ") + e.what()));
+                        notify();
+                        return;
+                    } catch (...) {
+                        slot->r = result<std::vector<std::uint8_t>>::err(
+                            MakeError(ErrorCode::InternalError,
+                                      "inbound execution registration failed"));
+                        notify();
+                        return;
+                    }
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+                    RequestScope scope(ctx, RequestScopeDiagMeta{service_name, service_gen, local_attempt_id});
+#else
                     RequestScope scope(ctx);
-                    slot->r = method.invoke(*instance, payload);
-                    waiter->Notify();
+#endif
+                    slot->r = [&] {
+                        ExecGuard executing(*totals, *service);
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+                        slot->StartDiagnosticExecution(enqueued_ns);
+#endif
+                        return method.invoke(*instance, payload);
+                    }();
+                    notify();
                 });
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+
+            /**
+             * 入队后由邮箱任务结束关系，即使派发已停止等待。
+             */
+            if (enq) {
+                complete_relation.set_active(false);
+            } else {
+                end_relation();
+                slot->diag_token = {};
+            }
+#endif
             if (!enq) {
+                count_mailbox_rejection(enq.error().code);
                 slot->r = result<std::vector<std::uint8_t>>::err(
                     std::move(enq.error()));
                 waiter->Notify();
@@ -450,6 +730,10 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
             ready();
             return true;
         });
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+        if (st != WaitStatus::Completed)
+            slot->MarkDiagnosticDispatchExit();
+#endif
         switch (st) {
         case WaitStatus::Completed:
             break;
@@ -464,6 +748,7 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                 ErrorCode::RuntimeUnavailable,
                 "runtime unavailable while waiting actor result"));
         case WaitStatus::InvalidContext:
+
             /**
              * 非协程派发调用：不做等待、未入队，如实返回而非未定义行为。
              */
@@ -472,6 +757,7 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                 "inbound dispatch requires a coroutine context"));
         case WaitStatus::AlreadyWaiting:
         default:
+
             /**
              * AlreadyWaiting 等在派发约定内不应出现，不静默吞掉。
              */
@@ -490,25 +776,31 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
             auto completed = ordered_ingress->Complete(
                 *ordered_admission, std::move(terminal));
             if (!completed)
-                return result<Response>::err(std::move(completed.error()));
+                return finish_error(std::move(completed.error()));
         }
     } else {
         /**
          * Concurrent：派发协程内联执行，实例并发安全由业务负责。
          */
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+        begin_relation(RelationPhase::Active, {});
+#endif
         auto* instance = target.instance;
         if (!instance)
-            return result<Response>::err(MakeError(
+            return finish_error(MakeError(
                 ErrorCode::RuntimeUnavailable,
                 "service instance not bound"));
+
         /**
          * 取得执行租约后才能进入业务方法；服务已拒绝新执行时返回 Closed。
          */
-        if (target.lease_acquire && !target.lease_acquire())
-            return result<Response>::err(MakeError(
+        if (target.lease_acquire && !target.lease_acquire()) {
+            count(&RequestCounters::rejected_closed_total);
+            return finish_error(MakeError(
                 ErrorCode::Closed,
                 "inbound dispatch: service '" + request.Service() +
                     "' is closing"));
+        }
         struct LeaseGuard {
             const std::function<void()>& release;
             ~LeaseGuard() {
@@ -516,13 +808,39 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                     release();
             }
         } lease_guard{target.lease_release};
+
+        /* 并发业务在当前派发协程内联执行；在业务实际执行协程上登记。 */
+        std::optional<detail::Registry::InboundExecutionGuard> inbound_guard;
+        try {
+            inbound_guard.emplace(
+                detail::Registry::FromObjectHandle(instance->Handle()));
+        } catch (const std::exception& e) {
+            return finish_error(MakeError(
+                ErrorCode::InternalError,
+                std::string("inbound execution registration failed: ") + e.what()));
+        } catch (...) {
+            return finish_error(MakeError(
+                ErrorCode::InternalError,
+                "inbound execution registration failed"));
+        }
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+        RequestScope scope(ctx, RequestScopeDiagMeta{request.Service(), target.service_generation, local_attempt_id});
+#else
         RequestScope scope(ctx);
+#endif
         ready();
-        auto r = method->invoke(*instance, request.Payload());
+        auto r = [&] {
+            ExecGuard executing(*m_totals, *svc);
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+            if (relation.valid())
+                diag::RecordRelationUpdate(relation, RelationPhase::Executing, dispatch_co_id, 0, 0, false);
+#endif
+            return method->invoke(*instance, request.Payload());
+        }();
         if (!r) {
             if (auto valid = ValidateErrorAtBoundary(r.error()); !valid)
-                return result<Response>::err(std::move(valid.error()));
-            return result<Response>::err(std::move(r.error()));
+                return finish_error(std::move(valid.error()));
+            return finish_error(std::move(r.error()));
         }
         reply_payload = std::move(r.value());
     }
@@ -530,14 +848,13 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
     /**
      * 两个 schema 已与方法表对齐，成功回复复制请求的五个关联字段。
      */
-    auto reply = Response::FromRequest(request);
-    reply.SetPayload(std::move(reply_payload));
-    return result<Response>::ok(std::move(reply));
+    return finish_success(std::move(reply_payload));
 }
 
 result<ActorMailbox::SPtr> InboundDispatcher::_MailboxFor(
-    PerService& svc, const std::string& actor_key) {
+    PerService& svc, [[maybe_unused]] std::string_view service_name, const std::string& actor_key) {
     std::lock_guard<std::mutex> lk(svc.mb_mtx);
+
     /**
      * 摘除后拒绝新建：closed 由 RemoveService 在同一锁内置位，二者互斥，
      * 已闭服务不再产生可接纳任务的邮箱（原请求仍可用已建邮箱收尾）。
@@ -549,6 +866,7 @@ result<ActorMailbox::SPtr> InboundDispatcher::_MailboxFor(
     auto it = svc.mailboxes.find(actor_key);
     if (it != svc.mailboxes.end())
         return result<ActorMailbox::SPtr>::ok(it->second);
+
     /**
      * 串行 key 数封顶（ServiceOptions::MaxSerialKeys）：超过即拒绝新 key，
      * 不静默扩容；已建立的 key 继续服务。
@@ -560,8 +878,11 @@ result<ActorMailbox::SPtr> InboundDispatcher::_MailboxFor(
             ErrorCode::Overloaded,
             "inbound dispatch: reached max serial keys"));
     auto mb = ActorMailbox::Create(options.SerialQueueCapacity());
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    mb->SetDiagnosticIdentity(service_name, svc.binding.target.service_generation, actor_key);
+#endif
     svc.mailboxes.emplace(actor_key, mb);
     return result<ActorMailbox::SPtr>::ok(std::move(mb));
 }
 
-} // namespace bbt::framework
+}

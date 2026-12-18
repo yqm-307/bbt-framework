@@ -86,10 +86,9 @@ return stopped ? waited : stopped;
   会被 `CoStart` 的网络配置校验以 `max_connections out of range` 拒绝。
 - `Co` 前缀方法必须在受管协程内调用，宿主/非协程上下文返回 `InvalidContext`。
   `RequestShutdown()` 与 `State()` 例外，可在任意线程调用。
-- 服务内受管出站 `CoServiceBase::call`（`CoRpcReq` 与 typed `call<Req,Resp>` 两个
-  重载）以 `bbt_co_async(result<...>)` 声明，只能在受管协程内经 `bbt_co_await`
-  消费；非协程环境下 `bbt_co_await` 先抛 `std::logic_error`（实参与函数体不执行），
-  通过后沿当前协程同步执行、期间可挂起，没有 Future/并行调度。
+- 两个 `CoServiceBase::call` 重载以 `bbt_co_async result<...>` 声明；在受管请求的协程中以
+  `bbt_co_await` 标记调用。标记不做运行时检查；`call` 在入口拒绝普通线程并抛出
+  `std::logic_error`。合法调用在当前协程中执行，等待时可挂起，不另起任务。
 - **新增服务**：参照上面的 `kRpcMethods` 和 `CoInstallService` 注册，完整宿主见 [`getvalue`](examples/getvalue/README.md)。
 - **使用共享组件**：声明 `ServiceOptions::BindComponent`，在服务内用 `GetComponent` 查当前绑定，用句柄的 `lock()` 持有该实例，见 [`component_services`](examples/component_services/README.md)。
 - **跨进程调用**：用 `AppOptions::AddRoute` 指向远端，在调用方 Service 内调用 `call`，见 [`two_service`](examples/two_service/README.md)。

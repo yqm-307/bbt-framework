@@ -42,6 +42,11 @@
 #include <bbt/framework/Address.hpp>
 #include <bbt/framework/Object.hpp>
 #include <bbt/framework/Result.hpp>
+#include <bbt/framework/Stats.hpp>
+
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+#include <bbt/framework/internal/DiagHooks.hpp>
+#endif
 
 namespace bbt::framework {
 
@@ -68,8 +73,12 @@ struct Binding {
      * 本 binding 的在途借用数（Unbind 只等自身）
      */
     std::size_t borrows = 0;
-    // 组件封门后，旧代不再可借，但关闭顺序仍依赖这条边。
+
+    /* 组件封门后，旧代不再可借，但关闭顺序仍依赖这条边。 */
     bool cleanup_dependency = false;
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    diagnostics::detail::RelationToken diag_token{};
+#endif
 };
 
 /**
@@ -81,6 +90,14 @@ struct Binding {
  * Registry 的 observer 表中，同样由 `m_mtx` 保护。
  */
 struct RegistryEntry {
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    RegistryEntry() : m_diag_flag(0) {}
+
+private:
+    [[maybe_unused]] std::uint8_t m_diag_flag : 1;
+
+public:
+#endif
     ObjectId id;
     std::uint64_t generation = 0;
     ObjectKind kind = ObjectKind::Service;
@@ -116,9 +133,7 @@ struct RegistryEntry {
     std::vector<Binding> bindings;
     std::size_t component_borrows = 0;
 
-    /**
-     * Actor 实例在邮箱层的执行租约计数，供收尾状态统计。
-     */
+    /* 入站执行租约是 hooks_in_flight 的子集，共用收口门。 */
     std::size_t exec_leases = 0;
 
     /**
@@ -126,7 +141,8 @@ struct RegistryEntry {
      * 超时不预扣，收口须等真实终态。
      */
     std::size_t hooks_in_flight = 0;
-    // 收口重试跳过已完成的 hook，包括等待超时后才成功的 OnStop。
+
+    /* 收口重试跳过已完成的 hook，包括等待超时后才成功的 OnStop。 */
     bool stop_hook_done = false;
     bool uninstall_hook_done = false;
     /**
@@ -148,6 +164,9 @@ struct RegistryEntry {
      * 诊断：收口相位
      */
     std::string destroy_phase;
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    diagnostics::detail::RelationToken diag_token;
+#endif
 };
 
 /**
@@ -191,6 +210,9 @@ struct BindingLease {
     ObjectId component_id;
     ObjectId subject_id;
     std::uint64_t binding_generation = 0;
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    diagnostics::detail::RelationToken diag_token;
+#endif
     ~BindingLease();
 };
 
@@ -219,7 +241,11 @@ public:
     };
 
     explicit Registry(Limits limits) : m_limits(limits) {}
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    ~Registry();
+#else
     ~Registry() = default;
+#endif
     Registry(const Registry&) = delete;
     Registry& operator=(const Registry&) = delete;
 
@@ -412,6 +438,7 @@ public:
             e.hook_settled_waiter = bbt::coroutine::sync::CoWaiter::Create();
         return e.hook_settled_waiter;
     }
+
     /**
      * hook 协程结束时由任务体归还：--hooks_in_flight 并唤醒等待者。
      */
@@ -419,12 +446,44 @@ public:
     void AcquireBindingCallbackLocked(RegistryEntry& subject, std::uint64_t coroutine_id);
     void ReleaseBindingCallback(const ObjectId& id, std::uint64_t coroutine_id) noexcept;
     bool InBindingCallback(std::uint64_t coroutine_id);
+
     /**
      * 入站分发执行租约：与生命周期 hook 共用 hooks_in_flight 计数与
      * 收口等待（对象销毁路径经「等前序 hook 归零」自动覆盖在途分发）。
      * 条目不存在或 gate 已封（销毁中）→ false，调用方按 Closed 拒绝。
      */
     bool AcquireDispatchLease(const ObjectId& id);
+
+    /**
+     * 归还成功取得的分发租约，同时释放共用的在途责任。
+     */
+    void ReleaseDispatchLease(const ObjectId& id) noexcept;
+
+    /**
+     * 以当前执行协程判定是否正在执行入站业务；非协程上下文恒 false。
+     */
+    bool IsInboundExecution() const noexcept;
+
+    /**
+     * 句柄所属 Registry（weak 指针已失效时返回空）。
+     */
+    static std::shared_ptr<Registry> FromObjectHandle(const ObjectHandle& handle) noexcept;
+
+    /**
+     * 入站业务执行 RAII：构造时在当前协程登记，析构时注销并释放 Registry
+     * 强引用。registry 为空或当前不在协程上下文时登记为空操作。
+     */
+    class InboundExecutionGuard {
+    public:
+        explicit InboundExecutionGuard(std::shared_ptr<Registry> registry);
+        ~InboundExecutionGuard() noexcept;
+        InboundExecutionGuard(const InboundExecutionGuard&) = delete;
+        InboundExecutionGuard& operator=(const InboundExecutionGuard&) = delete;
+
+    private:
+        std::shared_ptr<Registry> m_registry;
+        std::uint64_t m_coroutine_id = 0;
+    };
 
     /**
      * ---- 组件依赖拓扑（锁内计算，返回 id 顺序）----
@@ -459,6 +518,7 @@ public:
     std::vector<CleanupInfo> PendingCleanup() const;
     void RecordFailure(LifecycleFailure f);
     std::vector<LifecycleFailure> Failures() const;
+    RegistryStats Stats() const noexcept;
 
     /**
      * ---- 子类使用的工具 ----
@@ -499,7 +559,9 @@ private:
                                                   const std::function<bool()>& ready,
                                                   const bbt::coroutine::WaitOptions& options);
 
-        // 接收修改谓词状态的同一把锁，保证摘除与状态更新之间没有登记插入。
+        /**
+         * 接收修改谓词状态的同一把锁，保证摘除与状态更新之间没有登记插入。
+         */
         void NotifyAll(std::unique_lock<std::mutex> lock, std::condition_variable& cv);
 
     private:
@@ -508,6 +570,11 @@ private:
 
     result<void> _WaitCoDrain(WaitList& waiters, const std::function<bool()>& ready,
                               bbt::coroutine::Deadline deadline, const char* context);
+    void _RegisterInboundExecution(std::uint64_t coroutine_id);
+    void _UnregisterInboundExecution(std::uint64_t coroutine_id) noexcept;
+    bool _IsInboundExecution(std::uint64_t coroutine_id) const noexcept;
+    void _NoteExecutionSettled(const ObjectId& id, bool stop_completed,
+                               bool dispatch_lease) noexcept;
     /**
      * observer lease 排空等待（双域）：协程内挂起在 m_observer_waiters
      * 上的 CoWaiter，native 线程走 m_cv；谓词每次均在 m_mtx 内复查。
@@ -524,8 +591,13 @@ private:
 
     Limits m_limits;
     mutable std::mutex m_mtx;
-    // 按协程而非线程辨别重入，回调允许挂起。
+
+    /* 按协程而非线程辨别重入，回调允许挂起。 */
     std::unordered_set<std::uint64_t> m_binding_callback_coroutines;
+
+    /* 入站业务执行协程计数（按协程 id，支持嵌套登记），受 m_mtx 保护。 */
+    std::unordered_map<std::uint64_t, std::size_t> m_inbound_coroutines;
+
     /**
      * borrow/lease 归零唤醒
      */
@@ -543,9 +615,11 @@ private:
      * bounded ring
      */
     std::deque<LifecycleFailure> m_failures;
-    std::size_t m_failures_dropped = 0;
+    RegistryStats m_cumulative_stats;
 
     friend struct BindingLease;
+    friend result<std::pair<std::shared_ptr<void>, CoComponent*>> BorrowImpl(
+        const ObjectHandle&, std::uint64_t);
 };
 
 /**
@@ -556,7 +630,7 @@ using ServiceRegistry = Registry;
 using ActorRegistry = Registry;
 using ComponentRegistry = Registry;
 
-} // namespace detail
-} // namespace bbt::framework
+}
+}
 
 #include <bbt/framework/internal/__TRegistry.hpp>

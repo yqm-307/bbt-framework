@@ -36,7 +36,7 @@ class INetworkHost;
  * 业务路径由框架默认 RpcEgress 供给，不暴露本类型。真实出站可挂起
  * 当前协程，缝签名按协程可挂起函数声明，消费端经 bbt_co_await 解包。
  */
-using RpcSendAppFn = std::function<bbt_co_async(result<bbt::infra::rpc::Response>)(
+using RpcSendAppFn = std::function<result<bbt::infra::rpc::Response>(
     std::string_view,
     const bbt::infra::rpc::Request&,
     const bbt::infra::CallOptions&)>;

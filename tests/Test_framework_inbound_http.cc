@@ -87,11 +87,11 @@
 #include <string_view>
 #include <thread>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include <bbt/coroutine/coroutine.hpp>
-#include <bbt/coroutine/object/CoObject.hpp>
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 
 #include <bbt/infra/http/Client.hpp>
@@ -120,6 +120,15 @@ namespace inf = bbt::infra;
 using Clock = std::chrono::steady_clock;
 
 namespace {
+
+template <typename T, typename = void>
+struct ExposesHttpServer : std::false_type {};
+
+template <typename T>
+struct ExposesHttpServer<T, std::void_t<decltype(std::declval<T&>().http_server())>> : std::true_type {};
+
+static_assert(!ExposesHttpServer<fw::InfraHttpHost>::value);
+static_assert(!bbt::coroutine::HasCoDomainRestriction_v<bbt::framework::InfraHttpHost>);
 
 /**
  * ── 测试屏障原语（std CV，无 sleep 凑时序）──
@@ -152,6 +161,29 @@ private:
 };
 
 constexpr std::chrono::milliseconds kWait{15000};
+
+template <class Predicate>
+bool WaitUntil(Predicate ready) {
+    const auto deadline = Clock::now() + kWait;
+    while (!ready()) {
+        if (Clock::now() >= deadline)
+            return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+void CheckSettledExecutionLeases(const fw::CoApp& app,
+                                 const fw::RegistryStats& before,
+                                 std::uint64_t handler_runs) {
+    const auto stats = app.GetRegistryStats();
+    BOOST_CHECK_EQUAL(stats.active_exec_leases, 0u);
+    BOOST_CHECK_LE(stats.active_exec_leases, stats.hooks_in_flight);
+    BOOST_CHECK_EQUAL(stats.exec_leases_acquired_total, stats.exec_leases_released_total);
+    BOOST_CHECK_EQUAL(stats.exec_leases_acquired_total, before.exec_leases_acquired_total + handler_runs);
+    BOOST_CHECK_EQUAL(stats.exec_leases_released_total, before.exec_leases_released_total + handler_runs);
+    BOOST_CHECK(app.PendingCleanup().empty());
+}
 
 /**
  * 进程内唯一 runtime：native 测试宿主负责初始化；协程配置只在尚未
@@ -679,9 +711,30 @@ public:
             return fw::CoRpcResp::Error(response.error());
         return response.value();
     }
+    fw::CoRpcResp WaitEcho(fw::CoRpcReq req) {
+        auto args = AcctArgs(req);
+        if (!args)
+            return fw::CoRpcResp::Error(args.error());
+        auto ctx = fw::CurrentRequestContext();
+        if (!ctx)
+            return fw::CoRpcResp::Error(ctx.error());
+        auto p = g_probe;
+        const auto& rid = ctx.value()->request_id;
+        auto gate = p->GateFor(rid);
+        p->arrived.CountDown();
+
+        /* 调用方期限不结束 handler；测试显式开门，夹具在早退时也会放行。 */
+        const auto st = gate->Wait(co::Deadline::max());
+        if (st != co::WaitStatus::Completed)
+            return fw::CoRpcResp::Error(WaitErr(st, "actor wait_echo gate"));
+        p->Event("resumed:" + rid);
+        return fw::CoRpcResp::From(std::get<1>(args.value()));
+    }
+
     static constexpr auto kRpcMethods = fw::RpcMethods(
         fw::ActorMethodAt<&AcctSvc::Xfer, std::string>("xfer"),
-        fw::ActorMethodAt<&AcctSvc::XferFast, std::string>("xfer_fast"));
+        fw::ActorMethodAt<&AcctSvc::XferFast, std::string>("xfer_fast"),
+        fw::ActorMethodAt<&AcctSvc::WaitEcho, std::string>("wait_echo"));
 
 protected:
     ~AcctSvc() noexcept override = default;
@@ -1004,7 +1057,7 @@ AppBox StartApp(std::chrono::milliseconds incoming_timeout,
         [host, egress = box.egress](std::string_view target,
                                     const inf::rpc::Request& env,
                                     const inf::CallOptions& o)
-        -> bbt_co_async(fw::result<inf::rpc::Response>) {
+        -> fw::result<inf::rpc::Response> {
         if (g_probe) {
             g_probe->egress_calls.fetch_add(1, std::memory_order_acq_rel);
             g_probe->SetEgressDeadline(o.deadline);
@@ -1016,10 +1069,10 @@ AppBox StartApp(std::chrono::milliseconds incoming_timeout,
         if (ep == "self")
             ep = host->bound_endpoint();
         if (ep.empty())
-            bbt_co_return fw::result<inf::rpc::Response>::err(fw::MakeError(
+            return fw::result<inf::rpc::Response>::err(fw::MakeError(
                 fw::ErrorCode::RuntimeUnavailable,
                 "egress self endpoint not installed"));
-        bbt_co_return bbt_co_await egress->Call("tcp://" + ep, env, o);
+        return bbt_co_await egress->Call("tcp://" + ep, env, o);
     };
 
     /**
@@ -1100,15 +1153,55 @@ AppBox StartApp(std::chrono::milliseconds incoming_timeout,
     box.client_rt = crt;
     BOOST_REQUIRE(box.client_rt->Create());
     BOOST_REQUIRE(box.client_rt->Start());
-    BOOST_REQUIRE(box.client_rt->rpc_client() != nullptr);
+    BOOST_REQUIRE(box.client_rt->has_rpc_client());
     box.client = std::make_shared<fw::RpcEgress>(box.client_rt);
+
     /**
-     * 出站宿主同样在调度器启动后创建：Engine/Client CoObject 需要运行中的
-     * runtime；它与 app 宿主使用互异 identity。
+     * 出站宿主同样在调度器启动后启动 RPC owner，并与 app 宿主使用不同 identity。
      */
     BOOST_REQUIRE(box.egress_rt->Create());
     BOOST_REQUIRE(box.egress_rt->Start());
-    BOOST_REQUIRE(box.egress_rt->rpc_client() != nullptr);
+    BOOST_REQUIRE(box.egress_rt->has_rpc_client());
+    return box;
+}
+
+/**
+ * 直派发不经网络；空宿主允许再次 Create/Start，以验证真实 CoApp 的重复发布。
+ */
+class DispatchOnlyHost final : public fw::INetworkHost {
+public:
+    fw::result<void> Create() override { return fw::result<void>::ok(); }
+    fw::result<void> Start() override { return fw::result<void>::ok(); }
+    void StopAccepting() noexcept override {}
+    fw::result<void> WaitHandlersDone(co::Deadline) override { return fw::result<void>::ok(); }
+    void Close() noexcept override {}
+};
+
+AppBox StartDispatchApp(const std::function<fw::result<void>(fw::CoApp&)>& register_fn) {
+    EnsureScheduler();
+    AppBox box;
+    const auto app_slot = box.app_slot;
+    BOOST_REQUIRE(RunInManagedCoroutine([app_slot] {
+        auto options = fw::AppOptions{}
+                           .SetLimits(64, 64, 64, 64)
+                           .SetShutdownBudget(std::chrono::milliseconds{2000})
+                           .SetLifecycleBudget(std::chrono::milliseconds{2000})
+                           .SetNetworkLimits(Limits(kWait))
+                           .SetLocalIdentity("dispatch-only");
+        *app_slot = fw::MakeCoAppForTest(std::move(options), fw::CoAppSeam{std::make_shared<DispatchOnlyHost>(), {}});
+    }));
+    box.run = std::make_unique<RunHandle>();
+    auto started = box.run->started.get_future();
+    bool submitted = false;
+    g_scheduler->RegistCoroutineTask(
+        [app_slot, stop = box.after_first_stop, run = box.run.get(), register_fn] {
+            ServerTaskBody(app_slot, stop, run, register_fn);
+        },
+        submitted);
+    if (!submitted)
+        box.run->done.store(true, std::memory_order_release);
+    BOOST_REQUIRE(submitted);
+    BOOST_REQUIRE(started.wait_for(kWait) == std::future_status::ready && started.get());
     return box;
 }
 
@@ -1182,19 +1275,44 @@ fw::result<inf::rpc::Response> CallRpc(const AppBox& box, const inf::rpc::Reques
 /**
  * 经 DispatchInboundForTest（internal/CoAppSeam.hpp）在受管协程内直接分发：
  * V2 Request → InboundDispatcher → 方法表 → RequestScope → handler 全链真实；
- * Context 由 infra 填充，测试不伪造入站事实。结果与完成信号按值放进共享的
- * CallState：派发协程超预算仍在途时不留下指向栈对象的悬垂引用。
- */
-
-/**
+ * 结果与完成信号按值放进共享的 CallState：派发协程超预算仍在途时
+ * 不留下指向栈对象的悬垂引用。
+ *
  * 可选测试控制块（默认空 → 与生产同形：无前置门、内部自建状态）：
  * - state：调用方持有的完成状态；超预算返回后仍可观察迟到任务的结果；
- * - before_dispatch：任务在调用 CoApp 之前的门（仅测试用，默认空）。
+ * - before_dispatch：任务在调用 CoApp 之前的门（仅测试用，默认空）；
+ * - incoming_budget：直派发绕过传输层时，按需在进入 CoApp 前设置入站期限。
  */
 struct DispatchControl {
     std::shared_ptr<CallState> state;
     std::function<bool()> before_dispatch;
+    std::optional<std::chrono::milliseconds> incoming_budget;
 };
+
+std::shared_ptr<CallState> SpawnDispatchDirect(const std::shared_ptr<fw::CoApp>& app,
+                                               inf::rpc::Request request,
+                                               DispatchControl control = {}) {
+    auto state = control.state ? std::move(control.state) : std::make_shared<CallState>();
+    bool succ = false;
+    g_scheduler->RegistCoroutineTask(
+        [state, app, request = std::move(request), hook = std::move(control.before_dispatch),
+         budget = control.incoming_budget]() mutable {
+            if (hook && !hook()) {
+                state->out.emplace(fw::result<inf::rpc::Response>::err(
+                    fw::MakeError(fw::ErrorCode::InternalError, "DispatchDirect gate did not open")));
+            } else {
+                if (budget) {
+                    auto context = request.Context();
+                    context.deadline = Clock::now() + *budget;
+                    inf::rpc::detail::RequestContextAccess::Set(request, std::move(context));
+                }
+                state->out.emplace(fw::DispatchInboundForTest(*app, request));
+            }
+            state->done.CountDown();
+        },
+        succ);
+    return succ ? state : nullptr;
+}
 
 /**
  * app 以共享强持有交给派发任务：DispatchDirect 超预算返回（或调用方放弃
@@ -1204,30 +1322,8 @@ struct DispatchControl {
 fw::result<inf::rpc::Response> DispatchDirect(const std::shared_ptr<fw::CoApp>& app,
                                               const inf::rpc::Request& env,
                                               std::chrono::milliseconds budget = kWait, DispatchControl control = {}) {
-    if (!control.state)
-        control.state = std::make_shared<CallState>();
-    auto state = control.state;
-    /**
-     * 副本随协程存活
-     */
-    auto request = env;
-    auto hook = std::move(control.before_dispatch);
-    bool succ = false;
-    g_scheduler->RegistCoroutineTask(
-        [state, app, request, hook]() mutable {
-            if (hook && !hook()) {
-                state->out.emplace(fw::result<inf::rpc::Response>::err(
-                    fw::MakeError(fw::ErrorCode::InternalError, "DispatchDirect gate did not open")));
-            } else {
-                state->out.emplace(fw::DispatchInboundForTest(*app, request));
-            }
-            state->done.CountDown();
-        },
-        succ);
-    /**
-     * 注册失败必须显式失败：不静默空过（否则会与「门未开」路径混为一谈）。
-     */
-    if (!succ)
+    auto state = SpawnDispatchDirect(app, env, std::move(control));
+    if (!state)
         return fw::result<inf::rpc::Response>::err(
             fw::MakeError(fw::ErrorCode::InternalError, "DispatchDirect registration failed"));
     if (!state->done.WaitFor(budget))
@@ -1616,10 +1712,16 @@ BOOST_AUTO_TEST_CASE(outbound_deadline_min_and_expired_before_io) {
 
     StopApp(box);
     BOOST_CHECK(box.run->rc == kExitOk);
+    const auto stats = box.App()->GetDispatcherStats();
+    BOOST_CHECK(!stats.active);
+    BOOST_CHECK(stats.services.empty());
+    BOOST_CHECK_EQUAL(stats.error_total, 1u);
+    BOOST_CHECK_EQUAL(stats.timed_out_total, 1u);
+    BOOST_CHECK_EQUAL(stats.cancelled_total, 0u);
 }
 
 /**
- * T5：关闭是同步契约——控制线程直接 Close 即物理释放；重复 Close 幂等。
+ * T5：原生线程发起停服；协程释放 HTTP owner 后，原生线程确认 Engine 回收。
  */
 BOOST_AUTO_TEST_CASE(sync_close_on_control_thread) {
     g_probe = std::make_shared<ProbeState>(0);
@@ -1636,36 +1738,29 @@ BOOST_AUTO_TEST_CASE(sync_close_on_control_thread) {
     BOOST_REQUIRE(runtime);
     BOOST_CHECK(runtime->Phase() == inf::net::EnginePhase::Running);
 
-    /**
-     * 第二个独立宿主：控制线程 Create/Start/Close 同步收口——Close 返回即
-     * 物理释放（无协程等待桥接、无 InvalidContext 约束），重复 Close 幂等。
-     */
     auto host2 = std::make_shared<fw::InfraHttpHost>(
         Limits(std::chrono::milliseconds{30000}),
         inf::ListenAddress{"127.0.0.1", 0}, "inbound-close-probe");
+    host2->InstallHandler([](inf::IncomingCallContext, inf::http::IncomingRequest) {
+        return fw::result<inf::http::Response>::ok(inf::http::Response{200, {}, "ok"});
+    });
     BOOST_REQUIRE(host2->Create());
     BOOST_REQUIRE(host2->Start());
     auto rt2 = host2->egress_engine();
     BOOST_REQUIRE(rt2);
     BOOST_CHECK(rt2->Phase() == inf::net::EnginePhase::Running);
+    BOOST_CHECK(!host2->http_owner_released());
 
-    /**
-     * 同步
-     */
+    host2->StopAccepting();
+    BOOST_REQUIRE(host2->WaitHandlersDone(Clock::now() + std::chrono::seconds{2}));
+    BOOST_CHECK(host2->http_owner_released());
+    BOOST_CHECK(rt2->Phase() == inf::net::EnginePhase::Running);
     host2->Close();
-    /**
-     * 返回即已释放
-     */
+    BOOST_REQUIRE(host2->FinalizeNative(Clock::now() + std::chrono::seconds{2}));
     BOOST_CHECK(rt2->Phase() == inf::net::EnginePhase::Stopped);
-    /**
-     * 句柄已释放
-     */
     BOOST_CHECK(host2->egress_engine() == nullptr);
-    BOOST_CHECK(host2->http_server() == nullptr);
-    /**
-     * 幂等
-     */
     host2->Close();
+    BOOST_CHECK(host2->FinalizeNative(Clock::now() + std::chrono::seconds{2}));
 
     StopApp(box);
     BOOST_CHECK(box.run->rc == kExitOk);
@@ -1759,12 +1854,24 @@ BOOST_AUTO_TEST_CASE(actor_serial_remote_wait_no_reenter) {
                         std::chrono::milliseconds{2000},
                         /*routed*/ {"echo"},
                         [](fw::CoApp& app) {
+                            const auto before = app.GetDispatcherStats();
+                            BOOST_CHECK(!before.active);
+                            BOOST_CHECK(before.services.empty());
                             auto r = bbt_co_await app.CoInstallService<EchoSvc>(ConcurrentOpts());
                             if (!r)
                                 return r;
                             return bbt_co_await app.CoInstallService<AcctSvc>(
                                 ActorOpts(/*serial_queue_capacity*/ 1));
                         });
+    const auto app = box.App();
+    BOOST_CHECK(app->GetDispatcherStats().active);
+
+    const auto malformed = DispatchDirect(app, inf::rpc::Request{});
+    BOOST_REQUIRE(!malformed);
+    BOOST_CHECK(malformed.error().code == fw::ErrorCode::InvalidArgument);
+    const auto unknown = DispatchDirect(app, MakeEnv("missing", "ping", "t7-missing", 1));
+    BOOST_REQUIRE(!unknown);
+    BOOST_CHECK(unknown.error().code == fw::ErrorCode::NotFound);
 
     TestLatch replies{4};
     std::map<std::string, fw::result<inf::rpc::Response>> res;
@@ -1831,6 +1938,15 @@ BOOST_AUTO_TEST_CASE(actor_serial_remote_wait_no_reenter) {
         BOOST_CHECK(g_probe->EventIndex("end:a1") ==
                     g_probe->events.size());
         g_probe->Event("loser:" + loser);
+
+        const auto stats = app->GetDispatcherStats();
+        BOOST_REQUIRE_EQUAL(stats.services.size(), 2u);
+        const auto& acct = stats.services.front();
+        BOOST_REQUIRE_EQUAL(acct.service_name, "acct");
+        BOOST_CHECK_EQUAL(acct.active_mailboxes, 2u);
+        BOOST_CHECK_EQUAL(acct.queued_mailbox_items, 1u);
+        BOOST_CHECK_EQUAL(acct.mailbox_enqueued_total, 3u);
+        BOOST_CHECK_EQUAL(acct.mailbox_rejected_overloaded_total, 1u);
     }
 
     /**
@@ -1884,6 +2000,48 @@ BOOST_AUTO_TEST_CASE(actor_serial_remote_wait_no_reenter) {
     BOOST_CHECK(g_probe->At(g_probe->before, "a1").actor_key == "acct-1");
     BOOST_CHECK(g_probe->At(g_probe->before, "b1").actor_key == "acct-2");
     BOOST_CHECK(g_probe->At(g_probe->before, queued).actor_key == "acct-1");
+
+    /* 请求回复可先于邮箱记账；等实际任务终态，不用固定延时。 */
+    const auto until = Clock::now() + kWait;
+    auto stats = app->GetDispatcherStats();
+    for (;;) {
+        BOOST_REQUIRE_EQUAL(stats.services.size(), 2u);
+        if (stats.services.front().mailbox_completed_total == 3u)
+            break;
+        BOOST_REQUIRE(Clock::now() < until);
+        std::this_thread::yield();
+        stats = app->GetDispatcherStats();
+    }
+    const auto& acct = stats.services.front();
+    BOOST_CHECK_EQUAL(acct.service_name, "acct");
+    BOOST_CHECK_EQUAL(acct.inflight, 0u);
+    BOOST_CHECK_EQUAL(acct.admitted_total, 4u);
+    BOOST_CHECK_EQUAL(acct.completed_total, 3u);
+    BOOST_CHECK_EQUAL(acct.error_total, 1u);
+    BOOST_CHECK_EQUAL(acct.rejected_overloaded_total, 1u);
+    BOOST_CHECK_EQUAL(acct.queued_mailbox_items, 0u);
+    BOOST_CHECK_EQUAL(acct.mailbox_failed_total, 0u);
+
+    BOOST_CHECK_EQUAL(stats.invalid_envelope_total, 1u);
+    BOOST_CHECK_EQUAL(stats.unknown_service_total, 1u);
+    BOOST_CHECK_EQUAL(stats.admitted_total, 7u);
+    BOOST_CHECK_EQUAL(stats.completed_total, 6u);
+    BOOST_CHECK_EQUAL(stats.error_total, 1u);
+    BOOST_CHECK_EQUAL(stats.rejected_overloaded_total, 1u);
+
+    BOOST_REQUIRE(RunInManagedCoroutine([app] {
+        BOOST_REQUIRE(bbt_co_await app->CoUninstallService<AcctSvc>());
+    }));
+    const auto after = app->GetDispatcherStats();
+    BOOST_CHECK(after.active);
+    BOOST_REQUIRE_EQUAL(after.services.size(), 1u);
+    BOOST_CHECK_EQUAL(after.services.front().service_name, "echo");
+    BOOST_CHECK_EQUAL(after.invalid_envelope_total, stats.invalid_envelope_total);
+    BOOST_CHECK_EQUAL(after.unknown_service_total, stats.unknown_service_total);
+    BOOST_CHECK_EQUAL(after.admitted_total, stats.admitted_total);
+    BOOST_CHECK_EQUAL(after.completed_total, stats.completed_total);
+    BOOST_CHECK_EQUAL(after.error_total, stats.error_total);
+    BOOST_CHECK_EQUAL(after.rejected_overloaded_total, stats.rejected_overloaded_total);
 
     StopApp(box);
     BOOST_CHECK(box.run->rc == kExitOk);
@@ -2126,7 +2284,7 @@ BOOST_AUTO_TEST_CASE(listen_overflow_port_rejected_before_bind) {
         opts.SetShutdownBudget(std::chrono::milliseconds{1000});
         opts.SetLifecycleBudget(std::chrono::milliseconds{1000});
         opts.SetLocalIdentity("listen-overflow");
-        opts.Listen("127.0.0.1:70000"); // from_chars 溢出：host 留空
+        opts.Listen("127.0.0.1:70000");
         auto app = fw::CoApp::Create(opts, "listen-overflow");
         auto r = bbt_co_await app->CoStart();
         rejected = !r && r.error().code == fw::ErrorCode::InvalidArgument;
@@ -2155,7 +2313,7 @@ BOOST_AUTO_TEST_CASE(listen_trailing_chars_rejected_before_bind) {
         opts.SetShutdownBudget(std::chrono::milliseconds{1000});
         opts.SetLifecycleBudget(std::chrono::milliseconds{1000});
         opts.SetLocalIdentity("listen-trailing");
-        opts.Listen("127.0.0.1:8080x"); // from_chars 停在 'x'：host 留空
+        opts.Listen("127.0.0.1:8080x");
         auto app = fw::CoApp::Create(opts, "listen-trailing");
         auto r = bbt_co_await app->CoStart();
         rejected = !r && r.error().code == fw::ErrorCode::InvalidArgument;
@@ -2172,6 +2330,105 @@ BOOST_AUTO_TEST_CASE(listen_trailing_chars_rejected_before_bind) {
                 std::string::npos);
 }
 
+BOOST_AUTO_TEST_CASE(dispatcher_exec_lease_timeout_and_republish_stats) {
+    using std::chrono::milliseconds;
+    g_probe = std::make_shared<ProbeState>(1);
+    auto box = StartDispatchApp([](fw::CoApp& app) {
+        if (auto r = bbt_co_await app.CoInstallService<ProbeSvc>(ConcurrentOpts()); !r)
+            return r;
+        return bbt_co_await app.CoInstallService<AcctSvc>(ActorOpts());
+    });
+    const auto app = box.App();
+    const auto leases_before = app->GetRegistryStats();
+    g_probe->GateFor("lease-actor")->Open();
+    BOOST_REQUIRE(DispatchDirect(app, MakeEnv("probe", "inspect", "lease-probe", 1)));
+    BOOST_REQUIRE(DispatchDirect(app, MakeAcctEnv("wait_echo", "lease-actor", 1)));
+    BOOST_REQUIRE(WaitUntil([&] { return app->GetRegistryStats().active_exec_leases == 0; }));
+    CheckSettledExecutionLeases(*app, leases_before, 2);
+
+    const auto settled = app->GetDispatcherStats();
+    BOOST_CHECK_EQUAL(settled.started_total, 2u);
+    BOOST_CHECK_EQUAL(settled.executing, 0u);
+    BOOST_REQUIRE_EQUAL(settled.services.size(), 2u);
+    BOOST_REQUIRE_EQUAL(settled.services.front().service_name, "acct");
+    BOOST_REQUIRE_EQUAL(settled.services.back().service_name, "probe");
+    BOOST_CHECK_EQUAL(settled.services.front().executing, 0u);
+    BOOST_CHECK_EQUAL(settled.services.back().executing, 0u);
+
+    g_probe = std::make_shared<ProbeState>(1);
+    const auto actor_gate = g_probe->GateFor("lease-timeout");
+    DispatchControl control;
+    control.incoming_budget = milliseconds{120};
+    const auto timed = SpawnDispatchDirect(app, MakeAcctEnv("wait_echo", "lease-timeout", 1), std::move(control));
+    BOOST_REQUIRE(timed);
+    BOOST_REQUIRE(g_probe->arrived.WaitFor(kWait));
+    BOOST_REQUIRE(timed->done.WaitFor(kWait));
+    BOOST_REQUIRE(timed->out && !*timed->out);
+    BOOST_CHECK(timed->out->error().code == fw::ErrorCode::TimedOut);
+
+    const auto during_timeout = app->GetDispatcherStats();
+    BOOST_REQUIRE_EQUAL(during_timeout.services.size(), 2u);
+    const auto& acct = during_timeout.services.front();
+    const auto& acct_before = settled.services.front();
+    BOOST_CHECK_EQUAL(acct.executing, 1u);
+    BOOST_CHECK_EQUAL(acct.started_total, acct_before.started_total + 1);
+    BOOST_CHECK_EQUAL(acct.timed_out_total, acct_before.timed_out_total + 1);
+    BOOST_CHECK_EQUAL(during_timeout.started_total, settled.started_total + 1);
+    BOOST_CHECK_EQUAL(during_timeout.timed_out_total, settled.timed_out_total + 1);
+    BOOST_CHECK_EQUAL(app->GetRegistryStats().active_exec_leases, 1u);
+    actor_gate->Open();
+    BOOST_REQUIRE(WaitUntil([&] {
+        return app->GetDispatcherStats().executing == 0 && app->GetRegistryStats().active_exec_leases == 0;
+    }));
+    CheckSettledExecutionLeases(*app, leases_before, 3);
+
+    g_probe = std::make_shared<ProbeState>(1);
+    const auto probe_gate = g_probe->GateFor("lease-republish");
+    const auto late = SpawnDispatchDirect(app, MakeEnv("probe", "wait_echo", "lease-republish", 1));
+    BOOST_REQUIRE(late);
+    BOOST_REQUIRE(g_probe->arrived.WaitFor(kWait));
+    const auto held = app->GetDispatcherStats();
+    BOOST_REQUIRE_EQUAL(held.services.size(), 2u);
+    BOOST_CHECK_EQUAL(held.services.back().executing, 1u);
+
+    /**
+     * 在途请求被门卡住时卸载服务：dispatcher 立即摘除 probe，卸载因租约未归零
+     * 超时；随后放行门，迟到终态仍记入 App 累计值且不污染剩余服务明细。
+     */
+    BOOST_REQUIRE(RunInManagedCoroutine([app] {
+        const auto uninstall_timeout = bbt_co_await app->CoUninstallService<ProbeSvc>(
+            fw::LifecycleOptions{}.SetDeadline(Clock::now() + std::chrono::milliseconds{50}));
+        BOOST_REQUIRE(!uninstall_timeout);
+        BOOST_CHECK(uninstall_timeout.error().code == fw::ErrorCode::TimedOut);
+    }));
+    const auto removed = app->GetDispatcherStats();
+    BOOST_REQUIRE(removed.active);
+    BOOST_CHECK_EQUAL(removed.executing, 1u);
+    BOOST_CHECK_EQUAL(removed.completed_total, held.completed_total);
+    BOOST_REQUIRE_EQUAL(removed.services.size(), 1u);
+    BOOST_CHECK_EQUAL(removed.services.front().service_name, "acct");
+    BOOST_CHECK_EQUAL(removed.services.front().executing, 0u);
+
+    probe_gate->Open();
+    BOOST_REQUIRE(late->done.WaitFor(kWait));
+    BOOST_REQUIRE(late->out && *late->out);
+    const auto completed = app->GetDispatcherStats();
+    BOOST_CHECK_EQUAL(completed.executing, 0u);
+    BOOST_CHECK_EQUAL(completed.completed_total, removed.completed_total + 1);
+    BOOST_REQUIRE_EQUAL(completed.services.size(), 1u);
+    BOOST_CHECK_EQUAL(completed.services.front().service_name, "acct");
+    BOOST_CHECK_EQUAL(completed.services.front().completed_total, removed.services.front().completed_total);
+    BOOST_REQUIRE(RunInManagedCoroutine([app] {
+        BOOST_REQUIRE(bbt_co_await app->CoUninstallService<ProbeSvc>());
+    }));
+    CheckSettledExecutionLeases(*app, leases_before, 4);
+
+    StopApp(box);
+    BOOST_CHECK_EQUAL(box.run->rc, kExitStopIncomplete);
+    BOOST_CHECK(app->State() == fw::AppState::Stopped);
+    BOOST_CHECK_EQUAL(app->GetRegistryStats().lifecycle_failures_recorded_total, 1u);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
-} // namespace
+}

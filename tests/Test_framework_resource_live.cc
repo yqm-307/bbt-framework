@@ -71,12 +71,15 @@
 #include <bbt/framework/RedisNetResource.hpp>
 #endif
 #ifdef BBT_LIVE_HAS_MONGO
+#include <bbt/infra/mongo/Bson.hpp>
+#include <bbt/infra/mongo/Collection.hpp>
+#include <bbt/infra/mongo/Concern.hpp>
+
 /**
- * 新 mongo owner/句柄入口：框架侧资源适配器（owner Close 是同步物理收口，
- * 句柄 Close 只封该集合接纳——兄弟句柄 owner-close 后命令失败证据见
- * L-M1 断言）。
+ * 客户端封口后，兄弟集合句柄也不再接纳命令（见 L-M1 断言）。
  */
 #include <bbt/framework/MongoDbResource.hpp>
+#include <bbt/framework/internal/MongoWriteResult.hpp>
 #endif
 
 #include <bbt/framework/Framework.hpp>
@@ -210,7 +213,7 @@ public:
 };
 
 /**
- * ── BSON 裸字节编码（MongoDocument 是 owning bytes；只编码本测试用的
+ * ── BSON 裸字节编码（Document 是 owning bytes；只编码本测试用的
  * 最小文档形态：string 与 int32 元素）。仅 BBT_LIVE_HAS_MONGO 编译。──
  */
 #ifdef BBT_LIVE_HAS_MONGO
@@ -244,7 +247,7 @@ void BsonElemI32(std::vector<std::uint8_t>& b,
     BsonPutCStr(b, key);
     BsonPutI32(b, v);
 }
-inf::mongo::MongoDocument BsonDoc(
+inf::mongo::Document BsonDoc(
     const std::vector<std::pair<std::string_view,
                                 std::pair<bool, std::pair<std::string_view, std::int32_t>>>>& elems) {
     /**
@@ -257,23 +260,23 @@ inf::mongo::MongoDocument BsonDoc(
         else
             BsonElemI32(body, k, spec.second.second);
     }
-    inf::mongo::MongoDocument doc;
+    std::vector<std::uint8_t> bytes;
     const std::int32_t total =
         /**
          * len + elems + 0x00
          */
         static_cast<std::int32_t>(body.size() + 5);
-    doc.bytes.reserve(static_cast<std::size_t>(total));
-    BsonPutI32(doc.bytes, total);
-    doc.bytes.insert(doc.bytes.end(), body.begin(), body.end());
-    doc.bytes.push_back(0x00);
-    return doc;
+    bytes.reserve(static_cast<std::size_t>(total));
+    BsonPutI32(bytes, total);
+    bytes.insert(bytes.end(), body.begin(), body.end());
+    bytes.push_back(0x00);
+    return inf::mongo::Document{std::move(bytes)};
 }
-inf::mongo::MongoDocument DocIdVal(std::string_view id, std::int32_t v) {
+inf::mongo::Document DocIdVal(std::string_view id, std::int32_t v) {
     return BsonDoc({{"_id", {true, {id, 0}}},
                     {"v", {false, {"", v}}}});
 }
-inf::mongo::MongoDocument DocId(std::string_view id) {
+inf::mongo::Document DocId(std::string_view id) {
     return BsonDoc({{"_id", {true, {id, 0}}}});
 }
 /**
@@ -281,7 +284,7 @@ inf::mongo::MongoDocument DocId(std::string_view id) {
  * UpdateMany 要求；裸 {field:value} 是替换文档而非更新算子）。
  * $set 的值是**完整嵌入文档**（len+elems+0x00），不是裸元素字节。
  */
-inf::mongo::MongoDocument DocSetV(std::int32_t v) {
+inf::mongo::Document DocSetV(std::int32_t v) {
     std::vector<std::uint8_t> inner;
     BsonElemI32(inner, "v", v);
     /**
@@ -298,11 +301,11 @@ inf::mongo::MongoDocument DocSetV(std::int32_t v) {
     body.push_back(0x03);
     BsonPutCStr(body, "$set");
     body.insert(body.end(), subdoc.begin(), subdoc.end());
-    inf::mongo::MongoDocument doc;
-    BsonPutI32(doc.bytes, static_cast<std::int32_t>(body.size() + 5));
-    doc.bytes.insert(doc.bytes.end(), body.begin(), body.end());
-    doc.bytes.push_back(0x00);
-    return doc;
+    std::vector<std::uint8_t> bytes;
+    BsonPutI32(bytes, static_cast<std::int32_t>(body.size() + 5));
+    bytes.insert(bytes.end(), body.begin(), body.end());
+    bytes.push_back(0x00);
+    return inf::mongo::Document{std::move(bytes)};
 }
 /**
  * BBT_LIVE_HAS_MONGO
@@ -948,6 +951,29 @@ BOOST_AUTO_TEST_CASE(live_redis_resource_lifecycle) {
 #endif
 
 #ifdef BBT_LIVE_HAS_MONGO
+BOOST_AUTO_TEST_CASE(mongo_delete_count_requires_acknowledgement) {
+    using Write = fw::result<inf::mongo::WriteResult>;
+    inf::mongo::WriteResult write;
+    auto unacknowledged = fw::detail::DeletedCount(Write::ok(write));
+    BOOST_CHECK(!unacknowledged && unacknowledged.error().code == fw::ErrorCode::OutcomeUnknown);
+
+    write.deleted_count = 0;
+    auto unconfirmed_zero = fw::detail::DeletedCount(Write::ok(write));
+    BOOST_CHECK(!unconfirmed_zero && unconfirmed_zero.error().code == fw::ErrorCode::OutcomeUnknown);
+
+    write.acknowledged = true;
+    write.deleted_count.reset();
+    auto missing = fw::detail::DeletedCount(Write::ok(write));
+    BOOST_CHECK(!missing && missing.error().code == fw::ErrorCode::OutcomeUnknown);
+
+    for (const auto count : {std::uint64_t{0}, std::uint64_t{1}}) {
+        write.deleted_count = count;
+        auto confirmed = fw::detail::DeletedCount(Write::ok(write));
+        BOOST_REQUIRE(confirmed);
+        BOOST_CHECK_EQUAL(confirmed.value(), count);
+    }
+}
+
 /**
  * Mongo 清理：经兄弟句柄对**本用例独占的 collection** 做
  * DeleteMany + CountDocuments 读回证明（命名空间隔离：独占库
@@ -957,7 +983,7 @@ BOOST_AUTO_TEST_CASE(live_redis_resource_lifecycle) {
  */
 inline bool RunMongoCleanup(
     fw::MongoDbResource& res,
-    const inf::mongo::MongoDocument& filter,
+    const inf::mongo::Document& filter,
     const inf::CallOptions& o) {
     auto removed = bbt_co_await res.DeleteMany(filter, o);
     if (!removed)
@@ -971,7 +997,7 @@ inline bool RunMongoCleanup(
  * InsertOne/FindOne → 多文档面（InsertMany/Find/UpdateMany/DeleteMany/
  * CountDocuments）真实往返 → 借用持有时 CoStop 如实落 StopIncomplete
  * （owner/资源版本保留）→ 归还后再次 CoStop 至 Stopped；同 owner
- * 兄弟句柄在组件销毁（owner 同步物理收口）后命令如实失败（只接受
+ * 兄弟句柄在组件销毁（owner 限时等待回收）后命令如实失败（只接受
  * Closed，不放宽为任意错误）。
  * 入站同样经 DispatchInboundForTest；命名空间为独占临时集合，清理经
  * DeleteMany + CountDocuments 读回证明（等价 infra DpNsGuard 的 drop+读回，
@@ -1002,7 +1028,7 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
 
     BOOST_REQUIRE(RunInManagedCoroutine([&] {
         app = MakeApp(host);
-        inf::mongo::MongoRuntimeConfig rcfg;
+        inf::mongo::MongoClientOptions rcfg;
         rcfg.uri = EnvOr("BBT_TEST_MONGO_URI");
         rcfg.worker_threads = 2;
         rcfg.max_queue = 256;
@@ -1010,11 +1036,24 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
         rcfg.connect_timeout = std::chrono::milliseconds{5000};
         rcfg.socket_timeout = std::chrono::milliseconds{5000};
         rcfg.wait_queue_timeout = std::chrono::milliseconds{5000};
-        const inf::mongo::MongoTarget target{db_name, coll_name};
         BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<fw::MongoDbResource>(
             "docs", fw::MongoDbResource::Options{}
                         .SetConfig(rcfg)
-                        .SetTarget(target)));
+                        .SetDatabase(db_name)
+                        .SetCollection(coll_name)));
+        auto w0_cfg = rcfg;
+        if (w0_cfg.uri.find('?') == std::string::npos) {
+            if (!w0_cfg.uri.empty() && w0_cfg.uri.back() != '/')
+                w0_cfg.uri.push_back('/');
+            w0_cfg.uri += "?w=0";
+        } else {
+            w0_cfg.uri += "&w=0";
+        }
+        BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<fw::MongoDbResource>(
+            "docs_w0", fw::MongoDbResource::Options{}
+                           .SetConfig(w0_cfg)
+                           .SetDatabase(db_name)
+                           .SetCollection(coll_name)));
         BOOST_REQUIRE(bbt_co_await app->CoInstallService<DocSvc>(DocSvcOpts()));
         BOOST_REQUIRE(bbt_co_await app->CoInstallService<MongoPeek>(
             ConcurrentOpts()));
@@ -1076,7 +1115,7 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
     {
         inf::CallOptions o{Clock::now() + kWait};
         auto batch = DispatchRpc(*app, [&](fw::CoApp&) {
-            std::vector<inf::mongo::MongoDocument> docs;
+            std::vector<inf::mongo::Document> docs;
             docs.push_back(DocIdVal(coll_name + "-b1", 1));
             docs.push_back(DocIdVal(coll_name + "-b2", 2));
             docs.push_back(DocIdVal(coll_name + "-b3", 3));
@@ -1084,7 +1123,7 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
         });
         BOOST_REQUIRE(batch.has_value());
         BOOST_REQUIRE(batch.value());
-        BOOST_CHECK_EQUAL(batch.value().value().inserted, std::uint64_t{3});
+        BOOST_CHECK_EQUAL(batch.value().value().inserted_count.value_or(0), std::uint64_t{3});
     }
     {
         inf::CallOptions o{Clock::now() + kWait};
@@ -1115,7 +1154,9 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
                                << " code=" << static_cast<int>(updated.value().error().code)
                                << " domain=" << updated.value().error().domain_code);
         BOOST_REQUIRE(updated.value());
-        BOOST_CHECK_EQUAL(updated.value().value().matched, std::uint64_t{1});
+        const auto& write = updated.value().value();
+        BOOST_REQUIRE(write.acknowledged && write.matched_count.has_value());
+        BOOST_CHECK_EQUAL(*write.matched_count, std::uint64_t{1});
     }
     {
         inf::CallOptions o{Clock::now() + kWait};
@@ -1128,6 +1169,48 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
         BOOST_CHECK_EQUAL(count.value().value(), std::uint64_t{1});
     }
 
+    BOOST_REQUIRE(RunInManagedCoroutine([&] {
+        auto peek = app->FindService("peek");
+        BOOST_REQUIRE(peek);
+        auto handle = bbt_co_await app->CoBindComponent<fw::MongoDbResource>(peek.value(), "docs_w0");
+        BOOST_REQUIRE(handle);
+        auto borrowed = handle.value().Borrow();
+        BOOST_REQUIRE(borrowed);
+        auto& unconfirmed = borrowed.value().Get();
+        auto& confirmed = res->Get();
+        const inf::CallOptions o{Clock::now() + kWait};
+        const auto absent = DocId(coll_name + "-absent");
+        const std::string w0_id = coll_name + "-w0";
+
+        auto inserted = bbt_co_await unconfirmed.InsertOne(DocIdVal(w0_id, 1), o);
+        BOOST_CHECK(!inserted && inserted.error().code == fw::ErrorCode::OutcomeUnknown);
+        auto one = bbt_co_await unconfirmed.DeleteOne(absent, o);
+        BOOST_CHECK(!one && one.error().code == fw::ErrorCode::OutcomeUnknown);
+        auto many = bbt_co_await unconfirmed.DeleteMany(absent, o);
+        BOOST_CHECK(!many && many.error().code == fw::ErrorCode::OutcomeUnknown);
+        auto unknown_update = bbt_co_await unconfirmed.UpdateOne(absent, DocSetV(7), o);
+        BOOST_REQUIRE(unknown_update);
+        BOOST_CHECK(!unknown_update.value().acknowledged);
+        BOOST_CHECK(!unknown_update.value().matched_count.has_value());
+
+        auto zero_update = bbt_co_await confirmed.UpdateOne(absent, DocSetV(7), o);
+        BOOST_REQUIRE(zero_update && zero_update.value().acknowledged && zero_update.value().matched_count.has_value());
+        BOOST_CHECK_EQUAL(*zero_update.value().matched_count, std::uint64_t{0});
+        auto zero_delete = bbt_co_await confirmed.DeleteOne(absent, o);
+        BOOST_REQUIRE(zero_delete);
+        BOOST_CHECK_EQUAL(zero_delete.value(), std::uint64_t{0});
+
+        /* 先读到 w=0 插入已执行，再交给本用例的集合清理；OutcomeUnknown 不等于未执行。 */
+        const auto w0_filter = DocId(w0_id);
+        do {
+            auto seen = bbt_co_await confirmed.FindOne(w0_filter, o);
+            BOOST_REQUIRE(seen);
+            if (seen.value())
+                return;
+        } while (Clock::now() < o.deadline);
+        BOOST_FAIL("w=0 insert not observed before cleanup deadline");
+    }));
+
     /**
      * 清理本用例独占集合内的全部文档并读回证明：DeleteMany 以显式谓词
      * {$exists:true} 形态匹配本集合所有文档（集合本身独占——不会误伤其他
@@ -1135,39 +1218,10 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
      */
     {
         inf::CallOptions o{Clock::now() + kWait};
-        /**
-         * {"_id":{"$exists":true}}：$exists 的值是**完整嵌入文档**
-         * （len+elems+0x00），不是裸元素字节——与 DocSetV 同一形态。
-         */
-        std::vector<std::uint8_t> inner;
-        /**
-         * bool
-         */
-        inner.push_back(0x08);
-        BsonPutCStr(inner, "$exists");
-        /**
-         * true
-         */
-        inner.push_back(0x01);
-        std::vector<std::uint8_t> subdoc;
-        BsonPutI32(subdoc, static_cast<std::int32_t>(inner.size() + 5));
-        subdoc.insert(subdoc.end(), inner.begin(), inner.end());
-        subdoc.push_back(0x00);
-        std::vector<std::uint8_t> body;
-        /**
-         * embedded document
-         */
-        body.push_back(0x03);
-        BsonPutCStr(body, "_id");
-        body.insert(body.end(), subdoc.begin(), subdoc.end());
-        inf::mongo::MongoDocument match_all;
-        BsonPutI32(match_all.bytes,
-                   static_cast<std::int32_t>(body.size() + 5));
-        match_all.bytes.insert(match_all.bytes.end(),
-                               body.begin(), body.end());
-        match_all.bytes.push_back(0x00);
+        auto match_all = inf::mongo::Document::FromJson(R"({"_id":{"$exists":true}})");
+        BOOST_REQUIRE(match_all);
         auto done = DispatchRpc(*app, [&](fw::CoApp&) {
-            return RunMongoCleanup(res->Get(), match_all, o);
+            return RunMongoCleanup(res->Get(), match_all.value(), o);
         });
         BOOST_REQUIRE_MESSAGE(done.has_value() && done.value(),
                               "live.mongo: 独占集合清理/读回失败");
@@ -1178,10 +1232,9 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
      * （Closed）——句柄不新建线程、共享 owner worker，owner 收口即兄弟
      * 句柄不再可用。兄弟句柄为测试持有的 shared_ptr，资源销毁后仍安全。
      */
-    std::shared_ptr<inf::mongo::CoMongoColl> coll;
+    std::shared_ptr<inf::mongo::Collection> coll;
     {
-        auto sib = res->Get().SiblingCollection(
-            {db_name, "docs_sibling_probe"});
+        auto sib = res->Get().SiblingCollection(db_name, "docs_sibling_probe");
         /**
          * owner Running 时可建
          */
@@ -1192,7 +1245,7 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
     /**
      * 关闭收尾：借用未归还时 CoStop 落 StopIncomplete（owner/资源版本
      * 保留，不提前收口），归还后再次 CoStop 推进至 Stopped；同 owner
-     * 兄弟句柄在 owner 同步物理收口（OnStop 的 owner Close）后命令
+     * 兄弟句柄在 owner 限时等待回收（OnStop 的 owner Shutdown）后命令
      * 如实失败——不放宽为任意错误：只接受 Closed。
      */
     std::thread req([&app] { app->RequestShutdown(); });
@@ -1216,8 +1269,9 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
                 Clock::now() + std::chrono::seconds(5))));
     }));
     BOOST_CHECK(app->State() == fw::AppState::Stopped);
+
     /**
-     * 组件销毁：同步 OnStop（集合句柄门禁 + owner Close 物理收口）已
+     * 组件销毁：同步 OnStop（集合句柄门禁 + owner Shutdown）已
      * 落定；兄弟句柄命令如实失败（Closed），DispatchRpc 层异常/超时
      * 同样判失败。
      */
@@ -1240,7 +1294,7 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
      */
     {
         inf::CallOptions o{Clock::now() + kWait};
-        std::optional<fw::result<std::optional<inf::mongo::MongoDocument>>>
+        std::optional<fw::result<std::optional<inf::mongo::Document>>>
             held;
         BOOST_REQUIRE(RunInManagedCoroutine([&] {
             held.emplace(bbt_co_await strong->FindOne(DocId("x"), o));

@@ -7,12 +7,13 @@
  * 这不是新的公共抽象层；业务经 Component / Service / Actor 使用它。
  */
 
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <typeinfo>
 #include <utility>
 
-#include <bbt/coroutine/object/CoObject.hpp>
+#include <bbt/coroutine/object/interface/ICoObject.hpp>
 #include <bbt/coroutine/object/CoRuntimeOnly.hpp>
 #include <bbt/framework/Object.hpp>
 
@@ -34,14 +35,26 @@ namespace detail {
  * 不可复制、不可移动。析构为 protected 且 noexcept，对象只能经 Registry 的
  * 类型化 deleter 销毁。
  */
-class ObjectBase : public bbt::coroutine::CoObject,
-                   public bbt::coroutine::CoRuntimeOnly {
+class ObjectBase : public bbt::coroutine::CoRuntimeOnly {
 public:
     ObjectBase(const ObjectBase&) = delete;
     ObjectBase& operator=(const ObjectBase&) = delete;
 
+    /**
+     * @brief 返回完整构造后由创建入口赋予的 coroutine 身份。
+     *
+     * @return 随对象存活的非拥有引用；业务构造期间尚未分配身份。
+     */
+    const bbt::coroutine::CoObjectInfo& GetObjectInfo() const noexcept { return m_object_info; }
+
 protected:
-    ObjectBase() { bbt::coroutine::RequireCoroutineContext(); }
+    ObjectBase()
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+        : m_diag_flag(0)
+#endif
+    {
+        bbt::coroutine::RequireCoroutineContext();
+    }
     virtual ~ObjectBase() noexcept = default;
 
     /**
@@ -60,11 +73,15 @@ protected:
         const std::type_info& type, std::string_view name) const;
 
 private:
+    bbt::coroutine::CoObjectInfo m_object_info;
     ObjectHandle m_handle;
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    [[maybe_unused]] std::uint8_t m_diag_flag : 1;
+#endif
 
     friend class ::bbt::framework::CoApp;
     friend class detail::Registry;
 };
 
-} // namespace detail
-} // namespace bbt::framework
+}
+}

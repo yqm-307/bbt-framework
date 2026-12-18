@@ -11,11 +11,12 @@
  * 进程里没有任何实例地址注入（没有静态路由）。
  *
  * 装配顺序（与旧 add_resource 工厂/Start 相位一致）：Scheduler 启动后，
- * 先由宿主线程创建并启动 Consul 发现组件（首个权威快照失败即启动失败），
- * 再把服务装配投递进受管协程；CoStart 内组件先启动、服务随后启动、
- * 网络最后装配（绑定后才开始接纳）。自注册（若该角色需要）发生在
- * CoStart 返回、`event=ready` 之前；stdin EOF 触发「注销 → 优雅关闭」。
- * 注册中心地址只经 --consul 传入，业务代码不感知后端。
+ * 原生宿主持有专属 Engine 并负责 Run/Close/FinalizeNative；发现组件与
+ * HTTP/Consul 协议会话在受管生命周期协程内创建、启动、关闭并释放
+ * （首个权威快照失败即启动失败），位于服务装配与网络装配之前；CoStart
+ * 内组件先启动、服务随后启动、网络最后装配（绑定后才开始接纳）。自注册
+ * （若该角色需要）发生在 CoStart 返回、`event=ready` 之前；stdin EOF
+ * 触发「注销 → 优雅关闭」。注册中心地址只经 --consul 传入，业务代码不感知后端。
  */
 
 #include <atomic>
@@ -50,8 +51,6 @@
 #ifdef EC_STORAGE_AVAILABLE
 #include <bbt/framework/RedisNetResource.hpp>
 #include <bbt/framework/MongoDbResource.hpp>
-#include <bbt/infra/mongo/CoMongoColl.hpp>
-#include <bbt/infra/mongo/CoMongoDb.hpp>
 #include <bbt/infra/mongo/MongoTypes.hpp>
 #include <bbt/infra/net/Address.hpp>
 #endif
@@ -140,6 +139,51 @@ std::uint16_t ParseEndpointPort(const std::string& endpoint) {
     return static_cast<std::uint16_t>(value);
 }
 
+struct DiscoveryEngineHost {
+    std::shared_ptr<bbt::infra::net::Engine> engine;
+    std::thread runner;
+
+    bbt::infra::result<void> Start() {
+        engine = bbt::infra::net::Engine::Create(
+            std::shared_ptr<bbt::infra::net::RawHandler>{});
+        if (!engine)
+            return bbt::infra::result<void>::err(bbt::infra::MakeError(
+                bbt::infra::ErrorCode::InternalError,
+                "consul discovery: engine create failed"));
+        bbt::infra::net::EngineConfig config;
+        config.runtime_progress = bbt::infra::net::RuntimeProgress::Independent;
+        config.options.num_event_loop = 1;
+        runner = std::thread([engine = engine, config] {
+            (void)engine->Run(config);
+        });
+        return bbt::infra::result<void>::ok();
+    }
+
+    void StopAndFinalize() noexcept {
+        if (!engine)
+            return;
+        (void)engine->Close();
+        if (runner.joinable())
+            runner.join();
+        if (engine->Phase() == bbt::infra::net::EnginePhase::Closing) {
+            const auto error = engine->FinalizeNative();
+            if (error)
+                std::fprintf(stderr,
+                             "consul-discovery engine finalize failed: %s\n",
+                             error.message().c_str());
+        }
+        engine.reset();
+    }
+
+    ~DiscoveryEngineHost() noexcept {
+        StopAndFinalize();
+    }
+
+    DiscoveryEngineHost() = default;
+    DiscoveryEngineHost(const DiscoveryEngineHost&) = delete;
+    DiscoveryEngineHost& operator=(const DiscoveryEngineHost&) = delete;
+};
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -208,34 +252,15 @@ int main(int argc, char* argv[]) {
 
     g_scheduler->Start();
 
-    /**
-     * 发现组件由 main 直接创建/启动/关闭（旧 add_resource 工厂与框架 Start
-     * 相位的对应物）：Create + Start 都在宿主线程、Scheduler 已启动、服务
-     * 装配与网络装配之前执行；首个权威快照失败即进程启动失败（fail-closed）。
-     * 自注册/注销经受管协程 await 其公开方法；Close 在进程退出前由宿主线程
-     * 调用（调度器仍能推进在途操作时）。
+    /*
+     * 发现组件的 Create/Start/Close 与协议对象最终释放都移入受管生命周期
+     * 协程；这里只准备普通配置值，首个权威快照失败即进程启动失败。
      */
     ConsulDiscoveryComponent::Options discovery_options;
     discovery_options.agent_url = args.consul;
     discovery_options.watch_services = watches;
     discovery_options.request_timeout = std::chrono::milliseconds{3000};
     discovery_options.query_wait = std::chrono::milliseconds{2000};
-    std::shared_ptr<ConsulDiscoveryComponent> discovery;
-    {
-        auto created = ConsulDiscoveryComponent::Create(discovery_options, table);
-        if (!created) {
-            std::fprintf(stderr, "consul-discovery create failed: %s\n",
-                         created.error().message.c_str());
-            return 4;
-        }
-        discovery = std::move(created).value();
-    }
-    if (auto started = discovery->Start(); !started) {
-        std::fprintf(stderr, "consul-discovery start failed: %s\n",
-                     started.error().message.c_str());
-        discovery->Close();
-        return 4;
-    }
 
 #ifdef EC_STORAGE_AVAILABLE
     /**
@@ -263,8 +288,7 @@ int main(int argc, char* argv[]) {
             return 65;
         redis_address = std::move(address);
     }
-    bbt::infra::mongo::MongoRuntimeConfig mongo_config;
-    bbt::infra::mongo::MongoTarget mongo_target;
+    bbt::infra::mongo::MongoClientOptions mongo_config;
     std::string mongo_collection;
     if (args.storage && (args.mode == "order" || args.mode == "settlement")) {
         mongo_collection = args.mode == "order" ? "orders" : "bills";
@@ -275,10 +299,20 @@ int main(int argc, char* argv[]) {
         mongo_config.connect_timeout = std::chrono::milliseconds{2000};
         mongo_config.socket_timeout = std::chrono::milliseconds{2000};
         mongo_config.wait_queue_timeout = std::chrono::milliseconds{2000};
-        mongo_target.database = args.database;
-        mongo_target.collection = mongo_collection;
     }
 #endif
+
+    /*
+     * 原生宿主持有发现用 Engine：Run 在原生 main 线程启动的线程中执行，
+     * Close/join/FinalizeNative 在 main 返回前由原生宿主收口，不在协程
+     * worker 上阻塞等待。
+     */
+    DiscoveryEngineHost discovery_engine;
+    if (auto started = discovery_engine.Start(); !started) {
+        std::fprintf(stderr, "consul-discovery create failed: %s\n",
+                     started.error().message.c_str());
+        return 4;
+    }
 
     /**
      * 装配/启动/等待关闭/收口全部在受管协程内（Co* 入口的 CoRuntimeOnly
@@ -311,16 +345,43 @@ int main(int argc, char* argv[]) {
                          */
                        .SetLocalIdentity(std::string("ecommerce-") + args.mode)
                        .SetDynamicRoutes(table),
-         discovery, mode = args.mode, service, register_as, pid,
+         discovery_options = std::move(discovery_options), table,
+         &discovery_engine, mode = args.mode, service, register_as, pid,
 #ifdef EC_STORAGE_AVAILABLE
-         redis_address, mongo_config, mongo_target, mongo_collection,
+         redis_address, mongo_config, mongo_database = args.database, mongo_collection,
 #endif
          &bound_ep, &rc_slot, &app_handle, &app_mtx,
          &register_failed]() mutable {
+            std::shared_ptr<ConsulDiscoveryComponent> discovery;
+            auto close_discovery = [&]() {
+                if (discovery) {
+                    auto closed = bbt_co_await discovery->Close();
+                    (void)closed;
+                }
+            };
             auto finish = [&](std::string endpoint, int rc) {
+                close_discovery();
                 bound_ep.set_value(std::move(endpoint));
                 rc_slot.set_value(rc);
             };
+            {
+                auto created = ConsulDiscoveryComponent::Create(
+                    std::move(discovery_options), table,
+                    discovery_engine.engine);
+                if (!created) {
+                    std::fprintf(stderr, "consul-discovery create failed: %s\n",
+                                 created.error().message.c_str());
+                    finish("", 4);
+                    return;
+                }
+                discovery = std::move(created).value();
+            }
+            if (auto started = bbt_co_await discovery->Start(); !started) {
+                std::fprintf(stderr, "consul-discovery start failed: %s\n",
+                             started.error().message.c_str());
+                finish("", 4);
+                return;
+            }
             auto app = CoApp::Create(std::move(options), "ecommerce-" + mode);
             if (!app) {
                 std::fprintf(stderr, "ecommerce_cluster: CoApp::Create failed\n");
@@ -345,7 +406,7 @@ int main(int argc, char* argv[]) {
             if (!mongo_collection.empty()) {
                 auto installed = bbt_co_await app->CoInstallComponent<MongoDbResource>(
                     mongo_collection,
-                    MongoDbResource::Options{}.SetConfig(mongo_config).SetTarget(mongo_target));
+                    MongoDbResource::Options{}.SetConfig(mongo_config).SetDatabase(mongo_database).SetCollection(mongo_collection));
                 if (!installed) {
                     std::fprintf(stderr, "ecommerce_cluster: CoInstallComponent(%s) failed: %s\n",
                                  mongo_collection.c_str(), installed.error().message.c_str());
@@ -439,6 +500,7 @@ int main(int argc, char* argv[]) {
             for (const auto& failure : app->LifecycleFailures())
                 std::fprintf(stderr, "ecommerce_cluster: lifecycle_failure: %s\n",
                              failure.message.c_str());
+            close_discovery();
             rc_slot.set_value(
                 stopped && app->State() == AppState::Stopped ? 0 : 4);
         },
@@ -464,7 +526,6 @@ int main(int argc, char* argv[]) {
         }
         const int rc = rc_slot.get_future().get();
         std::fprintf(stderr, "ecommerce_cluster: did not bind (rc=%d)\n", rc);
-        discovery->Close();
         return 5;
     }
     const std::string endpoint = bound.get();
@@ -474,7 +535,6 @@ int main(int argc, char* argv[]) {
          */
         const int rc = rc_slot.get_future().get();
         std::fprintf(stderr, "ecommerce_cluster: startup failed (rc=%d)\n", rc);
-        discovery->Close();
         return rc;
     }
 
@@ -492,13 +552,10 @@ int main(int argc, char* argv[]) {
     }
 
     const int rc = rc_slot.get_future().get();
-    if (register_failed.load(std::memory_order_acquire)) {
-        discovery->Close();
+    if (register_failed.load(std::memory_order_acquire))
         return 7;
-    }
     Journal("event=stopped mode=" + args.mode +
             " instance=" + ecommerce::Node().instance_id +
             " rc=" + std::to_string(rc));
-    discovery->Close();
     return rc;
 }

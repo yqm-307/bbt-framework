@@ -15,7 +15,7 @@
 #include <bbt/infra/rpc/Request.hpp>
 #include <bbt/infra/rpc/Response.hpp>
 
-#include <bbt/coroutine/syntax/Async.hpp>
+#include <bbt/coroutine/coroutine.hpp>
 
 #include <bbt/framework/CallOptions.hpp>
 #include <bbt/framework/CoRpc.hpp>
@@ -63,12 +63,12 @@ protected:
     /**
      * @brief 按服务名和方法名发送请求，等待回复。custom 只传路由字段。
      * 在受管请求的协程内使用 bbt_co_await；等待时可挂起，不会另起任务。
-     * 在普通线程使用 bbt_co_await 会先抛出 std::logic_error，不会进入此函数。
+     * 在普通线程调用时，此函数在处理请求前抛出 std::logic_error。
      *
      * @return 服务没有发送通道时返回 RuntimeUnavailable；没有当前受管请求时返回 InvalidContext。
      * 期限、路由、发送和回复错误按实际原因返回。
      */
-    bbt_co_async(result<CoRpcResp>) call(
+    bbt_co_async result<CoRpcResp> call(
         std::string_view service_name,
         std::string_view method_name,
         const CoRpcReq& request,
@@ -81,7 +81,7 @@ protected:
      * 和接受 CoRpcReq 的重载一样，在受管请求的协程中用 bbt_co_await 调用。
      */
     template <class Req, class Resp>
-    bbt_co_async(result<Resp>) call(
+    bbt_co_async result<Resp> call(
         std::string_view service_name,
         std::string_view method_name,
         const Req& request,
@@ -170,7 +170,7 @@ private:
     /**
      * 宿主提供的发送函数负责查路由并发送请求。等待回复时可挂起当前协程。
      */
-    using RpcSendFn = std::function<bbt_co_async(result<bbt::infra::rpc::Response>)(
+    using RpcSendFn = std::function<result<bbt::infra::rpc::Response>(
         const bbt::infra::rpc::Request&,
         const bbt::infra::CallOptions&)>;
 
@@ -179,7 +179,7 @@ private:
     /**
      * 两种 call 重载共用此处的期限检查、有序票据绑定、发送和回复校验。
      */
-    bbt_co_async(result<std::vector<std::uint8_t>>) _CallSend(
+    bbt_co_async result<std::vector<std::uint8_t>> _CallSend(
         std::string_view service_name,
         std::string_view method_name,
         std::string_view request_schema,

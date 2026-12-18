@@ -41,7 +41,7 @@
 | Service | Registry（统一登记表），最终归 CoApp | 方法表、并发或按 key 串行、消息、受控 handle、hook | 不拥有其他 Service/Actor/Component，不自行关闭共享客户端。 |
 | Actor | Registry（统一登记表），最终归 CoApp | 不变 ActorId、MailBox、串行消息处理、显式创建/销毁 | 不暴露 this、成员引用或可直接调用的 Actor 指针；不承诺集群唯一。 |
 | Component | Registry（统一登记表），最终归 CoApp | 能力生命周期、元数据、实际 borrow 内的 infra Client/Database/Router | 不反向拥有绑定者，不隐式共享，不截断 infra 命令集。 |
-| AppNetwork | CoApp 私有持有 | 本 App 的 Engine/Client/Server 装配及只读汇总 | 不成为业务 Service，不重造 socket、reader、writer、pool。 |
+| AppNetwork | CoApp 私有装配 | 本 App 的原生 Engine 控制面、RPC 会话与协议装配 | 宿主不持有 HTTP 协议对象；不成为业务 Service，不重造 socket、reader、writer、pool。 |
 | AppSession | AppNetwork 管理的逻辑视图 | RemoteAppId、State、Epoch、Stats，均不泄漏连接 | 不拥有第二份 infra 会话表；不供业务创建/Close；观测缺失不编造值。 |
 
 Registry 可以为借用、队列和回调保留内部强引用。业务可通过 `ComponentHandle<C>::lock()` 分享组件安装时的同一个控制块。对象不可复制、不可移动。三种受管对象的构造都要求不能由业务制造的 ConstructKey——其私有构造显式提供（非 `= default`），不是 aggregate，业务不能以 `detail::ConstructKey{}` 聚合初始化绕过 Registry creator；基类与具体派生类析构均 protected/private 且 noexcept；具体类型声明对应 Registry 为友元，由其类型化 deleter 销毁。Install 对公开可析构的具体类型做负向静态检查，不能只保护基类析构却让 `delete C*` 合法。受管对象的类型擦除 owner 一律由「静态类型指针 + 类型化 deleter」构成，不经 `void*` 反向 `static_cast` 派生调整；`ComponentHandle::Borrow` 的对象地址以 `CoComponent*` 交付，由 `CoComponent*→C*` 的编译器转换完成多继承下的正确指针调整。业务不得 delete 从 borrow 借出的地址；C++ 访问控制不防御恶意类型自身的 delete-this/UB，也不能替代线上授权。
@@ -165,10 +165,10 @@ public:
     result<void> Pause(const LifecycleOptions& life = {});
     result<void> Resume(const LifecycleOptions& life = {});
     result<void> Stop(const LifecycleOptions& life = {});
-    bbt_co_async(result<void>) CoStart(const LifecycleOptions& life = {});
-    bbt_co_async(result<void>) CoPause(const LifecycleOptions& life = {});
-    bbt_co_async(result<void>) CoResume(const LifecycleOptions& life = {});
-    bbt_co_async(result<void>) CoStop(const LifecycleOptions& life = {});
+    bbt_co_async result<void> CoStart(const LifecycleOptions& life = {});
+    bbt_co_async result<void> CoPause(const LifecycleOptions& life = {});
+    bbt_co_async result<void> CoResume(const LifecycleOptions& life = {});
+    bbt_co_async result<void> CoStop(const LifecycleOptions& life = {});
     int Run();
     void RequestShutdown() noexcept;
     AppState State() const noexcept;
@@ -213,13 +213,13 @@ protected:
     virtual ~Service() noexcept = default;
     template<class C> result<ComponentHandle<C>> GetComponent(std::string_view name) const;
     template<class Resp = Payload, class Req>
-    bbt_co_async(result<Resp>) CoCall(const AppObjectAddress& target,
+    bbt_co_async result<Resp> CoCall(const AppObjectAddress& target,
         std::string_view method, const Req& request, const CallOptions& options = {});
-    bbt_co_async(result<void>) CoTell(const AppObjectAddress& target,
+    bbt_co_async result<void> CoTell(const AppObjectAddress& target,
         std::string_view method, const Payload& message, const TellOptions& options = {});
-    template<class A> bbt_co_async(result<MailBox>) CoCreateActor(
+    template<class A> bbt_co_async result<MailBox> CoCreateActor(
         std::string key = {}, const CreateOptions& options = {});
-    bbt_co_async(result<void>) CoDestroyActor(const MailBox&, const LifecycleOptions& life = {});
+    bbt_co_async result<void> CoDestroyActor(const MailBox&, const LifecycleOptions& life = {});
     std::vector<ActorInfo> ListActors(std::string_view type) const;
     virtual result<void> OnInstall() { return {}; }  // 宿主，无 I/O
     virtual result<void> OnStart() { return {}; }    // 协程，可 bbt_co_await
@@ -244,14 +244,14 @@ protected:
     virtual ~Actor() noexcept = default;
     template<class C> result<ComponentHandle<C>> GetComponent(std::string_view name) const;
     template<class Resp = Payload, class Req>
-    bbt_co_async(result<Resp>) CoCall(const AppObjectAddress& target,
+    bbt_co_async result<Resp> CoCall(const AppObjectAddress& target,
         std::string_view method, const Req& request, const CallOptions& options = {});
-    bbt_co_async(result<void>) CoTell(const AppObjectAddress& target,
+    bbt_co_async result<void> CoTell(const AppObjectAddress& target,
         std::string_view method, const Payload& message, const TellOptions& options = {});
-    template<class A> bbt_co_async(result<MailBox>) CoCreateActor(
+    template<class A> bbt_co_async result<MailBox> CoCreateActor(
         std::string key = {}, const CreateOptions& options = {});
-    bbt_co_async(result<void>) CoDestroyActor(const MailBox&, const LifecycleOptions& life = {});
-    bbt_co_async(result<void>) CoDestroySelf(); // 当前消息终态后安排，不等待自身
+    bbt_co_async result<void> CoDestroyActor(const MailBox&, const LifecycleOptions& life = {});
+    bbt_co_async result<void> CoDestroySelf(); // 当前消息终态后安排，不等待自身
     virtual result<void> OnCreate() { return {}; } // 协程，第一条业务消息前
     virtual void OnDestroy() {}                    // 协程，业务排空后
     virtual void OnMonitorCollect(MonitorWriter&) {}
@@ -370,7 +370,7 @@ framework 适配器对 Request 的业务映射也只有一份：Service target �
 
 ## 7. AppNetwork 与已验收 infra 的逐项映射
 
-AppNetwork 为私有装配类：一个共享 Engine、一个共享 CoRpcClient，以及注入此 CoRpcClient 的 CoRpcServer；业务不获取它的强指针。默认每个 `(remote opaque identity, profile, security context)` 一个双向 link。System 只由 infra 生成控制帧；普通健康检查/Monitor RPC 仍为 Service traffic，不借 System 绕额度。
+AppNetwork 为私有装配类：原生宿主只持有共享 Engine、监听/拨号接缝与控制状态；共享 `CoRpcClient` 与注入该 owner 的 `CoRpcServer` 均作为 `CoRuntimeOnly` 协议对象由独立受管协程 owner（`RpcProtocolOwner.cc`）在栈上创建、封口并释放，出站调用经非拥有 `rpc::RpcInvoker` 在受管协程内转发，宿主与业务均不持有协议对象强指针。`RequestScope` 同样为 `CoRuntimeOnly`，仅按当前受管协程 ID 绑定请求上下文，不再支持原生线程回落；原生线程调用 `CurrentRequestContext()` 返回 `InvalidContext`。默认每个 `(remote opaque identity, profile, security context)` 一个双向 link。System 只由 infra 生成控制帧；普通健康检查/Monitor RPC 仍为 Service traffic，不借 System 绕额度。
 
 ```cpp
 class AppSession { // AppNetwork 发出的非拥有值句柄，不能业务构造
@@ -392,14 +392,14 @@ public:
 | ADR 0014 章节 | framework 唯一映射/责任 | 实施验收依据（不是本文档的通过证据） |
 |---|---|---|
 | ADR 0014 §1–2.1 | infra 类型不含 App/Actor；AppObjectAddress 映射到 Request Service/Method/Metadata/Payload；Traffic 由 target kind 唯一决定，Reply 由 CoCall/CoTell 唯一决定；Context 只读 | 稳定头独立 include，禁旧 transport/Socket/AppLink 泄漏；四种消息方向。 |
-| ADR 0014 §2.2 | CoRpcClient::Create(engine, options)，CoCall → Call(target,Request,infra CallOptions)，CoTell → Send(target,Request,SendOptions)；剩余预算只收紧；HTTP Send 为 UnsupportedRoute | 顶层无 deadline、本地满、HTTP Tell 拒绝；无自动 retry。 |
-| ADR 0014 §2.3–2.4 | CoRpcServer::Create(engine,同一个CoRpcClient,AdmissionHandler,options)；同步 handler 只校验/授权/有界转移 owning AdmissionItem，不挂起、不执行业务 | Call/Send 单 FIFO，queue 满立即 Overloaded；不得在 reader 上跑 hook/Resolver I/O。 |
+| ADR 0014 §2.2 | CoRpcClient::Create(dialer, options)，CoCall → Call(target,Request,infra CallOptions)，CoTell → Send(target,Request,SendOptions)；剩余预算只收紧；HTTP Send 为 UnsupportedRoute | 顶层无 deadline、本地满、HTTP Tell 拒绝；无自动 retry。 |
+| ADR 0014 §2.3–2.4 | CoRpcServer::Create(acceptor,同一个CoRpcClient,AdmissionHandler,options)；同步 handler 只校验/授权/有界转移 owning AdmissionItem，不挂起、不执行业务 | Call/Send 单 FIFO，queue 满立即 Overloaded；不得在 reader 上跑 hook/Resolver I/O。 |
 | ADR 0014 §4.2 | Call 在独立协程填相同 correlation 字段，经 ReplyCompletion::Complete/Fail 写终态后 Release AdmissionLease；Send 成功入队后 infra 收投递 lease，framework 自有 lease 留到 Tell 执行终态 | 请求各一次终态，lease 各一次释放；infra 会话责任结清不能冒充框架 Tell 排空。 |
 | ADR 0014 §3 | 本地 id 来自 AppNetworkOptions；endpoint 只是位置；自报 identity/epoch 非授权凭据；同时拨号/握手/fencing 归 infra，App 不另实现 | 默认双进程单 link、同时拨号、旧 epoch 不 admission；跨重启/迁移顺序不承诺。 |
 | ADR 0014 §4.1、§4.3 | RequireRemoteAcceptance 对应 SendOptions 同名值及 wire acceptance_requested，不把 SendAccepted 当业务结果；mailbox 满计 dead-letter/drop，确认式投递 Overloaded | 满一 Actor 不阻塞共享 reader/System/Service/其他 Actor；发送方不自动补发。 |
 | ADR 0014 §5 | Codec/正式 v2 proto 与 u32be 归 infra；framework 只做 Payload/schema、route/fw 字段和 opaque ordering_key/sequence。metadata 仅 fw/route/trace，32项、key64/value256字节且无重复 | Call1→Tell2→Call3 同目标按序接纳；字段/长度/过期/关联拒绝；默认 frame8MiB，硬上限1GiB，握手≤64KiB。 |
 | ADR 0014 §5.3–§6 | 同发送方/目标以发送队列接纳为序；旧 epoch 不能复用新代额度；已 mailbox 接纳的不回滚。OutcomeUnknown 保留 request_phase，不推断未执行 | 部分写退役、不重放；旧 callback 只能结算既有责任，不捕获 framework 裸指针。 |
-| ADR 0014 §2.3、§6 | 宿主 StopAccepting 关闭业务门 → WaitHandlersDone 等宿主在途责任归零 → RPC `CloseImmediate(CloseOptions::Immediate())` 逻辑封口、HTTP `Close(Graceful+wait_release)` 排空并等物理回收 → 宿主 Close 对 RPC server/client `CloseImmediate(Immediate(reason))`、HTTP server/client `Close(Immediate(reason))` 并收口 Engine | RPC CloseImmediate/IsClosed 不证明物理释放；尚未结束的驱动线程仍由宿主持有并最终 join，StopIncomplete 可追踪。 |
+| ADR 0014 §2.3、§6 | 宿主封业务门；RPC 在途责任归零后逻辑封口；HTTP 由受管 owner 停接纳、排空并释放 Server，详见 §7.2 | 释放确认先于 Engine 回收；`Run()` 返回且为 `Stopped` 才证明已启动 Engine 的物理回收。 |
 | ADR 0014 §8 | 仅消费稳定 net/http/rpc/redis/mongo 面；HTTP Router/Request/Response/stream/pool、Redis Acquire/AUTH/SELECT、Mongo Collection/Document/worker 语义原样保留；Payload codec 归 framework | 模块 owner 实施对应 api/include/真实后端回归；不把本轮文档当作上述模块完成。 |
 | ADR 0014 §8 | HttpComponent Freeze 前结构注册，token owner 为注册 Service；Revoke 先封新 dispatch，再等 handler lease；运行时新 path Busy | 并发撤销/Uninstall 不悬空；不偷偷重建 Router 或增加 route。 |
 | ADR 0014 §9–§11 | 授权/Resolver/mailbox/重试/业务 idempotency 归 framework；Monitor 只读、显式、opt-in；删除 LegacyHeaders/x-bbt-*、旧 envelope/transport/WaitStopped 稳定入口 | examples/API consumer、正反向 include、Monitor/schema、真实两 App 和关闭验收。 |
@@ -413,18 +413,26 @@ RPC 只按 V2 会话消费：`LegacyHeaders`/`ProtoWireV1`/`TcpV1` 模式选择�
 |---|---|---|
 | `CoAppOptions::inbound_bridge`（`RpcInboundBridge`） | 删除；`CoAppOptions::local_identity`（映射 `rpc::ClientOptions::SetLocalIdentity`） | framework 装配 |
 | `InstallRpcHttpBridge` / `InstallRpcWireBridge` | `InstallRpcAdmission(InfraHttpHost&, shared_ptr<AppRuntimeState>)` | framework 入站 |
-| `InfraHttpHost::InstallRpcHandler` + `SetRpcInboundTransport` | `rpc::CoRpcServer::Create(engine, client, AdmissionHandler, ServerOptions)` | framework 宿主 |
+| `InfraHttpHost::InstallRpcHandler` + `SetRpcInboundTransport` | `rpc::CoRpcServer::Create(acceptor, client, AdmissionHandler, ServerOptions)` | framework 宿主 |
 | `IncomingCallContext` + `RpcEnvelope`（入站） | `rpc::AdmissionItem`（`request` + `reply` + `lease`） | infra → framework |
 | `RpcAddress{transport,endpoint}` | `std::string target`（`"tcp://host:port"`）；路由表存 endpoint 字符串 | framework 路由 |
 | `HttpEgress` + `RpcEgressProfile` | `RpcEgress`：`CoRpcClient::Call(target, Request, CallOptions)` / `CoRpcClient::Send(target, Request, SendOptions)` | framework 出站 |
-| `AppRuntimeState::Send(const RpcEnvelope&, ...)` | `Send(const rpc::Request&, const bbt::infra::CallOptions&) -> bbt_co_async(result<rpc::Response>)` | framework 路由门 + 策略 |
+| `AppRuntimeState::Send(const RpcEnvelope&, ...)` | `bbt_co_async result<rpc::Response> Send(const rpc::Request&, const bbt::infra::CallOptions&)` | framework 路由门 + 策略 |
 | `InboundDispatcher::Dispatch(ctx, RpcEnvelope)` | `Dispatch(const rpc::Request&) -> result<rpc::Response>` | framework 分发 |
 | `RpcCallView{target: RpcAddress, request: RpcEnvelope}` | `RpcCallView{target: std::string, request: rpc::Request}` | framework 策略 |
-| `RpcSendAppFn(RpcAddress, RpcEnvelope, CallOptions)` | `RpcSendAppFn(std::string_view, const rpc::Request&, const bbt::infra::CallOptions&) -> bbt_co_async(result<rpc::Response>)` | 测试缝 |
+| `RpcSendAppFn(RpcAddress, RpcEnvelope, CallOptions)` | `RpcSendAppFn(std::string_view, const rpc::Request&, const bbt::infra::CallOptions&) -> result<rpc::Response>` | 测试缝 |
 
 不变量：framework **不注册** `Server::RegisterRpc`——注册路由会为每帧派生独立协程并绕过单 FIFO admission 与 `OrderedIngress` 的唯一按序接纳（ADR 0014 §4.2）；全部入站（Call 与 Send）走 admission handler。入站 `Traffic=Service`，出站 `Call` 为 `Required`、`Tell` 为 `None`；V2 `OrderingKey`/`Sequence` 不填（`sequence=0` 即 infra 不启用顺序检查），业务有序票据继续走 `fw.*` 元数据。`peer_principal` 在明文 trusted-network 下恒空，授权仍由 `RpcPolicy` 与业务层承担。
 
 表中「新」列的 infra 类型与 framework 侧 `InstallRpcAdmission`、`RpcEgress`、`AppOptions::SetLocalIdentity`（取代旧 `CoAppOptions::local_identity`）、`InboundDispatcher::Dispatch(const rpc::Request&)`、`RpcSendAppFn(std::string_view, ...)` 均已落地；消费者按本表消费，不另起别名。
+
+### 7.2 原生控制面与 HTTP 协议所有权
+
+`InfraHttpHost` 不是 `CoRuntimeOnly`，不持有或暴露 `http::Server` / `http::Client`。原生宿主拥有 Engine、传输接缝及 Run 线程；受管 HTTP owner 在协程内创建、使用并释放 Server。跨域只传原生传输接缝、控制值和完成状态，不传 HTTP 协议对象。HTTP 客户端归各自的受管消费者。
+
+外部 `RequestShutdown()` 只通知 App 任务。`CoStop()` 先封业务门；HTTP owner 停接纳、在本轮期限内排空并报告 Server 释放结果。`Close()` 只封口、锁存首因并唤醒等待方，不回收 Engine，也不证明已经排空。原生 `FinalizeNative(deadline)` 在调用方原期限内核验 owner 已释放且宿主 `inflight == 0` 后才请求 `Engine::Close()`；已启动的 Engine 必须等 `Run()` 返回、join，并确认 `Stopped`。
+
+当前过渡形态由独立原生控制线程串行推进宿主操作，受管调用方按原期限挂起等待结果，不 join。收口未竟时如释放最后一个宿主引用（包括在受管协程中），析构把握有 Engine 与 Run 线程的原生代次交给进程级回收线程；该线程只回收网络，不执行业务 hook，也不把 `StopIncomplete` 当成 `Stopped`。详见[网络宿主指南](../guides/http-host.md#执行与关闭)。
 
 ## 8. MonitorService：显式安装、访问控制与撤销
 
@@ -453,10 +461,10 @@ class MonitorService : public Service<HttpComponent> {
 public:
     using Options = MonitorOptions;
     static constexpr std::string_view kServiceName = "__builtin.monitor";
-    bbt_co_async(result<AppMonitorSnapshot>) CoGetSnapshot(const MonitorSnapshotOptions& = {});
-    bbt_co_async(result<std::string>) CoGetSnapshotJson(const MonitorSnapshotOptions& = {});
-    bbt_co_async(result<AppMonitorHealth>) CoGetHealth();
-    bbt_co_async(result<AppMonitorMetrics>) CoGetMetrics(const MonitorQuery& = {});
+    bbt_co_async result<AppMonitorSnapshot> CoGetSnapshot(const MonitorSnapshotOptions& = {});
+    bbt_co_async result<std::string> CoGetSnapshotJson(const MonitorSnapshotOptions& = {});
+    bbt_co_async result<AppMonitorHealth> CoGetHealth();
+    bbt_co_async result<AppMonitorMetrics> CoGetMetrics(const MonitorQuery& = {});
 protected:
     explicit MonitorService(ConstructKey key);
     ~MonitorService() noexcept override;
@@ -647,10 +655,9 @@ return app.Run();
 
 ### 12.3 收口未竟与重试
 
-- `CoStop` 在非受管协程或本 App 的生命周期 hook 内调用时返回 `InvalidContext`。已有生命周期转换时返回 `Overloaded`。这两种入口拒绝均不改变 App 状态。
+- `CoStop` 在非受管协程、本 App 的生命周期 hook 或正在执行本 App 入站业务的协程（HTTP、Concurrent RPC、Actor RPC 邮箱任务）内调用时返回 `InvalidContext`。已有生命周期转换时返回 `Overloaded`。这两种入口拒绝均不改变 App 状态。
 - 已停止或本轮收口完成时，`CoStop` 返回 `ok`，App 状态为 `Stopped`。网络排空失败或对象清理未完成时也返回 `ok`，App 状态为 `StopIncomplete`，保留待收口的 owner。`LifecycleFailures()` 提供失败诊断，`PendingCleanup()` 列出待收口的对象。
-- 网络排空超时后，宿主已被同步 `Close`。再次以更晚期限 `CoStop` 时，若宿主已记录关闭原因，则跳过重复排空，
-  直接推进对象收口（`host/CoApp.cc::_StopImpl`）。
+- 网络排空失败后立即发布关闭原因，保留业务对象和待回收的原生代次。再次以更晚期限 `CoStop` 时，若宿主已有关闭原因，则不重复等待原排空结果；先由 `FinalizeNative` 独立核验 owner 释放、在途归零和 Engine 收口，再继续业务对象清理。
 - 每次调用的 deadline 独立计算，不续期前一次调用的 deadline。
 
 ### 12.4 已否决方案（历史决定，非实现契约）
@@ -658,12 +665,29 @@ return app.Run();
 早期草案曾提出让 framework 注册并驱动 native Engine 收口（`RunMainTask`、`MainNativeControl`、
 `AdvanceNativeControl`、`MainEngineControl` 及专用 `bbtco_main` 入口）。该方案已被否决：
 宿主入口是普通 `main` + 既有 `bbtco` 注册，`Engine::Create` / `Engine::Run` 由 infra 拥有，
-framework 只经 `INetworkHost` seam 与 infra 公开 `Close` / `WaitHandlersDone` 语义完成网络收口。
+framework 经 `INetworkHost` 接缝编排网络收口；原生控制线程使用 infra 的公开关闭和回收契约。
 实现中不存在上述类型。
 
-### 12.5 目标设计中的对象命名（未实现）
+### 12.5 对象身份与寿命统计
 
-契约 §12 之前的讨论提出把对象类型改名为 `CoService<...>`、`CoComponent`、`CoActor`，并用
-`MakeCoObject<T>` 统一创建与观测计数。当前源码已使用 `CoService<...>` 与 `CoComponent`；`CoActor` 类型存在但
-实例创建未接线。`MakeCoObject` 已用于 `CoApp` 与组件创建（`host/CoApp.cc`），`framework.CoApp` /
-`framework.CoComponent` 为 CoObject 的 kind 标识。
+当前源码使用 `CoApp`、`CoService<...>`、`CoComponent` 与 `CoActor`（`CoActor` 类型存在，实例创建尚未接线）。`CoApp` 与 `detail::ObjectBase` 不再继承 `bbt::coroutine::CoObject` 或通过 `MakeCoObject<T>` 登记，也不维护全局对象表；它们保留 `CoRuntimeOnly` 域约束，仅经 `bbt::coroutine::CreateObjectInfo(...)` 生成轻量对象身份，并由框架本地按 `ObjectKind` 维护常开寿命计数（`GetEntityLifecycleStats`）。
+
+## 13. 常开基础统计契约（`bbt/framework/Stats.hpp`）
+
+基础统计常开、无全局对象表、不依赖可选诊断开关，全部只读快照均为 `noexcept` 且可从任意执行域（受管协程或原生线程）调用：
+
+| 入口 | 作用域与重置 | 单位与核心语义 |
+|---|---|---|
+| `GetEntityLifecycleStats(ObjectKind)` | 进程级单调累计，不重置 | 条目数（`created_total`/`destroyed_total`/`alive`/`peak_alive`）。完整构造并成功登记后计 `created_total`；构造抛异常或 Registry 拒绝不计入；`OnInstall` 失败或 `CoStop` 仍计存活，直到卸载并实际析构才计 `destroyed_total`。Actor 类型登记不计为实例。 |
+| `CoApp::GetRegistryStats()` | 单 `CoApp`/Registry 寿命，随实例创建清零 | `KindInventory` 五个互斥状态桶之和恒等于 `total`；同时报告 `active_bindings`/`retiring_bindings`、`active_borrows`、`active_exec_leases`、`hooks_in_flight`（含 `active_exec_leases`，不可重复相加）、观察者与回调在途数，以及借用/执行租约/失败记录的累计值。 |
+| `CoApp::GetDispatcherStats()` | 单 `CoApp` 寿命，跨重新发布与摘除服务统计 | 每个已接纳请求终态只计入 `completed_total` 或 `error_total` 之一；`cancelled_total` 与 `timed_out_total` 为 `error_total` 的互斥子集。`services[]` 只含当前发布的服务记录，报告分发在途、峰值与邮箱统计。未发布或明细分配失败时 `services` 为空，App 级统计仍可读（未发布时 `active == false`）。 |
+| `ActorMailbox::Stats()` | 单邮箱寿命，随邮箱创建清零 | 队列容量、当前等待 `queued`（不含 `executing`）、`peak_queued`、`draining`/`executing`/`closed`，以及入队、正常完成、异常失败与四类拒绝累计。 |
+| `GetRequestScopeStats()` | 进程级单调累计，不重置 | `active_coroutines`、`active_scopes`、`peak_active_scopes`（嵌套作用域分别计数）、`entered_total`、`exited_total` 与无效上下文/空上下文被忽略的 `ignored_invalid_total`。 |
+
+分发的 `executing`、`peak_executing` 和 `started_total` 分别统计正在执行 `method.invoke` 的请求数、执行峰值和实际进入次数。不同于 `inflight`，排队、拒绝执行及有序重放都不计入；ActorSerial 等待者超时或取消后，仍在运行的 handler 继续计入 `executing`，直至退出。旧发布或已摘除服务的执行和迟到请求终态仍更新 App 级统计，不计入新发布的服务记录。
+
+## 14. 按需诊断与可选跨层关联扩展（`bbt/framework/Diagnostics.hpp` / `bbt::framework_diag_ext`）
+
+- **独立裁剪与全局窗口**：由 `BBT_FRAMEWORK_ENABLE_DIAGNOSTICS`（默认 `OFF`，`PUBLIC` 传递）控制编译裁剪；关闭时 `Diagnostics.cc` 与全部采集点不编入 `bbt_framework`，公共头只保留返回 `NotCompiled` 的轻量内联桩。编入后默认关闭（冷态 `0 B`），通过 `bbt::framework::diagnostics::{Enable,Disable,Status,QueryRelations}` 按进程全局启停（单窗口上限 30s、懒分配固定工作区 ≤ 2 MiB、单次查询 ≤ 100 项且限时 ≤ 100 ms、拒采零读钟）。
+- **本层关系与本地尝试透传**：采集 `EntityLifecycle`、`ComponentBinding`、`ComponentBorrow`、`InboundHandoff`、`InboundDispatch`、`MailboxTask`、`RequestScopeBinding` 及 `MailboxBacklogHotspot`。`InboundHandoff` 观察宿主接纳后的排队阶段，交给分发、提交失败、过期或关闭取消时结束；`InboundDispatch` 区分派发协程与实际执行协程（邮箱任务可在派发退出后继续执行）。`InfraHttpHost` 将 infra 生成的进程内 `local_attempt_id`（`BBT_INFRA_ENABLE_DIAGNOSTICS` 未编入时为 `0`，非 wire `request_id`）透传给 `InboundDispatcher`，并经 `RequestScopeDiagMeta` 将标识、服务名及代次记入实际执行协程上的 `RequestScopeBinding`；标识为 `0` 时仅使用活动框架记录中可证实的协程或作用域关联，不把收包/接纳协程误记为业务 handler，也不为子协程隐式继承 `RequestScope`。
+- **可选跨层只读扩展（核心不反向依赖）**：`bbt::framework_diag_ext`（`<bbt/framework/ext/DiagnosticCorrelator.hpp>`）为独立静态库目标，核心 `bbt_framework` 与 `Framework.hpp` 不包含扩展头、不编译扩展源码也不反向依赖它。扩展仅包含三层公开 `Diagnostics.hpp`，对值快照做有界离线/在线关联（`CorrelateSnapshots` / `QueryCorrelated`；实时查询共享最多 100 ms 采集预算且不启停任一窗口），按 `local_attempt_id != 0` 与单调时钟重叠区间连接三层事实，按 `(kind, resource_id, resource_gen)` 去重共享资源池（R9）；快照并非原子采集，任一层未编入、关闭、忙或超时时在 `layers` / `missing_layers` 显式标明缺口，其余层仍可独立返回可证实的活动关联。
