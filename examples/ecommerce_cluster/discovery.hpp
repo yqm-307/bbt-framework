@@ -39,7 +39,7 @@
 
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
-#include <bbt/infra/Result.hpp>
+#include <bbt/infra/common/Result.hpp>
 #include <bbt/infra/consul/Client.hpp>
 #include <bbt/infra/net/Engine.hpp>
 

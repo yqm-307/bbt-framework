@@ -16,12 +16,12 @@
 
 #include <bbt/coroutine/syntax/Async.hpp>
 
-#include <bbt/infra/NetworkTypes.hpp>
-#include <bbt/infra/Result.hpp>
+#include <bbt/infra/common/NetworkTypes.hpp>
+#include <bbt/infra/common/Result.hpp>
 #include <bbt/infra/mongo/Bson.hpp>
 #include <bbt/infra/mongo/Collection.hpp>
-#include <bbt/infra/mongo/MongoClient.hpp>
-#include <bbt/infra/mongo/MongoTypes.hpp>
+#include <bbt/infra/mongo/Client.hpp>
+#include <bbt/infra/mongo/Types.hpp>
 
 #include <bbt/framework/Component.hpp>
 #include <bbt/framework/Object.hpp>

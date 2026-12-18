@@ -3,7 +3,7 @@
  * @brief 框架与 infra 共用 result、Error 和 ErrorCode，错误无需转换。
  */
 
-#include <bbt/infra/Result.hpp>
+#include <bbt/infra/common/Result.hpp>
 
 namespace bbt::framework {
 

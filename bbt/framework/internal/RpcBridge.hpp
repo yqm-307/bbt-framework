@@ -6,7 +6,7 @@
 #include <memory>
 #include <string_view>
 
-#include <bbt/infra/NetworkTypes.hpp>
+#include <bbt/infra/common/NetworkTypes.hpp>
 #include <bbt/infra/rpc/Options.hpp>
 #include <bbt/infra/rpc/Request.hpp>
 #include <bbt/infra/rpc/Response.hpp>

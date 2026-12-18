@@ -22,7 +22,7 @@
  */
 
 #include <bbt/framework/Result.hpp>
-#include <bbt/infra/Result.hpp>
+#include <bbt/infra/common/Result.hpp>
 
 #include <string_view>
 #include <vector>

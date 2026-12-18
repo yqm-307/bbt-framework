@@ -1,4 +1,4 @@
 # 固定可复现依赖 SHA。CI 与 scripts/fetch_deps.sh 只认本文件。
 # 格式：name repo=<url> sha=<40hex> dir=<BBT_DEPS_DIR 下目录名>
 coroutine repo=https://github.com/yqm-307/bbtools-coroutine.git sha=b34ea6365f67f25f17bf27371197c23883e9a24d dir=coroutine-main
-infra repo=https://github.com/yqm-307/bbtools-infra.git sha=54b6eb741d576d4e64da668fad98eb104b03405d dir=infra-main
+infra repo=https://github.com/yqm-307/bbtools-infra.git sha=d914ff27abf2847a2077930af019313354215236 dir=infra-main
