@@ -20,7 +20,7 @@
 | 架构与契约（architect） | `docs/architecture/distributed-framework-baseline.md`、同目录验收矩阵、`docs/architecture/framework-contract.md` |
 | 编码约定与构建入口（engineer） | `docs/conventions.md`（源码布局、API 与格式本仓取值）、`README.md` |
 | 编码与评审（复用上游规范） | 编写或审查调用上游仓的代码/示例时，须按 `deps.lock`（或当前显式消费版本）先读所复用仓库的 `AGENTS.md`、规范、公开头文件及同类既有示例，不得凭记忆或仅停留在封装宏表层；家族判据见 `third-party/bbtools-pub/docs/review.md`（含 R-402～R-409）与 `third-party/bbtools-pub/docs/cpp/coroutine.md`。 |
-| 协程写法与宿主入口 | 按消费版本读 `bbtools-coroutine` 的 `docs/conventions.md` §7、`SyntaxMacro.hpp`、`RuntimeMain.hpp` 与 `docs/guides/safety-check.md`（及 `bbtools-infra/examples/` 同类示例）；常规示例用 `BBTCO_MAIN*`（含透传 `argc/argv` 的 `BBTCO_MAIN_WITH_*ARGS*`）或 `RuntimeMain::RunWithSetup*`，禁止手写 `g_scheduler->Start()` 或绕过语法糖。 |
+| 协程写法与宿主入口 | 按消费版本读 `bbtools-coroutine` 的 `docs/conventions.md` §7、`SyntaxMacro.hpp`、`RuntimeMacros.hpp`、`RuntimeMain.hpp` 与 `docs/guides/safety-check.md`（及 `bbtools-infra/examples/` 同类示例）；常规示例优先用 `BBTCO_MAIN*`（含透传 `argc/argv` 的 `BBTCO_MAIN_WITH_*ARGS*`），确需 native 参数预检或特殊宿主生命周期编排时用公开 `RuntimeMain::RunWithSetup*` 等入口；禁止应用自行驱动底层调度器或绕过语法糖，存量未迁移示例不得作为新增代码先例。 |
 | 为已提交的 C++ 或 CMake 改动选测 | 先按 `third-party/bbtools-pub/docs/cpp/build-and-test.md` 的「用改动影响简报选测」确定范围，再按 `docs/guides/testing.md` 执行。 |
 | 测试、审查、开发与 CI（qa / reviewer / workflow） | `docs/guides/testing.md`、`docs/guides/development.md`、`docs/guides/ci.md`（普通 PR 跑 smoke 与命中的 focused；本地门禁配置 `.config/lint.toml`、`.config/bbt-git-hooks`） |
 | 协议与依赖政策 | 按消费版本读 `bbtools-infra` 的 `AGENTS.md` 与决策记录 |
