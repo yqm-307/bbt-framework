@@ -80,6 +80,7 @@ set(BBT_FRAMEWORK_PUBLIC_HEADERS
     Address.hpp
     AppOptions.hpp
     Object.hpp
+    Stats.hpp
     Component.hpp
     Actor.hpp
     CoService.hpp

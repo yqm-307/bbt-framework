@@ -11,6 +11,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -25,6 +26,7 @@
 #include <boost/scope/scope_fail.hpp>
 
 #include <bbt/coroutine/coroutine.hpp>
+#include <bbt/coroutine/object/CoObject.hpp>
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 
 #include <bbt/framework/CoApp.hpp>
@@ -37,6 +39,55 @@
 namespace bbt::framework {
 
 namespace {
+
+std::mutex g_entity_stats_mtx;
+EntityLifecycleStats g_entity_stats[4];
+
+EntityLifecycleStats* EntityStatsBucket(ObjectKind kind) noexcept {
+    switch (kind) {
+    case ObjectKind::App:
+        return &g_entity_stats[0];
+    case ObjectKind::Service:
+        return &g_entity_stats[1];
+    case ObjectKind::Component:
+        return &g_entity_stats[2];
+    case ObjectKind::Actor:
+        return &g_entity_stats[3];
+    }
+    return nullptr;
+}
+
+void OnEntityCreated(ObjectKind kind) noexcept {
+    std::lock_guard<std::mutex> lock(g_entity_stats_mtx);
+    auto& stats = *EntityStatsBucket(kind);
+    ++stats.created_total;
+    stats.peak_alive = std::max(stats.peak_alive, ++stats.alive);
+}
+
+void OnEntityDestroyed(ObjectKind kind) noexcept {
+    std::lock_guard<std::mutex> lock(g_entity_stats_mtx);
+    auto& stats = *EntityStatsBucket(kind);
+    ++stats.destroyed_total;
+    --stats.alive;
+}
+
+/**
+ * 类型化删除在最后一个 owner 归还时执行；控制块分配失败或登记失败不记账。
+ */
+template <ObjectKind Kind, class T, class Destroy>
+std::shared_ptr<T> MakeEntityOwner(T* object, Destroy destroy,
+                                   const std::shared_ptr<std::atomic<bool>>& armed) {
+    return std::shared_ptr<T>(object, [armed, destroy = std::move(destroy)](T* ptr) noexcept {
+        destroy(ptr);
+        if (armed->exchange(false, std::memory_order_acq_rel))
+            OnEntityDestroyed(Kind);
+    });
+}
+
+void CommitEntity(ObjectKind kind, std::atomic<bool>& armed) noexcept {
+    OnEntityCreated(kind);
+    armed.store(true, std::memory_order_release);
+}
 
 bool IsStopState(AppState state) {
     return state == AppState::Stopping || state == AppState::StopIncomplete || state == AppState::Stopped;
@@ -61,18 +112,21 @@ result<void> RunHookCaught(F&& fn) {
     }
 }
 
-} // namespace
+}
 
-/**
- * ---- 构造/析构（构造 private；唯一入口 CoApp::Create，见 App.hpp）----
- */
+EntityLifecycleStats GetEntityLifecycleStats(ObjectKind kind) noexcept {
+    std::lock_guard<std::mutex> lock(g_entity_stats_mtx);
+    const auto* stats = EntityStatsBucket(kind);
+    return stats ? *stats : EntityLifecycleStats{};
+}
 
 std::shared_ptr<CoApp> CoApp::Create(AppOptions options, std::string name) {
-    return bbt::coroutine::MakeCoObject<CoApp>(
-        "framework.CoApp", std::move(name),
-        [opts = std::move(options)]() mutable {
-            return std::shared_ptr<CoApp>(new CoApp(std::move(opts)));
-        });
+    bbt::coroutine::RequireCoroutineContext();
+    auto armed = std::make_shared<std::atomic<bool>>(false);
+    auto app = MakeEntityOwner<ObjectKind::App>(
+        new CoApp(std::move(options), std::move(name)), std::default_delete<CoApp>{}, armed);
+    CommitEntity(ObjectKind::App, *armed);
+    return app;
 }
 
 namespace {
@@ -92,9 +146,9 @@ std::shared_ptr<detail::Registry> MakeRegistry(const AppOptions& options) {
 
 } // namespace
 
-CoApp::CoApp(AppOptions options)
-    : m_options(std::move(options)) {
-    bbt::coroutine::RequireCoroutineContext();
+CoApp::CoApp(AppOptions options, std::string name)
+    : m_options(std::move(options)),
+      m_object_info(bbt::coroutine::CreateObjectInfo("framework.CoApp", std::move(name))) {
     m_registry = MakeRegistry(m_options);
     auto registered = _RegisterAppObject();
     if (!registered)
@@ -124,8 +178,8 @@ CoApp::CoApp(AppOptions options)
 }
 
 CoApp::CoApp(AppOptions options, struct CoAppSeam seam)
-    : m_options(std::move(options)) {
-    bbt::coroutine::RequireCoroutineContext();
+    : m_options(std::move(options)),
+      m_object_info(bbt::coroutine::CreateObjectInfo("framework.CoApp", "app")) {
     m_registry = MakeRegistry(m_options);
     auto registered = _RegisterAppObject();
     if (!registered)
@@ -145,11 +199,12 @@ CoApp::CoApp(AppOptions options, struct CoAppSeam seam)
 }
 
 std::shared_ptr<CoApp> MakeCoAppForTest(AppOptions options, CoAppSeam seam) {
-    /**
-     * 测试缝构造是 private：唯一构造口在本处（CoApp 的友元）。
-     */
-    return std::shared_ptr<CoApp>(
-        new CoApp(std::move(options), std::move(seam)));
+    bbt::coroutine::RequireCoroutineContext();
+    auto armed = std::make_shared<std::atomic<bool>>(false);
+    auto app = MakeEntityOwner<ObjectKind::App>(
+        new CoApp(std::move(options), std::move(seam)), std::default_delete<CoApp>{}, armed);
+    CommitEntity(ObjectKind::App, *armed);
+    return app;
 }
 
 result<bbt::infra::rpc::Response> DispatchInboundForTest(
@@ -167,6 +222,19 @@ result<bbt::infra::rpc::Response> DispatchInboundForTest(
  * 只释放自身 owner，不隐式执行 hook 或等待。
  */
 CoApp::~CoApp() = default;
+
+RegistryStats CoApp::GetRegistryStats() const noexcept {
+    return m_registry->Stats();
+}
+
+DispatcherStats CoApp::GetDispatcherStats() const noexcept {
+    std::shared_ptr<InboundDispatcher> dispatcher;
+    {
+        std::lock_guard<std::mutex> lock(m_runtime->mtx);
+        dispatcher = m_runtime->dispatcher;
+    }
+    return dispatcher ? dispatcher->Stats() : m_dispatcher_totals->Stats();
+}
 
 result<void> CoApp::_RegisterAppObject() {
     std::unique_lock<std::mutex> lk(m_registry->Mutex());
@@ -1534,13 +1602,14 @@ result<void> CoApp::_InstallComponentImpl(
     if (auto r = _ValidateOwner(placement, &owner_id); !r)
         return r;
 
+    std::shared_ptr<std::atomic<bool>> armed;
     std::shared_ptr<void> obj;
     try {
-        obj = bbt::coroutine::MakeCoObject<CoComponent>(
-            "framework.CoComponent", name, [&] {
-                return std::shared_ptr<CoComponent>(
-                    make(detail::ConstructKey{}), std::move(destroy));
-            });
+        armed = std::make_shared<std::atomic<bool>>(false);
+        auto component = MakeEntityOwner<ObjectKind::Component>(
+            make(detail::ConstructKey{}), std::move(destroy), armed);
+        component->m_object_info = bbt::coroutine::CreateObjectInfo("framework.CoComponent", name);
+        obj = std::move(component);
     } catch (const std::exception& e) {
         return result<void>::err(MakeError(ErrorCode::InternalError,
                                            std::string("InstallComponent: ctor threw: ") + e.what()));
@@ -1573,12 +1642,16 @@ result<void> CoApp::_InstallComponentImpl(
                                                "InstallComponent: duplicate component '" + name + "'"));
         auto r = m_registry->CreateEntryLocked(
             ObjectKind::Component, ctype.name(), name, placement.Scope(),
-            owner_id, ctype, std::move(obj));
+            owner_id, ctype, obj);
         if (!r)
             return result<void>::err(std::move(r.error()));
+        CommitEntity(ObjectKind::Component, *armed);
         auto* e = r.value();
         id = e->id;
-        // 收口若遇到已登记而尚未结束的安装，保留条目供后续重试。
+
+        /**
+         * 收口若遇到已登记而尚未结束的安装，保留条目供后续重试。
+         */
         m_registry->BeginOpLocked(*e);
         static_cast<CoComponent*>(e->object.get())
             ->_Bind(m_registry->MakeHandleLocked(*e));
@@ -1586,6 +1659,7 @@ result<void> CoApp::_InstallComponentImpl(
         lk.unlock();
         m_registry->DispatchEvents(std::move(ev));
     }
+    obj.reset();
 
     auto r = _RunHook(id, &CoComponent::OnInstall, "install");
     if (!r) {
@@ -1724,13 +1798,14 @@ result<void> CoApp::_InstallServiceImpl(
         return result<void>::err(MakeError(ErrorCode::Closed,
                                            "InstallService: app stopped"));
 
+    std::shared_ptr<std::atomic<bool>> armed;
     std::shared_ptr<void> obj;
     try {
-        obj = bbt::coroutine::MakeCoObject<CoServiceBase>(
-            "framework.CoService", service_name, [&] {
-                return std::shared_ptr<CoServiceBase>(
-                    make(detail::ConstructKey{}), std::move(destroy));
-            });
+        armed = std::make_shared<std::atomic<bool>>(false);
+        auto service = MakeEntityOwner<ObjectKind::Service>(
+            make(detail::ConstructKey{}), std::move(destroy), armed);
+        service->m_object_info = bbt::coroutine::CreateObjectInfo("framework.CoService", service_name);
+        obj = std::move(service);
     } catch (const std::exception& e) {
         return result<void>::err(MakeError(ErrorCode::InternalError,
                                            std::string("InstallService: ctor threw: ") + e.what()));
@@ -1743,15 +1818,19 @@ result<void> CoApp::_InstallServiceImpl(
     ObjectHandle svc_handle;
     {
         std::unique_lock<std::mutex> lk(m_registry->Mutex());
+        if (IsStopState(m_state.load()))
+            return result<void>::err(MakeError(ErrorCode::Closed,
+                                               "InstallService: app is stopping or stopped"));
         if (m_registry->FindByTypeNameLocked(ObjectKind::Service,
                                              service_name))
             return result<void>::err(MakeError(ErrorCode::InvalidArgument,
                                                "InstallService: duplicate service '" + service_name + "'"));
         auto r = m_registry->CreateEntryLocked(
             ObjectKind::Service, service_name, service_name,
-            ComponentScope::App, {}, stype, std::move(obj));
+            ComponentScope::App, {}, stype, obj);
         if (!r)
             return result<void>::err(std::move(r.error()));
+        CommitEntity(ObjectKind::Service, *armed);
         auto* e = r.value();
         id = e->id;
         svc_handle = m_registry->MakeHandleLocked(*e);
@@ -1760,6 +1839,8 @@ result<void> CoApp::_InstallServiceImpl(
         lk.unlock();
         m_registry->DispatchEvents(std::move(ev));
     }
+
+    obj.reset();
 
     if (auto r = _ApplyServiceBindings(svc_handle, decls, options.Life());
         !r) {

@@ -1,5 +1,6 @@
 #include <bbt/framework/internal/RequestScope.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <iterator>
 #include <mutex>
@@ -23,6 +24,9 @@ std::mutex g_scope_mtx;
 /* 按协程 id 索引；跨 worker 迁移时 id 不变。 */
 std::unordered_map<std::uint64_t, std::vector<ScopeEntry>> g_co_scopes;
 
+/* 与 g_co_scopes 一起受 g_scope_mtx 保护；active_coroutines 在读取时取表大小。 */
+RequestScopeStats g_scope_stats;
+
 void EraseScopeEntry(std::uint64_t co_id, std::uint64_t token) {
     auto it = g_co_scopes.find(co_id);
     if (it == g_co_scopes.end())
@@ -31,6 +35,8 @@ void EraseScopeEntry(std::uint64_t co_id, std::uint64_t token) {
     for (auto e = stack.rbegin(); e != stack.rend(); ++e) {
         if (e->token == token) {
             stack.erase(std::next(e).base());
+            --g_scope_stats.active_scopes;
+            ++g_scope_stats.exited_total;
             break;
         }
     }
@@ -42,11 +48,22 @@ void EraseScopeEntry(std::uint64_t co_id, std::uint64_t token) {
 
 RequestScope::RequestScope(std::shared_ptr<const RequestContext> ctx)
     : ctx_(std::move(ctx)), co_id_(bbt::coroutine::GetLocalCoroutineId()) {
-    if (!ctx_ || co_id_ == 0)
-        return;
-    token_ = g_next_scope_token.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(g_scope_mtx);
-    g_co_scopes[co_id_].push_back(ScopeEntry{token_, ctx_});
+    if (!ctx_ || co_id_ == 0) {
+        ++g_scope_stats.ignored_invalid_total;
+        return;
+    }
+    token_ = g_next_scope_token.fetch_add(1, std::memory_order_relaxed);
+    auto [it, inserted] = g_co_scopes.try_emplace(co_id_);
+    try {
+        it->second.push_back(ScopeEntry{token_, ctx_});
+    } catch (...) {
+        if (inserted)
+            g_co_scopes.erase(it);
+        throw;
+    }
+    ++g_scope_stats.entered_total;
+    g_scope_stats.peak_active_scopes = std::max(g_scope_stats.peak_active_scopes, ++g_scope_stats.active_scopes);
 }
 
 RequestScope::~RequestScope() {
@@ -54,6 +71,13 @@ RequestScope::~RequestScope() {
         return;
     std::lock_guard<std::mutex> lk(g_scope_mtx);
     EraseScopeEntry(co_id_, token_);
+}
+
+RequestScopeStats GetRequestScopeStats() noexcept {
+    std::lock_guard<std::mutex> lk(g_scope_mtx);
+    auto stats = g_scope_stats;
+    stats.active_coroutines = g_co_scopes.size();
+    return stats;
 }
 
 result<std::shared_ptr<const RequestContext>> CurrentRequestContext() {

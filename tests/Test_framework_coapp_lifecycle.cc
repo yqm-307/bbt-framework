@@ -38,7 +38,6 @@
 #include <vector>
 
 #include <bbt/coroutine/coroutine.hpp>
-#include <bbt/coroutine/object/CoObject.hpp>
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 
 #include <bbt/framework/Framework.hpp>

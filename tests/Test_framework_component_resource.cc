@@ -96,12 +96,12 @@ bool RunInManagedCoroutine(F&& fn,
     return done;
 }
 
-} // namespace
+}
 
 static void resource_close_releases_published_client_body() {
     auto app = fw::CoApp::Create(MakeAppOptions());
 
-    /**
+    /*
      * 数值地址（不拨号）：组件启动只装配自有网络线程与客户端，不连接。
      */
     std::error_code addr_ec;
@@ -121,19 +121,61 @@ static void resource_close_releases_published_client_body() {
     BOOST_REQUIRE(h);
     BOOST_CHECK(h.value().IsBound());
 
-    /**
+    const auto bound = app->GetRegistryStats();
+    const auto check_inventory = [](const fw::KindInventory& kind) {
+        BOOST_CHECK_EQUAL(kind.total, kind.running + kind.stopped + kind.failed +
+                                          kind.incomplete + kind.transitional);
+    };
+    check_inventory(bound.apps);
+    check_inventory(bound.services);
+    check_inventory(bound.components);
+    check_inventory(bound.actors);
+    BOOST_CHECK_EQUAL(bound.services.running, 1U);
+    BOOST_CHECK_EQUAL(bound.components.running, 1U);
+    BOOST_CHECK_EQUAL(bound.active_bindings, 1U);
+    BOOST_CHECK_EQUAL(bound.retiring_bindings, 0U);
+
+    /*
      * 普通强引用：跨关闭保活对象，不阻塞收口。
      */
     auto owner = h.value().lock();
     BOOST_REQUIRE(owner);
 
-    /**
-     * 默认解绑摘除关系（立即成功，不等普通 owner）；
-     * 仍有挂载关系的卸载返回 Overloaded（契约规则）。
-     */
     auto blocked = bbt_co_await app->CoUninstallComponent<fw::RedisNetResource>("cache");
     BOOST_CHECK(!blocked && blocked.error().code == ErrorCode::Overloaded);
-    BOOST_REQUIRE(bbt_co_await app->CoUnbindComponent<fw::RedisNetResource>(svc.value(), "cache"));
+
+    {
+        auto borrow = h.value().Borrow();
+        BOOST_REQUIRE(borrow);
+        const auto borrowed = app->GetRegistryStats();
+        BOOST_CHECK_EQUAL(borrowed.active_borrows, 1U);
+        BOOST_CHECK_EQUAL(borrowed.borrows_acquired_total, bound.borrows_acquired_total + 1);
+        BOOST_CHECK_EQUAL(borrowed.borrows_released_total, bound.borrows_released_total);
+
+        const auto expired = fw::LifecycleOptions{}.SetDeadline(std::chrono::steady_clock::now());
+        auto draining = bbt_co_await app->CoUnbindComponent<fw::RedisNetResource>(
+            svc.value(), "cache", {}, expired);
+        BOOST_REQUIRE(!draining);
+        BOOST_CHECK(draining.error().code == ErrorCode::TimedOut);
+        auto rejected = h.value().Borrow();
+        BOOST_REQUIRE(!rejected);
+        BOOST_CHECK(rejected.error().code == ErrorCode::Closed);
+
+        const auto retiring = app->GetRegistryStats();
+        BOOST_CHECK_EQUAL(retiring.active_bindings, 0U);
+        BOOST_CHECK_EQUAL(retiring.retiring_bindings, 1U);
+        BOOST_CHECK_EQUAL(retiring.active_borrows, 1U);
+        BOOST_CHECK_EQUAL(retiring.borrows_rejected_total, borrowed.borrows_rejected_total + 1);
+        BOOST_CHECK_EQUAL(retiring.lifecycle_failures_recorded_total,
+                          borrowed.lifecycle_failures_recorded_total + 1);
+    }
+    BOOST_REQUIRE(bbt_co_await app->CoUnbindComponent<fw::RedisNetResource>(
+        svc.value(), "cache", {}, fw::LifecycleOptions{}));
+    const auto drained = app->GetRegistryStats();
+    BOOST_CHECK_EQUAL(drained.active_bindings, 0U);
+    BOOST_CHECK_EQUAL(drained.retiring_bindings, 0U);
+    BOOST_CHECK_EQUAL(drained.active_borrows, 0U);
+    BOOST_CHECK_EQUAL(drained.borrows_released_total, bound.borrows_released_total + 1);
 
     /**
      * 成功关闭（卸载推进 OnStop 同步 Close，普通 owner 不参与排空）。
@@ -144,6 +186,9 @@ static void resource_close_releases_published_client_body() {
                                             << " msg=" << (uninstalled ? std::string{} : uninstalled.error().message));
     BOOST_CHECK(!h.value().IsValid());
     BOOST_CHECK(!h.value().IsBound());
+    const auto removed = app->GetRegistryStats();
+    check_inventory(removed.components);
+    BOOST_CHECK_EQUAL(removed.components.total, 0U);
 
     /**
      * 强引用仍保活同一 C++ 对象；关闭后命令返回 Closed（不放宽为任意错误）。

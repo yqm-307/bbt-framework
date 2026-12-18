@@ -5,6 +5,7 @@
 
 #include <bbt/coroutine/object/CoRuntimeOnly.hpp>
 #include <bbt/framework/RequestContext.hpp>
+#include <bbt/framework/Stats.hpp>
 
 namespace bbt::framework {
 
@@ -16,9 +17,12 @@ namespace bbt::framework {
 class RequestScope : public bbt::coroutine::CoRuntimeOnly {
 public:
     /**
-     * ctx 为 null 或没有受管协程时不登记。
+     * @brief 绑定当前协程；上下文为空或不在受管协程时不登记。
+     *
+     * @param ctx 由作用域共享持有的请求上下文。
      */
     explicit RequestScope(std::shared_ptr<const RequestContext> ctx);
+
     ~RequestScope();
     RequestScope(const RequestScope&) = delete;
     RequestScope& operator=(const RequestScope&) = delete;

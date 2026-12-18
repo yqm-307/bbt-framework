@@ -165,6 +165,18 @@ protected:
     friend class fw::detail::Registry;
 };
 
+class ThrowingCtorService final : public fw::CoService<> {
+public:
+    static constexpr std::string_view kServiceName = "throwing_ctor";
+    explicit ThrowingCtorService(fw::detail::ConstructKey k) : fw::CoService<>(k) {
+        throw std::runtime_error("service constructor failed");
+    }
+
+protected:
+    ~ThrowingCtorService() noexcept override = default;
+    friend class fw::detail::Registry;
+};
+
 /**
  * 第二个 Service 类型：与 EchoService 同绑定同一组件，验证两 subject
  * 独立 Unbind 互不影响。
@@ -885,6 +897,7 @@ CO_TEST_CASE(service_lifecycle_hooks) {
 
 CO_TEST_CASE(service_install_failed) {
     auto app = fw::CoApp::Create(MakeAppOptions());
+    const auto before = fw::GetEntityLifecycleStats(fw::ObjectKind::Service);
     auto r = bbt_co_await app->CoInstallService<FailInstallService>(
         fw::ServiceOptions{}.SetMaxInflight(1));
     BOOST_CHECK(!r);
@@ -894,8 +907,16 @@ CO_TEST_CASE(service_install_failed) {
                 fw::ObjectState::InstallFailed);
     BOOST_CHECK(h.value().Info().value().last_error.has_value());
     BOOST_CHECK(h.value().Info().value().last_error->phase == "install");
+    const auto failed = fw::GetEntityLifecycleStats(fw::ObjectKind::Service);
+    BOOST_CHECK_EQUAL(failed.created_total, before.created_total + 1);
+    BOOST_CHECK_EQUAL(failed.alive, before.alive + 1);
+    BOOST_CHECK_EQUAL(failed.destroyed_total, before.destroyed_total);
     BOOST_REQUIRE(bbt_co_await app->CoUninstallService<FailInstallService>());
     BOOST_CHECK(!h.value().IsValid());
+    const auto after = fw::GetEntityLifecycleStats(fw::ObjectKind::Service);
+    BOOST_CHECK_EQUAL(after.created_total, failed.created_total);
+    BOOST_CHECK_EQUAL(after.destroyed_total, before.destroyed_total + 1);
+    BOOST_CHECK_EQUAL(after.alive, before.alive);
 }
 
 CO_TEST_CASE(service_duplicate_install) {
@@ -905,6 +926,21 @@ CO_TEST_CASE(service_duplicate_install) {
     auto r = bbt_co_await app->CoInstallService<EchoService>(
         fw::ServiceOptions{}.SetMaxInflight(1));
     BOOST_CHECK(!r && r.error().code == ErrorCode::InvalidArgument);
+}
+
+CO_TEST_CASE(service_constructor_throw_does_not_change_entity_stats) {
+    auto app = fw::CoApp::Create(MakeAppOptions());
+    const auto before = fw::GetEntityLifecycleStats(fw::ObjectKind::Service);
+    const auto r = bbt_co_await app->CoInstallService<ThrowingCtorService>(
+        fw::ServiceOptions{}.SetMaxInflight(1));
+    BOOST_REQUIRE(!r);
+    BOOST_CHECK(r.error().code == ErrorCode::InternalError);
+    BOOST_CHECK(r.error().message.find("service constructor failed") != std::string::npos);
+    BOOST_CHECK(!app->FindService(ThrowingCtorService::kServiceName));
+    const auto after = fw::GetEntityLifecycleStats(fw::ObjectKind::Service);
+    BOOST_CHECK_EQUAL(after.created_total, before.created_total);
+    BOOST_CHECK_EQUAL(after.destroyed_total, before.destroyed_total);
+    BOOST_CHECK_EQUAL(after.alive, before.alive);
 }
 
 CO_TEST_CASE(actor_type_registration) {
@@ -2028,9 +2064,6 @@ CO_TEST_CASE(co_pause_consumes_lifecycle_budget_not_shutdown) {
     GateService::s_gate.reset();
 }
 
-namespace {
-} // namespace
-
 BOOST_AUTO_TEST_CASE(non_co_rejected_before_registry_or_hook_side_effects) {
     std::shared_ptr<fw::CoApp> app;
     BOOST_REQUIRE(RunInManagedCoroutine([&] {
@@ -2042,7 +2075,7 @@ BOOST_AUTO_TEST_CASE(non_co_rejected_before_registry_or_hook_side_effects) {
     }));
     const auto service = app->FindService("echo").value();
     const auto component = app->FindComponent<CounterComponent>("counter").value();
-    const auto before = bbt::coroutine::GetCoObjectStats("framework.CoService");
+    const auto before = fw::GetEntityLifecycleStats(fw::ObjectKind::Service);
     const auto reg = fw::RegistryForTest(*app);
     std::size_t objects;
     {
@@ -2086,64 +2119,80 @@ BOOST_AUTO_TEST_CASE(non_co_rejected_before_registry_or_hook_side_effects) {
         BOOST_CHECK_EQUAL(reg->CountObjectsLocked(), objects);
         BOOST_CHECK_EQUAL(reg->CountBindingsLocked(), 0U);
     }
-    BOOST_CHECK_EQUAL(bbt::coroutine::GetCoObjectStats("framework.CoService").created_total,
-                      before.created_total);
+    const auto after = fw::GetEntityLifecycleStats(fw::ObjectKind::Service);
+    BOOST_CHECK_EQUAL(after.created_total, before.created_total);
+    BOOST_CHECK_EQUAL(after.destroyed_total, before.destroyed_total);
     BOOST_REQUIRE(RunInManagedCoroutine([&] {
         BOOST_REQUIRE(bbt_co_await app->CoStop());
     }));
 }
 
+/**
+ * Create 在分配 App 或写入 Registry 前拒绝原生线程调用。
+ */
 BOOST_AUTO_TEST_CASE(non_co_factory_does_not_construct_app) {
-    /**
-     * CoApp 构造即 _CheckCoContext：native 域唯一入口 Create 在
-     * MakeCoObject 提交前抛 std::logic_error，无 Registry/统计副作用。
-     */
-    const auto before = bbt::coroutine::GetCoObjectStats("framework.CoApp");
+    const auto before = fw::GetEntityLifecycleStats(fw::ObjectKind::App);
     BOOST_CHECK_THROW((void)fw::CoApp::Create(MakeAppOptions(), "rejected"),
                       std::logic_error);
-    BOOST_CHECK_EQUAL(
-        bbt::coroutine::GetCoObjectStats("framework.CoApp").created_total,
-        before.created_total);
+    const auto after = fw::GetEntityLifecycleStats(fw::ObjectKind::App);
+    BOOST_CHECK_EQUAL(after.created_total, before.created_total);
+    BOOST_CHECK_EQUAL(after.destroyed_total, before.destroyed_total);
 }
 
-CO_TEST_CASE(manager_observation_does_not_own_app_and_stop_is_not_destruction) {
-    const auto before = bbt::coroutine::GetCoObjectStats("framework.CoApp");
+CO_TEST_CASE(entity_stats_distinguish_stop_from_destruction) {
+    const auto before = fw::GetEntityLifecycleStats(fw::ObjectKind::App);
+    const auto services_before = fw::GetEntityLifecycleStats(fw::ObjectKind::Service);
     auto app = fw::CoApp::Create(MakeAppOptions(), "observed");
     std::weak_ptr<fw::CoApp> weak = app;
-    const auto identity = app->GetObjectInfo();
-    BOOST_CHECK(identity.id != 0);
-    BOOST_REQUIRE(bbt::coroutine::GetCoObjectManager()->GetObjectInfo(identity.id));
+    BOOST_CHECK(app->GetObjectInfo().id != 0);
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoService>(
+        fw::ServiceOptions{}.SetMaxInflight(1)));
+    const auto service = app->FindService("echo");
+    BOOST_REQUIRE(service);
+    const auto services_installed = fw::GetEntityLifecycleStats(fw::ObjectKind::Service);
+    BOOST_CHECK_EQUAL(services_installed.created_total, services_before.created_total + 1);
+    BOOST_CHECK_EQUAL(services_installed.alive, services_before.alive + 1);
+    BOOST_CHECK_EQUAL(services_installed.peak_alive,
+                      std::max(services_before.peak_alive, services_installed.alive));
+
     BOOST_REQUIRE(bbt_co_await app->CoStart());
     BOOST_REQUIRE(bbt_co_await app->CoStop());
     BOOST_REQUIRE(bbt_co_await app->CoStop());
-    const auto stopped = bbt::coroutine::GetCoObjectStats("framework.CoApp");
+    BOOST_CHECK(!service.value().IsValid());
+    const auto services_stopped = fw::GetEntityLifecycleStats(fw::ObjectKind::Service);
+    BOOST_CHECK_EQUAL(services_stopped.created_total, services_installed.created_total);
+    BOOST_CHECK_EQUAL(services_stopped.destroyed_total, services_before.destroyed_total + 1);
+    BOOST_CHECK_EQUAL(services_stopped.alive, services_before.alive);
+    BOOST_CHECK_EQUAL(services_stopped.peak_alive, services_installed.peak_alive);
+    const auto stopped = fw::GetEntityLifecycleStats(fw::ObjectKind::App);
     BOOST_CHECK_EQUAL(stopped.alive, before.alive + 1);
+    BOOST_CHECK_EQUAL(stopped.peak_alive, std::max(before.peak_alive, stopped.alive));
     BOOST_CHECK_EQUAL(stopped.destroyed_total, before.destroyed_total);
     app.reset();
     BOOST_CHECK(weak.expired());
-    BOOST_CHECK(!bbt::coroutine::GetCoObjectManager()->GetObjectInfo(identity.id));
-    const auto after = bbt::coroutine::GetCoObjectStats("framework.CoApp");
+    const auto after = fw::GetEntityLifecycleStats(fw::ObjectKind::App);
     BOOST_CHECK_EQUAL(after.alive, before.alive);
     BOOST_CHECK_EQUAL(after.created_total, before.created_total + 1);
     BOOST_CHECK_EQUAL(after.destroyed_total, before.destroyed_total + 1);
 }
 
-CO_TEST_CASE(registry_rejection_releases_committed_object) {
+CO_TEST_CASE(registry_rejection_does_not_count_entity) {
     auto options = MakeAppOptions();
+
     /**
      * App self entry consumes the only slot.
      */
     options.SetLimits(1, 1, 1, 1);
     auto app = fw::CoApp::Create(options);
-    const auto before = bbt::coroutine::GetCoObjectStats("framework.CoComponent");
+    const auto before = fw::GetEntityLifecycleStats(fw::ObjectKind::Component);
     auto installed = bbt_co_await app->CoInstallComponent<CounterComponent>(
         "rejected", CounterComponent::Options{});
     BOOST_CHECK(!installed && installed.error().code == ErrorCode::Overloaded);
     BOOST_CHECK(!app->FindComponent<CounterComponent>("rejected"));
-    const auto after = bbt::coroutine::GetCoObjectStats("framework.CoComponent");
+    const auto after = fw::GetEntityLifecycleStats(fw::ObjectKind::Component);
     BOOST_CHECK_EQUAL(after.alive, before.alive);
-    BOOST_CHECK_EQUAL(after.created_total, before.created_total + 1);
-    BOOST_CHECK_EQUAL(after.destroyed_total, before.destroyed_total + 1);
+    BOOST_CHECK_EQUAL(after.created_total, before.created_total);
+    BOOST_CHECK_EQUAL(after.destroyed_total, before.destroyed_total);
     BOOST_REQUIRE(bbt_co_await app->CoStop());
 }
 

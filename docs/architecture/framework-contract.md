@@ -668,9 +668,20 @@ return app.Run();
 framework 经 `INetworkHost` 接缝编排网络收口；原生控制线程使用 infra 的公开关闭和回收契约。
 实现中不存在上述类型。
 
-### 12.5 目标设计中的对象命名（未实现）
+### 12.5 对象身份与寿命统计
 
-契约 §12 之前的讨论提出把对象类型改名为 `CoService<...>`、`CoComponent`、`CoActor`，并用
-`MakeCoObject<T>` 统一创建与观测计数。当前源码已使用 `CoService<...>` 与 `CoComponent`；`CoActor` 类型存在但
-实例创建未接线。`MakeCoObject` 已用于 `CoApp` 与组件创建（`host/CoApp.cc`），`framework.CoApp` /
-`framework.CoComponent` 为 CoObject 的 kind 标识。
+当前源码使用 `CoApp`、`CoService<...>`、`CoComponent` 与 `CoActor`（`CoActor` 类型存在，实例创建尚未接线）。`CoApp` 与 `detail::ObjectBase` 不再继承 `bbt::coroutine::CoObject` 或通过 `MakeCoObject<T>` 登记，也不维护全局对象表；它们保留 `CoRuntimeOnly` 域约束，仅经 `bbt::coroutine::CreateObjectInfo(...)` 生成轻量对象身份，并由框架本地按 `ObjectKind` 维护常开寿命计数（`GetEntityLifecycleStats`）。
+
+## 13. 常开基础统计契约（`bbt/framework/Stats.hpp`）
+
+基础统计常开、无全局对象表、不依赖可选诊断开关，全部只读快照均为 `noexcept` 且可从任意执行域（受管协程或原生线程）调用：
+
+| 入口 | 作用域与重置 | 单位与核心语义 |
+|---|---|---|
+| `GetEntityLifecycleStats(ObjectKind)` | 进程级单调累计，不重置 | 条目数（`created_total`/`destroyed_total`/`alive`/`peak_alive`）。完整构造并成功登记后计 `created_total`；构造抛异常或 Registry 拒绝不计入；`OnInstall` 失败或 `CoStop` 仍计存活，直到卸载并实际析构才计 `destroyed_total`。Actor 类型登记不计为实例。 |
+| `CoApp::GetRegistryStats()` | 单 `CoApp`/Registry 寿命，随实例创建清零 | `KindInventory` 五个互斥状态桶之和恒等于 `total`；同时报告 `active_bindings`/`retiring_bindings`、`active_borrows`、`active_exec_leases`、`hooks_in_flight`（含 `active_exec_leases`，不可重复相加）、观察者与回调在途数，以及借用/执行租约/失败记录的累计值。 |
+| `CoApp::GetDispatcherStats()` | 单 `CoApp` 寿命，跨重新发布与摘除服务统计 | 每个已接纳请求终态只计入 `completed_total` 或 `error_total` 之一；`cancelled_total` 与 `timed_out_total` 为 `error_total` 的互斥子集。`services[]` 只含当前发布的服务记录，报告分发在途、峰值与邮箱统计。未发布或明细分配失败时 `services` 为空，App 级统计仍可读（未发布时 `active == false`）。 |
+| `ActorMailbox::Stats()` | 单邮箱寿命，随邮箱创建清零 | 队列容量、当前等待 `queued`（不含 `executing`）、`peak_queued`、`draining`/`executing`/`closed`，以及入队、正常完成、异常失败与四类拒绝累计。 |
+| `GetRequestScopeStats()` | 进程级单调累计，不重置 | `active_coroutines`、`active_scopes`、`peak_active_scopes`（嵌套作用域分别计数）、`entered_total`、`exited_total` 与无效上下文/空上下文被忽略的 `ignored_invalid_total`。 |
+
+分发的 `executing`、`peak_executing` 和 `started_total` 分别统计正在执行 `method.invoke` 的请求数、执行峰值和实际进入次数。不同于 `inflight`，排队、拒绝执行及有序重放都不计入；ActorSerial 等待者超时或取消后，仍在运行的 handler 继续计入 `executing`，直至退出。旧发布或已摘除服务的执行和迟到请求终态仍更新 App 级统计，不计入新发布的服务记录。

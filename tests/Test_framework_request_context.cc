@@ -528,15 +528,27 @@ CO_TEST_CASE(expired_returns_timedout_before_any_io) {
  */
 CO_TEST_CASE(nested_request_scopes_survive_suspension) {
     BOOST_REQUIRE(co::IsInCoroutineContext());
+    const auto before = fw::GetRequestScopeStats();
     auto outer = MakeCtx("outer", Clock::now() + std::chrono::seconds{30});
     {
         fw::RequestScope scope_outer(outer);
+        const auto outer_stats = fw::GetRequestScopeStats();
+        BOOST_CHECK_EQUAL(outer_stats.active_coroutines, before.active_coroutines + 1);
+        BOOST_CHECK_EQUAL(outer_stats.active_scopes, before.active_scopes + 1);
+        BOOST_CHECK_EQUAL(outer_stats.entered_total, before.entered_total + 1);
         auto current = fw::CurrentRequestContext();
         BOOST_REQUIRE(current);
         BOOST_CHECK(current.value() == outer);
         {
             auto inner = MakeCtx("inner", Clock::now() + std::chrono::seconds{30});
             fw::RequestScope scope_inner(inner);
+            const auto nested = fw::GetRequestScopeStats();
+            BOOST_CHECK_EQUAL(nested.active_coroutines, outer_stats.active_coroutines);
+            BOOST_CHECK_EQUAL(nested.active_scopes, before.active_scopes + 2);
+            BOOST_CHECK_EQUAL(nested.peak_active_scopes,
+                              std::max(before.peak_active_scopes, nested.active_scopes));
+            BOOST_CHECK_EQUAL(nested.entered_total, before.entered_total + 2);
+            BOOST_CHECK_EQUAL(nested.exited_total, before.exited_total);
             auto shadowed = fw::CurrentRequestContext();
             BOOST_REQUIRE(shadowed);
             BOOST_CHECK(shadowed.value() == inner);
@@ -550,16 +562,31 @@ CO_TEST_CASE(nested_request_scopes_survive_suspension) {
         auto restored = fw::CurrentRequestContext();
         BOOST_REQUIRE(restored);
         BOOST_CHECK(restored.value() == outer);
+        const auto restored_stats = fw::GetRequestScopeStats();
+        BOOST_CHECK_EQUAL(restored_stats.active_scopes, outer_stats.active_scopes);
+        BOOST_CHECK_EQUAL(restored_stats.exited_total, before.exited_total + 1);
     }
+    const auto after = fw::GetRequestScopeStats();
+    BOOST_CHECK_EQUAL(after.active_coroutines, before.active_coroutines);
+    BOOST_CHECK_EQUAL(after.active_scopes, before.active_scopes);
+    BOOST_CHECK_EQUAL(after.entered_total, before.entered_total + 2);
+    BOOST_CHECK_EQUAL(after.exited_total, before.exited_total + 2);
     auto unbound = fw::CurrentRequestContext();
     BOOST_REQUIRE(!unbound);
     BOOST_CHECK(unbound.error().code == fw::ErrorCode::InvalidContext);
+
+    const fw::RequestScope null_scope(nullptr);
+    const auto ignored = fw::GetRequestScopeStats();
+    BOOST_CHECK_EQUAL(ignored.ignored_invalid_total, after.ignored_invalid_total + 1);
+    BOOST_CHECK_EQUAL(ignored.active_scopes, after.active_scopes);
+    BOOST_CHECK_EQUAL(ignored.entered_total, after.entered_total);
 }
 
 /**
  * 故意在原生线程构造 RequestScope，验证不存在按线程登记的回退路径。
  */
 BOOST_AUTO_TEST_CASE(native_thread_scope_does_not_bind_request_context) {
+    const auto before = fw::GetRequestScopeStats();
     bool rejected_without_scope = false;
     bool rejected_with_scope = false;
     std::thread native([&] {
@@ -572,6 +599,11 @@ BOOST_AUTO_TEST_CASE(native_thread_scope_does_not_bind_request_context) {
     native.join();
     BOOST_CHECK(rejected_without_scope);
     BOOST_CHECK(rejected_with_scope);
+    const auto after = fw::GetRequestScopeStats();
+    BOOST_CHECK_EQUAL(after.ignored_invalid_total, before.ignored_invalid_total + 1);
+    BOOST_CHECK_EQUAL(after.active_coroutines, before.active_coroutines);
+    BOOST_CHECK_EQUAL(after.entered_total, before.entered_total);
+    BOOST_CHECK_EQUAL(after.exited_total, before.exited_total);
 }
 
 /**

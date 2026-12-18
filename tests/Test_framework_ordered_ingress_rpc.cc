@@ -422,15 +422,32 @@ BOOST_AUTO_TEST_CASE(ordered_ingress_loopback_replays_and_rejects_conflicts) {
     BOOST_CHECK_EQUAL(no_stamp.error().domain_code, "OrderedStampRequired");
     BOOST_CHECK_EQUAL(hits.load(), 0);
 
+    const auto dispatch_before = fixture.App()->GetDispatcherStats();
+    const auto leases_before = fixture.App()->GetRegistryStats();
     const auto first = MakeEnvelope("ordered-1", "acct-1", 10, 1);
     auto accepted = fixture.Call(first);
     BOOST_REQUIRE(accepted);
     BOOST_CHECK_EQUAL(hits.load(), 1);
 
+    /* 邮箱先通知回复，再归还执行租约；等待租约收口后再取重放基线。 */
+    const auto until = Clock::now() + std::chrono::seconds{10};
+    while (fixture.App()->GetRegistryStats().active_exec_leases != 0 && Clock::now() < until)
+        std::this_thread::yield();
+    const auto executed_leases = fixture.App()->GetRegistryStats();
+    const auto executed = fixture.App()->GetDispatcherStats();
+    BOOST_REQUIRE_EQUAL(executed_leases.active_exec_leases, 0u);
+    BOOST_CHECK_EQUAL(executed_leases.exec_leases_acquired_total, leases_before.exec_leases_acquired_total + 1);
+    BOOST_CHECK_EQUAL(executed.started_total, dispatch_before.started_total + 1);
+    BOOST_CHECK_EQUAL(executed.ordered_replayed_total, dispatch_before.ordered_replayed_total);
+
     auto replay = fixture.Call(first);
     BOOST_REQUIRE(replay);
     BOOST_CHECK(replay.value().Payload() == accepted.value().Payload());
     BOOST_CHECK_EQUAL(hits.load(), 1);
+    const auto replayed = fixture.App()->GetDispatcherStats();
+    BOOST_CHECK_EQUAL(replayed.ordered_replayed_total, executed.ordered_replayed_total + 1);
+    BOOST_CHECK_EQUAL(replayed.started_total, executed.started_total);
+    BOOST_CHECK_EQUAL(fixture.App()->GetRegistryStats().exec_leases_acquired_total, executed_leases.exec_leases_acquired_total);
 
     auto conflict = fixture.Call(
         MakeEnvelope("ordered-1", "acct-1", 11, 1));

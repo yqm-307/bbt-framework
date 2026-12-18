@@ -72,7 +72,10 @@ result<void> CoApp::_StartNetworkPhase(bbt::coroutine::Deadline deadline) {
         std::lock_guard<std::mutex> lk(m_net_mtx);
         for (const auto& [name, description] : m_service_descriptions) {
             const auto& ordered = description->options.OrderedIngress();
-            // 首次装配才安装流授权。后续发布共享已有入口及其流状态。
+
+            /**
+             * 首次装配才安装流授权。后续发布共享已有入口及其流状态。
+             */
             if (ordered.enabled && !description->ordered_ingress) {
                 auto ingress = OrderedIngress::Create(OrderedIngressConfig{
                     name, ordered.max_ordered_streams, ordered.max_cached_results,
@@ -87,6 +90,7 @@ result<void> CoApp::_StartNetworkPhase(bbt::coroutine::Deadline deadline) {
                 }
                 description->ordered_ingress = std::move(ingress.value());
             }
+
             /**
              * 实例与 id 同在 Registry 锁内取得。每次发布单独绑定实例和租约，
              * 已持有旧记录的派发继续使用原绑定。
@@ -105,8 +109,9 @@ result<void> CoApp::_StartNetworkPhase(bbt::coroutine::Deadline deadline) {
                                        description,
                                        {svc,
                                         [reg, service_id] { return reg->AcquireDispatchLease(service_id); },
-                                        [reg, service_id] { reg->NoteHookSettled(service_id); }}});
+                                        [reg, service_id] { reg->ReleaseDispatchLease(service_id); }}});
         }
+
         /**
          * 授权已由各服务的有序入口持有，清掉启动前暂存。
          */
@@ -117,7 +122,7 @@ result<void> CoApp::_StartNetworkPhase(bbt::coroutine::Deadline deadline) {
      * Publish 最后开放接纳：宿主 Start 之前 dispatcher 已可分发
      * （测试缝入站路径在宿主外驱动），真实入站在宿主 Start 后到达。
      */
-    m_runtime->Publish(std::make_shared<InboundDispatcher>(std::move(dispatch)));
+    m_runtime->Publish(std::make_shared<InboundDispatcher>(std::move(dispatch), m_dispatcher_totals));
 
     auto r = _RunNetworkTask(NetworkTask::Start, deadline, "start: network host create/start wait did not complete");
     if (!r) {
@@ -176,4 +181,4 @@ std::string CoApp::BoundEndpoint() const {
                           : std::string{};
 }
 
-} // namespace bbt::framework
+}

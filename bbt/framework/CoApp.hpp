@@ -19,12 +19,13 @@
 #include <vector>
 
 #include <bbt/coroutine/syntax/Async.hpp>
-#include <bbt/coroutine/object/CoObject.hpp>
+#include <bbt/coroutine/object/interface/ICoObject.hpp>
 #include <bbt/coroutine/object/CoRuntimeOnly.hpp>
 
 #include <bbt/framework/Address.hpp>
 #include <bbt/framework/Object.hpp>
 #include <bbt/framework/Result.hpp>
+#include <bbt/framework/Stats.hpp>
 #include <bbt/framework/CoService.hpp>
 #include <bbt/framework/internal/InboundDispatcher.hpp>
 #include <bbt/framework/internal/MethodTable.hpp>
@@ -48,8 +49,7 @@ result<bbt::infra::rpc::Response> DispatchInboundForTest(
 /**
  * Registry 拥有业务对象；App self entry 与观察索引均不反向保活 App。
  */
-class CoApp : public bbt::coroutine::CoObject,
-              public bbt::coroutine::CoRuntimeOnly {
+class CoApp : public bbt::coroutine::CoRuntimeOnly {
     /**
      * 测试缝构造与测试侧入站分发观察口（internal/CoAppSeam.hpp）。
      */
@@ -60,8 +60,7 @@ class CoApp : public bbt::coroutine::CoObject,
 
 public:
     /**
-     * @brief 唯一创建入口：经 coroutine MakeCoObject 接管真实 creator 与
-     *        created/destroyed 统计，返回强引用 owner。
+     * @brief 创建并登记 App，返回强引用 owner；完整构造成功后才计入寿命统计。
      * @pre 必须在受管协程上下文调用（CoRuntimeOnly 强约束，构造期即检查）。
      * @param options 装配选项；AppOptions::Validate 在 Start 时强制校验。
      * @param name 观测名（CoObjectInfo.name；默认 "app"）。
@@ -77,6 +76,13 @@ public:
 
     CoApp(const CoApp&) = delete;
     CoApp& operator=(const CoApp&) = delete;
+
+    /**
+     * @brief 返回对象寿命内不变的 coroutine 身份。
+     *
+     * @return 随 App 存活的非拥有引用。
+     */
+    const bbt::coroutine::CoObjectInfo& GetObjectInfo() const noexcept { return m_object_info; }
 
     /**
      * @brief 安装受管组件（App/Service/Actor scope）。
@@ -337,6 +343,20 @@ public:
     std::vector<LifecycleFailure> LifecycleFailures() const;
 
     /**
+     * @brief 从任意执行域读取 Registry 存量与累计计数。
+     *
+     * @return 不持有业务对象的值快照。
+     */
+    RegistryStats GetRegistryStats() const noexcept;
+
+    /**
+     * @brief 从任意执行域读取入站分发快照。
+     *
+     * @return App 累计值与当前发布的服务明细，未发布时 active 为 false。
+     */
+    DispatcherStats GetDispatcherStats() const noexcept;
+
+    /**
      * @brief 兼容既有测试。新测试使用 internal/CoAppSeam.hpp。
      */
     std::shared_ptr<detail::Registry> RegistryForTest() const {
@@ -347,15 +367,11 @@ private:
     /**
      * @brief 受控构造：仅 Create 工厂可调用（private + friend 自身静态成员）。
      */
-    explicit CoApp(AppOptions options);
+    CoApp(AppOptions options, std::string name);
     /**
      * 测试缝构造：显式注入宿主与出站发送；仅 MakeCoAppForTest 可达。
      */
     CoApp(AppOptions options, struct CoAppSeam seam);
-    /**
-     * @brief shared_ptr 本体的删除同样只经 Create 返回的 owner（不开放 new/delete）。
-     */
-    friend struct std::default_delete<CoApp>;
 
     /**
      * Service/Component 共用执行体，仅在 App.cc 实例化；hook 成员指针保留类型。
@@ -557,6 +573,7 @@ private:
                                const ObjectId& target_id) const;
 
     const AppOptions m_options;
+    const bbt::coroutine::CoObjectInfo m_object_info;
     std::shared_ptr<detail::Registry> m_registry;
     std::atomic<AppState> m_state{AppState::Created};
 
@@ -578,6 +595,10 @@ private:
      */
     bool m_seam_host{false};
     std::shared_ptr<AppRuntimeState> m_runtime;
+
+    /* 跨分发表发布共享；旧分发可在摘表后继续记账。 */
+    const std::shared_ptr<InboundDispatcher::Totals> m_dispatcher_totals{std::make_shared<InboundDispatcher::Totals>()};
+
     /**
      * 安装簿持有描述直到服务移除。安装写选项和方法表，第一次网络装配
      * 在 m_net_mtx 下挂上已授权的有序入口，各次发布只读共享该描述。
@@ -605,6 +626,6 @@ private:
         std::make_shared<std::atomic<std::uint64_t>>(0);
 };
 
-} // namespace bbt::framework
+}
 
 #include <bbt/framework/__TCoApp.hpp>

@@ -42,6 +42,7 @@
 #include <bbt/framework/Address.hpp>
 #include <bbt/framework/Object.hpp>
 #include <bbt/framework/Result.hpp>
+#include <bbt/framework/Stats.hpp>
 
 namespace bbt::framework {
 
@@ -116,9 +117,7 @@ struct RegistryEntry {
     std::vector<Binding> bindings;
     std::size_t component_borrows = 0;
 
-    /**
-     * Actor 实例在邮箱层的执行租约计数，供收尾状态统计。
-     */
+    /* 入站执行租约是 hooks_in_flight 的子集，共用收口门。 */
     std::size_t exec_leases = 0;
 
     /**
@@ -412,6 +411,7 @@ public:
             e.hook_settled_waiter = bbt::coroutine::sync::CoWaiter::Create();
         return e.hook_settled_waiter;
     }
+
     /**
      * hook 协程结束时由任务体归还：--hooks_in_flight 并唤醒等待者。
      */
@@ -419,12 +419,18 @@ public:
     void AcquireBindingCallbackLocked(RegistryEntry& subject, std::uint64_t coroutine_id);
     void ReleaseBindingCallback(const ObjectId& id, std::uint64_t coroutine_id) noexcept;
     bool InBindingCallback(std::uint64_t coroutine_id);
+
     /**
      * 入站分发执行租约：与生命周期 hook 共用 hooks_in_flight 计数与
      * 收口等待（对象销毁路径经「等前序 hook 归零」自动覆盖在途分发）。
      * 条目不存在或 gate 已封（销毁中）→ false，调用方按 Closed 拒绝。
      */
     bool AcquireDispatchLease(const ObjectId& id);
+
+    /**
+     * 归还成功取得的分发租约，同时释放共用的在途责任。
+     */
+    void ReleaseDispatchLease(const ObjectId& id) noexcept;
 
     /**
      * 以当前执行协程判定是否正在执行入站业务；非协程上下文恒 false。
@@ -485,6 +491,7 @@ public:
     std::vector<CleanupInfo> PendingCleanup() const;
     void RecordFailure(LifecycleFailure f);
     std::vector<LifecycleFailure> Failures() const;
+    RegistryStats Stats() const noexcept;
 
     /**
      * ---- 子类使用的工具 ----
@@ -537,6 +544,8 @@ private:
     void _RegisterInboundExecution(std::uint64_t coroutine_id);
     void _UnregisterInboundExecution(std::uint64_t coroutine_id) noexcept;
     bool _IsInboundExecution(std::uint64_t coroutine_id) const noexcept;
+    void _NoteExecutionSettled(const ObjectId& id, bool stop_completed,
+                               bool dispatch_lease) noexcept;
     /**
      * observer lease 排空等待（双域）：协程内挂起在 m_observer_waiters
      * 上的 CoWaiter，native 线程走 m_cv；谓词每次均在 m_mtx 内复查。
@@ -576,9 +585,11 @@ private:
      * bounded ring
      */
     std::deque<LifecycleFailure> m_failures;
-    std::size_t m_failures_dropped = 0;
+    RegistryStats m_cumulative_stats;
 
     friend struct BindingLease;
+    friend result<std::pair<std::shared_ptr<void>, CoComponent*>> BorrowImpl(
+        const ObjectHandle&, std::uint64_t);
 };
 
 /**
