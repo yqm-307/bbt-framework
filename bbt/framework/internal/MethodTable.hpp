@@ -15,9 +15,9 @@
 #include <utility>
 #include <vector>
 
-#include <bbt/infra/Codec.hpp>
+#include <bbt/infra/common/Codec.hpp>
 
-#include <bbt/infra/rpc/codec/PositionalCodec.hpp>
+#include <bbt/infra/common/PositionalCodec.hpp>
 
 #include <bbt/framework/ExecutionPolicy.hpp>
 #include <bbt/framework/CoRpc.hpp>

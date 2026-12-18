@@ -97,7 +97,7 @@
 #include <bbt/infra/http/Client.hpp>
 #include <bbt/infra/http/Server.hpp>
 #include <bbt/framework/internal/InfraHttpHost.hpp>
-#include <bbt/infra/NetworkTypes.hpp>
+#include <bbt/infra/common/NetworkTypes.hpp>
 #include <bbt/infra/rpc/Request.hpp>
 #include <bbt/infra/rpc/Response.hpp>
 

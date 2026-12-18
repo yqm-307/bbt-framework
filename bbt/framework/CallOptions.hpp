@@ -10,7 +10,7 @@
 #include <string>
 #include <utility>
 
-#include <bbt/infra/ICoObject.hpp>
+#include <bbt/infra/common/CoWait.hpp>
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/framework/OrderedTypes.hpp>
 

@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <utility>
 
-#include <bbt/infra/mongo/MongoTypes.hpp>
+#include <bbt/infra/mongo/Types.hpp>
 
 #include <bbt/framework/Result.hpp>
 

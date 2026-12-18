@@ -20,7 +20,7 @@
 
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 
-#include <bbt/infra/NetworkTypes.hpp>
+#include <bbt/infra/common/NetworkTypes.hpp>
 
 #include <bbt/framework/Address.hpp>
 #include <bbt/framework/AppOptions.hpp>

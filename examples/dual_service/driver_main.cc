@@ -50,7 +50,7 @@
 
 #include <bbt/infra/net/Engine.hpp>
 #include <bbt/infra/net/TcpClient.hpp>
-#include <bbt/infra/rpc/CoRpcClient.hpp>
+#include <bbt/infra/rpc/Client.hpp>
 #include <bbt/infra/rpc/Options.hpp>
 #include <bbt/infra/rpc/Request.hpp>
 #include <bbt/infra/rpc/Response.hpp>

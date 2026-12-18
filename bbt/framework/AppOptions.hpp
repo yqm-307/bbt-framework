@@ -9,7 +9,7 @@
 #include <utility>
 #include <vector>
 
-#include <bbt/infra/NetworkTypes.hpp>
+#include <bbt/infra/common/NetworkTypes.hpp>
 
 #include <bbt/framework/DynamicRouteTable.hpp>
 #include <bbt/framework/Result.hpp>

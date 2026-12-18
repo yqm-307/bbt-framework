@@ -29,7 +29,7 @@
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 
-#include <bbt/infra/NetworkTypes.hpp>
+#include <bbt/infra/common/NetworkTypes.hpp>
 
 /**
  * 框架资源管理 Mongo 客户端和集合；公开头不泄漏 mongocxx/bsoncxx。

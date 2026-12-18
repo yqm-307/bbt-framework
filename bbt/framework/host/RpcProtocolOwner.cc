@@ -6,8 +6,8 @@
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/infra/net/TcpClient.hpp>
 #include <bbt/infra/net/TcpServer.hpp>
-#include <bbt/infra/rpc/CoRpcClient.hpp>
-#include <bbt/infra/rpc/CoRpcServer.hpp>
+#include <bbt/infra/rpc/Client.hpp>
+#include <bbt/infra/rpc/Server.hpp>
 
 namespace bbt::framework {
 namespace {

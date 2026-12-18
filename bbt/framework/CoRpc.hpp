@@ -14,7 +14,7 @@
 #include <vector>
 
 #include <bbt/framework/Result.hpp>
-#include <bbt/infra/rpc/codec/PositionalCodec.hpp>
+#include <bbt/infra/common/PositionalCodec.hpp>
 
 namespace bbt::framework {
 
