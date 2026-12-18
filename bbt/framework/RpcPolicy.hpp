@@ -18,7 +18,7 @@ namespace bbt::framework {
 struct RpcCallView {
     const std::string& target;
     const bbt::infra::rpc::Request& request;
-    bbt::coroutine::Deadline deadline;
+    bbt::co::Deadline deadline;
 };
 
 /**
@@ -36,7 +36,7 @@ struct RpcPolicyDecision {
      * 仅当 kind==Allow 且已设置时生效；框架取 min(原期限, 本值)，绝不放大。
      * 收紧值 ≤ now → 框架在发起任何 I/O 之前按 TimedOut 拒绝。
      */
-    std::optional<bbt::coroutine::Deadline> tightened_deadline;
+    std::optional<bbt::co::Deadline> tightened_deadline;
 
     /**
      * kind==Reject 时回给调用方的稳定错误（经框架错误边界上报）。

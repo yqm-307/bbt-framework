@@ -23,7 +23,7 @@ HTTP/RPC 开关。这里是唯一可复制的配置入口；
 [`component_services/README.md`](component_services/README.md) 链接回此处。
 
 先准备可读的 infra 源码树、一个干净的 coroutine Git checkout（必须是完整
-`.git` 检出，HEAD 精确为 `b0ba3e0239c06bf91a874f988187c7e2f56bf13d`，不能用
+`.git` 检出，HEAD 精确为 `a3b2b8dab5efe3419a275982f3db103431f13d96`，不能用
 `git archive` 导出的无 `.git` 目录）和 protobuf 3.21.12 前缀。然后在仓库根目录
 显式设置路径并核验 coroutine pin：
 
@@ -32,7 +32,7 @@ export INFRA="$PWD/build/deps/infra"
 export CO="$PWD/build/local/coroutine-src"
 export PROTOBUF_PREFIX="<protobuf-3.21.12 prefix 的绝对路径>"
 test -d "$INFRA" && test -d "$CO" && test -d "$PROTOBUF_PREFIX"
-test "$(git -C "$CO" rev-parse HEAD)" = b0ba3e0239c06bf91a874f988187c7e2f56bf13d
+test "$(git -C "$CO" rev-parse HEAD)" = a3b2b8dab5efe3419a275982f3db103431f13d96
 
 flock /tmp/bbt-build.lock cmake -S . -B build/local -G Ninja \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \

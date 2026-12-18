@@ -121,7 +121,7 @@ EntityLifecycleStats GetEntityLifecycleStats(ObjectKind kind) noexcept {
 }
 
 std::shared_ptr<CoApp> CoApp::Create(AppOptions options, std::string name) {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     auto armed = std::make_shared<std::atomic<bool>>(false);
     auto app = MakeEntityOwner<ObjectKind::App>(
         new CoApp(std::move(options), std::move(name)), std::default_delete<CoApp>{}, armed);
@@ -148,7 +148,7 @@ std::shared_ptr<detail::Registry> MakeRegistry(const AppOptions& options) {
 
 CoApp::CoApp(AppOptions options, std::string name)
     : m_options(std::move(options)),
-      m_object_info(bbt::coroutine::CreateObjectInfo("framework.CoApp", std::move(name)))
+      m_object_info(bbt::co::CreateObjectInfo("framework.CoApp", std::move(name)))
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
       ,
       m_diag_flag(0)
@@ -184,7 +184,7 @@ CoApp::CoApp(AppOptions options, std::string name)
 
 CoApp::CoApp(AppOptions options, struct CoAppSeam seam)
     : m_options(std::move(options)),
-      m_object_info(bbt::coroutine::CreateObjectInfo("framework.CoApp", "app"))
+      m_object_info(bbt::co::CreateObjectInfo("framework.CoApp", "app"))
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
       ,
       m_diag_flag(0)
@@ -209,7 +209,7 @@ CoApp::CoApp(AppOptions options, struct CoAppSeam seam)
 }
 
 std::shared_ptr<CoApp> MakeCoAppForTest(AppOptions options, CoAppSeam seam) {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     auto armed = std::make_shared<std::atomic<bool>>(false);
     auto app = MakeEntityOwner<ObjectKind::App>(
         new CoApp(std::move(options), std::move(seam)), std::default_delete<CoApp>{}, armed);
@@ -317,7 +317,7 @@ std::vector<LifecycleFailure> CoApp::LifecycleFailures() const {
 }
 
 result<void> CoApp::_CheckCoContext() const {
-    const auto co = bbt::coroutine::GetLocalCoroutineId();
+    const auto co = bbt::co::GetLocalCoroutineId();
     if (co == 0)
         return result<void>::err(MakeError(ErrorCode::InvalidContext,
                                            "lifecycle: Co* entry points require a managed coroutine context"));
@@ -340,8 +340,8 @@ struct Completion {
     std::mutex mtx;
     bool done = false;
     result<void> rc = result<void>::ok();
-    bbt::coroutine::sync::CoWaiter::SPtr waiter =
-        bbt::coroutine::sync::CoWaiter::Create();
+    bbt::co::sync::CoWaiter::SPtr waiter =
+        bbt::co::sync::CoWaiter::Create();
 
     /**
      * 发布终态：仅发布方调用一次；锁内写结果，锁外唤醒等待协程。
@@ -418,10 +418,10 @@ private:
  * 已完成的直接自唤醒（PENDING 早到路径），关闭「先完成丢失 Notify」
  * 竞态；deadline 到期只结束本次等待。
  */
-bbt::coroutine::WaitStatus AwaitCompletion(
+bbt::co::WaitStatus AwaitCompletion(
     const std::shared_ptr<Completion>& c,
-    bbt::coroutine::Deadline deadline) {
-    bbt::coroutine::WaitOptions wo;
+    bbt::co::Deadline deadline) {
+    bbt::co::WaitOptions wo;
     wo.deadline = deadline;
     return c->waiter->WaitWithCallback(wo, [c] {
         std::lock_guard<std::mutex> lk(c->mtx);
@@ -437,8 +437,8 @@ bbt::coroutine::WaitStatus AwaitCompletion(
  * 真实终态）；Cancelled/InvalidContext/RuntimeUnavailable 如实透出。
  */
 result<void> FinishCoHookWait(const std::shared_ptr<Completion>& slot,
-                              bbt::coroutine::WaitStatus ws) {
-    using WS = bbt::coroutine::WaitStatus;
+                              bbt::co::WaitStatus ws) {
+    using WS = bbt::co::WaitStatus;
     switch (ws) {
     case WS::Completed:
         return slot->Take();
@@ -470,11 +470,11 @@ result<void> FinishCoHookWait(const std::shared_ptr<Completion>& slot,
  */
 result<void> WaitHooksSettledCo(
     const std::shared_ptr<detail::Registry>& reg, const ObjectId& id,
-    bbt::coroutine::Deadline deadline) {
-    using WS = bbt::coroutine::WaitStatus;
+    bbt::co::Deadline deadline) {
+    using WS = bbt::co::WaitStatus;
     WS ws;
     do {
-        std::shared_ptr<bbt::coroutine::sync::CoWaiter> w;
+        std::shared_ptr<bbt::co::sync::CoWaiter> w;
         {
             std::unique_lock<std::mutex> lk(reg->Mutex());
             auto* e = reg->FindEntryLocked(id);
@@ -482,7 +482,7 @@ result<void> WaitHooksSettledCo(
                 return result<void>::ok();
             w = reg->HookSettledWaiterLocked(*e);
         }
-        bbt::coroutine::WaitOptions wo;
+        bbt::co::WaitOptions wo;
         wo.deadline = deadline;
         /**
          * on_registered 复查：若在「取 waiter → 登记等待」窗口内前序 hook
@@ -842,7 +842,7 @@ result<void> CoApp::_StopImpl(const LifecycleOptions& life) {
 }
 
 void CoApp::RequestShutdown() noexcept {
-    std::shared_ptr<bbt::coroutine::sync::CoWaiter> waiter;
+    std::shared_ptr<bbt::co::sync::CoWaiter> waiter;
     {
         std::lock_guard<std::mutex> lk(m_run_mtx);
         m_shutdown_req.store(true, std::memory_order_release);
@@ -853,10 +853,10 @@ void CoApp::RequestShutdown() noexcept {
 }
 
 bbt_co_async result<void> CoApp::CoWaitShutdownRequest(
-    const bbt::coroutine::WaitOptions& wait) {
+    const bbt::co::WaitOptions& wait) {
     if (auto ctx = _CheckCoContext(); !ctx)
         return ctx;
-    auto waiter = bbt::coroutine::sync::CoWaiter::Create();
+    auto waiter = bbt::co::sync::CoWaiter::Create();
     {
         std::lock_guard<std::mutex> lk(m_run_mtx);
         if (m_shutdown_waiter)
@@ -875,11 +875,11 @@ bbt_co_async result<void> CoApp::CoWaitShutdownRequest(
         std::lock_guard<std::mutex> lk(m_run_mtx);
         m_shutdown_waiter.reset();
     }
-    if (status == bbt::coroutine::WaitStatus::Completed)
+    if (status == bbt::co::WaitStatus::Completed)
         return result<void>::ok();
-    if (status == bbt::coroutine::WaitStatus::TimedOut)
+    if (status == bbt::co::WaitStatus::TimedOut)
         return result<void>::err(MakeError(ErrorCode::TimedOut, "shutdown request timed out"));
-    if (status == bbt::coroutine::WaitStatus::Cancelled)
+    if (status == bbt::co::WaitStatus::Cancelled)
         return result<void>::err(MakeError(ErrorCode::Cancelled, "shutdown request cancelled"));
     return result<void>::err(MakeError(ErrorCode::RuntimeUnavailable,
                                        "shutdown request wait unavailable"));
@@ -943,7 +943,7 @@ bool ServiceOwnerReady(detail::Registry& registry, const ObjectId& id,
 } // namespace
 
 void CoApp::_RollbackStart(const std::vector<ObjectId>& started,
-                           bbt::coroutine::Deadline deadline) noexcept {
+                           bbt::co::Deadline deadline) noexcept {
     try {
         {
             // 与绑定发布共锁：Close 或业务 hook 运行前就封住新绑定。
@@ -1010,7 +1010,7 @@ void CoApp::_RollbackStart(const std::vector<ObjectId>& started,
     }
 }
 
-void CoApp::_StopAll(bbt::coroutine::Deadline deadline) {
+void CoApp::_StopAll(bbt::co::Deadline deadline) {
     // 同一快照贯穿 scoped/App 两段；scoped 失败也能保留其共享依赖。
     detail::Registry::ComponentDependencies deps;
     std::vector<ObjectId> svcs, actors, scoped, app_scope;
@@ -1089,7 +1089,7 @@ void CoApp::_AbortDestroy(const ObjectId& id, const char* operation,
 template <class T, class Abort>
 result<void> CoApp::_EnsureHookSettled(
     const ObjectId& id, result<void> (T::*hook)(),
-    const char* op_name, bbt::coroutine::Deadline deadline,
+    const char* op_name, bbt::co::Deadline deadline,
     Abort&& abort) {
     {
         auto r = _RunHookCo(id, hook, "stop", deadline, true);
@@ -1163,7 +1163,7 @@ void CoApp::_NotifyBindingChanged(ObjectKind kind, void* subj,
 }
 
 result<void> CoApp::_DestroyService(const ObjectId& id,
-                                    bbt::coroutine::Deadline deadline,
+                                    bbt::co::Deadline deadline,
                                     bool uninstall) {
     const char* operation = uninstall ? "uninstall" : "stop";
     const auto incomplete = uninstall ? ObjectState::UninstallIncomplete : ObjectState::StopIncomplete;
@@ -1237,7 +1237,7 @@ result<void> CoApp::_FinishService(const ObjectId& id, const char* operation,
     return result<void>::ok();
 }
 
-void CoApp::_DestroyActor(const ObjectId& id, bbt::coroutine::Deadline deadline) {
+void CoApp::_DestroyActor(const ObjectId& id, bbt::co::Deadline deadline) {
     {
         std::lock_guard<std::mutex> lk(m_registry->Mutex());
         auto* entry = m_registry->FindEntryLocked(id);
@@ -1259,7 +1259,7 @@ void CoApp::_DestroyActor(const ObjectId& id, bbt::coroutine::Deadline deadline)
 }
 
 result<void> CoApp::_DestroyComponent(const ObjectId& id,
-                                      bbt::coroutine::Deadline deadline) {
+                                      bbt::co::Deadline deadline) {
     bool acquired = false;
     auto release = boost::scope::make_scope_fail([&] {
         if (acquired)
@@ -1332,7 +1332,7 @@ result<void> CoApp::_DestroyComponent(const ObjectId& id,
 template <class T>
 result<void> CoApp::_RunHookCo(
     const ObjectId& id, result<void> (T::*hook)(),
-    const char* phase, bbt::coroutine::Deadline deadline, bool remember_stop) {
+    const char* phase, bbt::co::Deadline deadline, bool remember_stop) {
     T* object = nullptr;
     std::shared_ptr<void> owner;
     auto slot = std::make_shared<Completion>();
@@ -1375,7 +1375,7 @@ result<void> CoApp::_RunHookCo(
     auto reg = m_registry;
     auto hook_co = m_hook_co;
     auto task = [object, hook, slot, reg, id, hook_co, owner, remember_stop]() {
-        hook_co->store(bbt::coroutine::GetLocalCoroutineId(),
+        hook_co->store(bbt::co::GetLocalCoroutineId(),
                        std::memory_order_release);
         auto r = RunHookCaught([&] { return (object->*hook)(); });
         hook_co->store(0, std::memory_order_release);
@@ -1618,7 +1618,7 @@ result<void> CoApp::_InstallComponentImpl(
         armed = std::make_shared<std::atomic<bool>>(false);
         auto component = MakeEntityOwner<ObjectKind::Component>(
             make(detail::ConstructKey{}), std::move(destroy), armed);
-        component->m_object_info = bbt::coroutine::CreateObjectInfo("framework.CoComponent", name);
+        component->m_object_info = bbt::co::CreateObjectInfo("framework.CoComponent", name);
         obj = std::move(component);
     } catch (const std::exception& e) {
         return result<void>::err(MakeError(ErrorCode::InternalError,
@@ -1814,7 +1814,7 @@ result<void> CoApp::_InstallServiceImpl(
         armed = std::make_shared<std::atomic<bool>>(false);
         auto service = MakeEntityOwner<ObjectKind::Service>(
             make(detail::ConstructKey{}), std::move(destroy), armed);
-        service->m_object_info = bbt::coroutine::CreateObjectInfo("framework.CoService", service_name);
+        service->m_object_info = bbt::co::CreateObjectInfo("framework.CoService", service_name);
         obj = std::move(service);
     } catch (const std::exception& e) {
         return result<void>::err(MakeError(ErrorCode::InternalError,
@@ -2080,7 +2080,7 @@ result<detail::ComponentBindingSnapshot> CoApp::_BindComponentImpl(
     detail::ComponentBindingSnapshot snapshot;
     BindingEvent bound;
     std::optional<BindingEvent> removed;
-    const auto co = bbt::coroutine::GetLocalCoroutineId();
+    const auto co = bbt::co::GetLocalCoroutineId();
     std::shared_ptr<void> subject_owner;
     ObjectKind subject_kind;
     auto release = boost::scope::make_scope_exit([&] {
@@ -2165,7 +2165,7 @@ result<void> CoApp::_UnbindComponentImpl(
         return r;
 
     BindingEvent removed;
-    const auto co = bbt::coroutine::GetLocalCoroutineId();
+    const auto co = bbt::co::GetLocalCoroutineId();
     std::shared_ptr<void> subject_owner;
     ObjectKind subject_kind;
     auto release = boost::scope::make_scope_exit([&] {
@@ -2250,7 +2250,7 @@ bbt_co_async result<void> CoApp::CoUnbindObject(const ObjectHandle& subject,
                                        "UnbindObject: non-owning relationship edges are not supported"));
 }
 
-bool CoApp::_CloseNetwork(bbt::coroutine::Deadline deadline) {
+bool CoApp::_CloseNetwork(bbt::co::Deadline deadline) {
     if (!m_network_host)
         return true;
     if (std::chrono::steady_clock::now() >= deadline && !m_network_host->CloseReason())
@@ -2267,7 +2267,7 @@ bool CoApp::_CloseNetwork(bbt::coroutine::Deadline deadline) {
 }
 
 result<void> CoApp::_RunNetworkTask(NetworkTask task,
-                                    bbt::coroutine::Deadline deadline,
+                                    bbt::co::Deadline deadline,
                                     const char* timeout_message) {
     auto slot = std::make_shared<Completion>();
     try {
@@ -2306,7 +2306,7 @@ result<void> CoApp::_RunNetworkTask(NetworkTask task,
 
     /* 超时只结束本次等待，不取消原生操作。控制线程持有宿主，串行处理迟到结果与同代重试。 */
     const auto status = AwaitCompletion(slot, deadline);
-    if (status != bbt::coroutine::WaitStatus::Completed)
+    if (status != bbt::co::WaitStatus::Completed)
         return result<void>::err(MakeError(ErrorCode::TimedOut,
                                            std::string(timeout_message) + " (status " +
                                                std::to_string(static_cast<int>(status)) + ")"));

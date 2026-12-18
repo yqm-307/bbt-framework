@@ -39,10 +39,10 @@
 #include <bbt/framework/internal/RequestScope.hpp>
 
 namespace fw = bbt::framework;
-namespace co = bbt::coroutine;
+namespace co = bbt::co;
 using Clock = std::chrono::steady_clock;
 
-static_assert(bbt::coroutine::IsCoRuntimeOnly_v<bbt::framework::RequestScope>);
+static_assert(bbt::co::IsCoRuntimeOnly_v<bbt::framework::RequestScope>);
 
 /**
  * 用例 9 的编译期部分：framework::CallOptions 与 infra::CallOptions
@@ -289,7 +289,7 @@ struct SchedulerFixture {
 template <class F>
 bool RunInManagedCoroutine(F&& fn,
                            std::chrono::milliseconds budget = std::chrono::milliseconds{5000}) {
-    if (bbt::coroutine::IsInCoroutineContext()) {
+    if (bbt::co::IsInCoroutineContext()) {
         fn();
         return true;
     }

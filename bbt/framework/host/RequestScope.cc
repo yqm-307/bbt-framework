@@ -47,7 +47,7 @@ void EraseScopeEntry(std::uint64_t co_id, std::uint64_t token) {
 }
 
 RequestScope::RequestScope(std::shared_ptr<const RequestContext> ctx, [[maybe_unused]] RequestScopeDiagMeta diag_meta)
-    : ctx_(std::move(ctx)), co_id_(bbt::coroutine::GetLocalCoroutineId())
+    : ctx_(std::move(ctx)), co_id_(bbt::co::GetLocalCoroutineId())
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
       ,
       m_diag_flag(0)
@@ -101,7 +101,7 @@ RequestScopeStats GetRequestScopeStats() noexcept {
 }
 
 result<std::shared_ptr<const RequestContext>> CurrentRequestContext() {
-    const auto co_id = bbt::coroutine::GetLocalCoroutineId();
+    const auto co_id = bbt::co::GetLocalCoroutineId();
     if (co_id == 0)
         return result<std::shared_ptr<const RequestContext>>::err(MakeError(
             ErrorCode::InvalidContext, "request context requires a managed coroutine"));

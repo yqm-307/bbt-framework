@@ -78,14 +78,14 @@ ObjectId Registry::NextIdLocked(ObjectKind kind) {
            std::to_string(m_next_id_seq++);
 }
 
-bbt::coroutine::WaitStatus Registry::WaitList::WaitUntilReady(std::mutex& mutex,
-                                                              const std::shared_ptr<bbt::coroutine::sync::CoWaiter>& waiter,
-                                                              const std::function<bool()>& ready, const bbt::coroutine::WaitOptions& options) {
+bbt::co::WaitStatus Registry::WaitList::WaitUntilReady(std::mutex& mutex,
+                                                       const std::shared_ptr<bbt::co::sync::CoWaiter>& waiter,
+                                                       const std::function<bool()>& ready, const bbt::co::WaitOptions& options) {
     for (;;) {
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (ready())
-                return bbt::coroutine::WaitStatus::Completed;
+                return bbt::co::WaitStatus::Completed;
         }
         const auto status = waiter->WaitWithCallback(options, [&] {
             bool done;
@@ -107,7 +107,7 @@ bbt::coroutine::WaitStatus Registry::WaitList::WaitUntilReady(std::mutex& mutex,
             m_waiters.erase(std::remove(m_waiters.begin(), m_waiters.end(), waiter),
                             m_waiters.end());
         }
-        if (status != bbt::coroutine::WaitStatus::Completed)
+        if (status != bbt::co::WaitStatus::Completed)
             return status;
     }
 }
@@ -464,7 +464,7 @@ void Registry::RevokeObserver(std::uint64_t token_id) noexcept {
 
 void Registry::_WaitObserversDone(
     const std::function<bool()>& done) noexcept {
-    if (bbt::coroutine::IsInCoroutineContext()) {
+    if (bbt::co::IsInCoroutineContext()) {
         {
             std::lock_guard<std::mutex> lk(m_mtx);
             if (done())
@@ -475,9 +475,9 @@ void Registry::_WaitObserversDone(
          * （AlreadyWaiting/Cancelled 等非 Completed 状态）时降级为
          * 让出后轮询——撤销语义必须到达，不能把错误透成 noexcept 失败。
          */
-        auto waiter = bbt::coroutine::sync::CoWaiter::Create();
+        auto waiter = bbt::co::sync::CoWaiter::Create();
         while (m_observer_waiters.WaitUntilReady(m_mtx, waiter, done, {}) !=
-               bbt::coroutine::WaitStatus::Completed) {
+               bbt::co::WaitStatus::Completed) {
             bbtco_sleep(1);
         }
     } else {
@@ -526,7 +526,7 @@ void Registry::_EraseInactiveObserversOf(const ObjectId& observer_id) {
     }
 }
 
-result<void> Registry::DrainObserversOf(const ObjectId& observer_id, bbt::coroutine::Deadline deadline) {
+result<void> Registry::DrainObserversOf(const ObjectId& observer_id, bbt::co::Deadline deadline) {
     auto drained = _WaitCoDrain(m_observer_waiters, [&] { return _ObserversDrainedLocked(observer_id); }, deadline, "observer drain did not complete");
     if (drained)
         _EraseInactiveObserversOf(observer_id);
@@ -717,7 +717,7 @@ void Registry::RetireTargetBindingsLocked(RegistryEntry& target) {
 }
 
 result<void> Registry::DrainSubjectBorrows(const ObjectId& subject_id,
-                                           bbt::coroutine::Deadline deadline) {
+                                           bbt::co::Deadline deadline) {
     return _WaitCoDrain(m_borrow_waiters, [&] {
         for (const auto& target : m_entries) {
             for (const auto& binding : target.bindings) {
@@ -752,26 +752,26 @@ void Registry::ReleaseBorrow(const ObjectId& component_id,
 }
 
 result<void> Registry::_WaitCoDrain(WaitList& waiters, const std::function<bool()>& ready,
-                                    bbt::coroutine::Deadline deadline, const char* context) {
-    if (!bbt::coroutine::IsInCoroutineContext())
+                                    bbt::co::Deadline deadline, const char* context) {
+    if (!bbt::co::IsInCoroutineContext())
         return result<void>::err(MakeError(ErrorCode::InvalidContext,
                                            "drain requires coroutine context"));
-    bbt::coroutine::WaitOptions wait;
+    bbt::co::WaitOptions wait;
     wait.deadline = deadline;
-    const auto waiter = bbt::coroutine::sync::CoWaiter::Create();
+    const auto waiter = bbt::co::sync::CoWaiter::Create();
     const auto status = waiters.WaitUntilReady(m_mtx, waiter, ready, wait);
-    if (status == bbt::coroutine::WaitStatus::Completed)
+    if (status == bbt::co::WaitStatus::Completed)
         return result<void>::ok();
-    const auto code = status == bbt::coroutine::WaitStatus::TimedOut
+    const auto code = status == bbt::co::WaitStatus::TimedOut
                           ? ErrorCode::TimedOut
-                      : status == bbt::coroutine::WaitStatus::Cancelled
+                      : status == bbt::co::WaitStatus::Cancelled
                           ? ErrorCode::Cancelled
                           : ErrorCode::RuntimeUnavailable;
     return result<void>::err(MakeError(code, context));
 }
 
 result<void> Registry::WaitBorrowsDrained(
-    std::string_view component_id, bbt::coroutine::Deadline deadline) {
+    std::string_view component_id, bbt::co::Deadline deadline) {
     return _WaitCoDrain(m_borrow_waiters, [&] {
         const auto* e = FindEntryLocked(component_id);
         return !e || e->component_borrows == 0; }, deadline, "borrow wait did not complete");
@@ -779,7 +779,7 @@ result<void> Registry::WaitBorrowsDrained(
 
 result<void> Registry::WaitBindingDrained(
     const ObjectId& component_id, const ObjectId& subject_id,
-    std::uint64_t binding_generation, bbt::coroutine::Deadline deadline) {
+    std::uint64_t binding_generation, bbt::co::Deadline deadline) {
     return _WaitCoDrain(m_borrow_waiters, [&] {
         const auto* e = FindEntryLocked(component_id);
         if (!e)
@@ -835,7 +835,7 @@ void Registry::ReleaseDispatchLease(const ObjectId& id) noexcept {
 
 void Registry::_NoteExecutionSettled(const ObjectId& id, bool stop_completed,
                                      bool dispatch_lease) noexcept {
-    std::shared_ptr<bbt::coroutine::sync::CoWaiter> w;
+    std::shared_ptr<bbt::co::sync::CoWaiter> w;
     {
         std::lock_guard<std::mutex> lk(m_mtx);
         auto* e = FindEntryLocked(id);
@@ -900,7 +900,7 @@ bool Registry::_IsInboundExecution(std::uint64_t coroutine_id) const noexcept {
 }
 
 bool Registry::IsInboundExecution() const noexcept {
-    return _IsInboundExecution(bbt::coroutine::GetLocalCoroutineId());
+    return _IsInboundExecution(bbt::co::GetLocalCoroutineId());
 }
 
 std::shared_ptr<Registry> Registry::FromObjectHandle(const ObjectHandle& handle) noexcept {
@@ -912,7 +912,7 @@ Registry::InboundExecutionGuard::InboundExecutionGuard(
     : m_registry(std::move(registry)) {
     if (!m_registry)
         return;
-    m_coroutine_id = bbt::coroutine::GetLocalCoroutineId();
+    m_coroutine_id = bbt::co::GetLocalCoroutineId();
     m_registry->_RegisterInboundExecution(m_coroutine_id);
 }
 
@@ -1263,7 +1263,7 @@ result<std::pair<std::shared_ptr<void>, CoComponent*>> BorrowImpl(
         lease->diag_token = diag::RecordRelationBegin(
             diag_gen, RelationKind::ComponentBorrow, RelationPhase::Active, e->id, e->generation,
             edge->subject_id, subj ? subj->generation : 0, binding_generation, 0,
-            0, bbt::coroutine::GetLocalCoroutineId(), {}, {}, 0, e->scope == ComponentScope::App);
+            0, bbt::co::GetLocalCoroutineId(), {}, {}, 0, e->scope == ComponentScope::App);
 #endif
     return BorrowResult::ok(
         std::make_pair(std::shared_ptr<void>(std::move(lease)),

@@ -16,7 +16,7 @@
 namespace bbt::framework::ext::diagnostics {
 namespace {
 
-namespace co = bbt::coroutine::diagnostics;
+namespace co = bbt::co::diagnostics;
 namespace infra = bbt::infra::diagnostics;
 namespace fw = bbt::framework::diagnostics;
 using Clock = std::chrono::steady_clock;

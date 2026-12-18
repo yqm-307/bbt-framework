@@ -35,7 +35,7 @@ private:
 };
 
 struct CallOptions {
-    std::optional<bbt::coroutine::Deadline> deadline;
+    std::optional<bbt::co::Deadline> deadline;
     std::optional<OrderedStamp> ordered;
 };
 

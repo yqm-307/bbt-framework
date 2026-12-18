@@ -70,22 +70,22 @@ bbt::infra::consul::Options ConsulOptions(
 /**
  * 把协程等待状态翻译成稳定错误码，避免调用方把非 Completed 状态当成空结果。
  */
-bbt::infra::Error WaitError(bbt::coroutine::WaitStatus status, const char* what) {
+bbt::infra::Error WaitError(bbt::co::WaitStatus status, const char* what) {
     switch (status) {
-    case bbt::coroutine::WaitStatus::TimedOut:
+    case bbt::co::WaitStatus::TimedOut:
         return MakeError(ErrorCode::TimedOut, std::string(what) + ": wait timed out");
-    case bbt::coroutine::WaitStatus::Cancelled:
+    case bbt::co::WaitStatus::Cancelled:
         return MakeError(ErrorCode::Cancelled, std::string(what) + ": wait cancelled");
-    case bbt::coroutine::WaitStatus::InvalidContext:
+    case bbt::co::WaitStatus::InvalidContext:
         return MakeError(ErrorCode::InvalidContext,
                          std::string(what) + ": requires coroutine context");
-    case bbt::coroutine::WaitStatus::AlreadyWaiting:
+    case bbt::co::WaitStatus::AlreadyWaiting:
         return MakeError(ErrorCode::Overloaded,
                          std::string(what) + ": wait slot already occupied");
-    case bbt::coroutine::WaitStatus::RuntimeUnavailable:
+    case bbt::co::WaitStatus::RuntimeUnavailable:
         return MakeError(ErrorCode::RuntimeUnavailable,
                          std::string(what) + ": wait runtime unavailable");
-    case bbt::coroutine::WaitStatus::Completed:
+    case bbt::co::WaitStatus::Completed:
         break;
     }
     return MakeError(ErrorCode::InternalError,
@@ -173,7 +173,7 @@ bbt_co_async result<void> ConsulDiscoveryComponent::_AwaitVoidRequest(
             request->waiter->Notify();
         return true;
     });
-    if (status != bbt::coroutine::WaitStatus::Completed)
+    if (status != bbt::co::WaitStatus::Completed)
         return result<void>::err(
             WaitError(status, "consul discovery: request wait failed"));
     std::lock_guard<std::mutex> lk(request->mtx);
@@ -197,7 +197,7 @@ ConsulDiscoveryComponent::_AwaitWatchRequest(
             request->waiter->Notify();
         return true;
     });
-    if (status != bbt::coroutine::WaitStatus::Completed)
+    if (status != bbt::co::WaitStatus::Completed)
         return result<bbt::infra::consul::ServiceSnapshot>::err(
             WaitError(status, "consul discovery: request wait failed"));
     std::lock_guard<std::mutex> lk(request->mtx);
@@ -214,7 +214,7 @@ ConsulDiscoveryComponent::_WatchOnce(std::string service, std::uint64_t index) {
     request->kind = Request::Kind::Watch;
     request->service = std::move(service);
     request->index = index;
-    request->waiter = bbt::coroutine::sync::CoWaiter::Create();
+    request->waiter = bbt::co::sync::CoWaiter::Create();
     if (auto queued = _EnqueueRequest(request); !queued)
         return result<bbt::infra::consul::ServiceSnapshot>::err(
             std::move(queued.error()));
@@ -226,7 +226,7 @@ bbt_co_async result<void> ConsulDiscoveryComponent::_RegisterOnce(
     auto request = std::make_shared<Request>();
     request->kind = Request::Kind::Register;
     request->registration = std::move(registration);
-    request->waiter = bbt::coroutine::sync::CoWaiter::Create();
+    request->waiter = bbt::co::sync::CoWaiter::Create();
     if (auto queued = _EnqueueRequest(request); !queued)
         return result<void>::err(std::move(queued.error()));
     return bbt_co_await _AwaitVoidRequest(request);
@@ -237,7 +237,7 @@ bbt_co_async result<void> ConsulDiscoveryComponent::_DeregisterOnce(
     auto request = std::make_shared<Request>();
     request->kind = Request::Kind::Deregister;
     request->instance_id = std::move(instance_id);
-    request->waiter = bbt::coroutine::sync::CoWaiter::Create();
+    request->waiter = bbt::co::sync::CoWaiter::Create();
     if (auto queued = _EnqueueRequest(request); !queued)
         return result<void>::err(std::move(queued.error()));
     return bbt_co_await _AwaitVoidRequest(request);
@@ -350,7 +350,7 @@ bbt_co_async void ConsulDiscoveryComponent::_RunClients() {
                                 m_owner_wake.Notify();
                             return true;
                         });
-                        if (status != bbt::coroutine::WaitStatus::Completed) {
+                        if (status != bbt::co::WaitStatus::Completed) {
                             final_result = result<void>::err(WaitError(
                                 status, "consul discovery: client owner wait failed"));
                             {
@@ -405,7 +405,7 @@ bbt_co_async void ConsulDiscoveryComponent::_RunClients() {
 }
 
 bbt_co_async result<void> ConsulDiscoveryComponent::Start() {
-    if (!bbt::coroutine::IsInCoroutineContext())
+    if (!bbt::co::IsInCoroutineContext())
         return result<void>::err(MakeError(
             ErrorCode::InvalidContext,
             "consul discovery: Start requires coroutine context"));
@@ -461,7 +461,7 @@ bbt_co_async result<void> ConsulDiscoveryComponent::Start() {
         return result<void>::err(std::move(error));
     }
 
-    bbt::coroutine::WaitOptions owner_wait;
+    bbt::co::WaitOptions owner_wait;
     owner_wait.deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds{5000};
     for (;;) {
@@ -480,8 +480,8 @@ bbt_co_async result<void> ConsulDiscoveryComponent::Start() {
                 m_owner_start_wake.Notify();
             return true;
         });
-        if (status != bbt::coroutine::WaitStatus::Completed) {
-            if (status == bbt::coroutine::WaitStatus::TimedOut)
+        if (status != bbt::co::WaitStatus::Completed) {
+            if (status == bbt::co::WaitStatus::TimedOut)
                 return result<void>::err(MakeError(
                     ErrorCode::TimedOut,
                     "consul discovery: client owner startup timed out"));
@@ -659,7 +659,7 @@ bbt_co_async void ConsulDiscoveryComponent::_WatchLoop(std::size_t index) {
 bbt_co_async bbt::infra::result<void> ConsulDiscoveryComponent::RegisterSelf(
     std::string service, std::string instance_id, std::string address,
     std::uint16_t port) {
-    if (!bbt::coroutine::IsInCoroutineContext())
+    if (!bbt::co::IsInCoroutineContext())
         return result<void>::err(MakeError(
             ErrorCode::InvalidContext,
             "consul discovery: RegisterSelf requires coroutine context"));
@@ -697,7 +697,7 @@ bbt_co_async bbt::infra::result<void> ConsulDiscoveryComponent::RegisterSelf(
 }
 
 bbt_co_async bbt::infra::result<void> ConsulDiscoveryComponent::DeregisterSelf() {
-    if (!bbt::coroutine::IsInCoroutineContext())
+    if (!bbt::co::IsInCoroutineContext())
         return result<void>::err(MakeError(
             ErrorCode::InvalidContext,
             "consul discovery: DeregisterSelf requires coroutine context"));
@@ -727,7 +727,7 @@ bbt_co_async bbt::infra::result<void> ConsulDiscoveryComponent::DeregisterSelf()
 }
 
 bbt_co_async result<void> ConsulDiscoveryComponent::Close() {
-    if (!bbt::coroutine::IsInCoroutineContext())
+    if (!bbt::co::IsInCoroutineContext())
         return result<void>::err(MakeError(
             ErrorCode::InvalidContext,
             "consul discovery: Close requires coroutine context"));
@@ -759,7 +759,7 @@ bbt_co_async result<void> ConsulDiscoveryComponent::Close() {
                 m_owner_done_wake.Notify();
             return true;
         });
-        if (status != bbt::coroutine::WaitStatus::Completed)
+        if (status != bbt::co::WaitStatus::Completed)
             return result<void>::err(
                 WaitError(status, "consul discovery: close wait failed"));
     }

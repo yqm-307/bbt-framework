@@ -45,7 +45,7 @@
 
 namespace lifecycle {
 
-namespace co = bbt::coroutine;
+namespace co = bbt::co;
 namespace fw = bbt::framework;
 namespace pb = bbt::example::v1;
 

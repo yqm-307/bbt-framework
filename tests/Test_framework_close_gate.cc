@@ -84,7 +84,7 @@
 
 namespace fw = bbt::framework;
 namespace inf = bbt::infra;
-namespace co = bbt::coroutine;
+namespace co = bbt::co;
 
 namespace {
 
@@ -1034,7 +1034,7 @@ BOOST_AUTO_TEST_CASE(close_with_paused_handler_returns_without_waiting) {
 template <class F>
 bool RunInManagedCoroutine(F&& fn,
                            std::chrono::milliseconds budget = std::chrono::milliseconds{10000}) {
-    if (bbt::coroutine::IsInCoroutineContext()) {
+    if (bbt::co::IsInCoroutineContext()) {
         fn();
         return true;
     }

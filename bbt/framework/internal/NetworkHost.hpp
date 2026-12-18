@@ -42,7 +42,7 @@ public:
      * Close 打断 → 立即返回关闭原因，不无限等。
      */
     virtual result<void> WaitHandlersDone(
-        bbt::coroutine::Deadline deadline) = 0;
+        bbt::co::Deadline deadline) = 0;
 
     /**
      * 发布立即关闭请求，不等待在途 handler 排空。
@@ -57,7 +57,7 @@ public:
         Close();
     }
 
-    virtual result<void> FinalizeNative(bbt::coroutine::Deadline) { return result<void>::ok(); }
+    virtual result<void> FinalizeNative(bbt::co::Deadline) { return result<void>::ok(); }
     virtual bool IsCurrentHandler() const { return false; }
 
     /**

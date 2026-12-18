@@ -83,7 +83,7 @@ void ComponentBorrow<C>::_Release() noexcept {
 
 template <class C>
 result<ComponentBorrow<C>> ComponentHandle<C>::Borrow() const {
-    if (!bbt::coroutine::IsInCoroutineContext())
+    if (!bbt::co::IsInCoroutineContext())
         return result<ComponentBorrow<C>>::err(MakeError(
             ErrorCode::InvalidContext, "Borrow requires coroutine context"));
     auto r = detail::BorrowImpl(m_object, m_binding_gen);

@@ -11,7 +11,7 @@
 namespace bbt::framework {
 
 struct RedisNetResource::EngineExit {
-    const std::shared_ptr<bbt::coroutine::sync::CoWaiter> waiter = bbt::coroutine::sync::CoWaiter::Create();
+    const std::shared_ptr<bbt::co::sync::CoWaiter> waiter = bbt::co::sync::CoWaiter::Create();
     std::atomic_bool done{false};
 };
 
@@ -126,14 +126,14 @@ std::error_code RedisNetResource::Close() noexcept try {
     const bool joined = m_engine_result.valid();
     // Engine::Run 收口仍需其 reactor worker；OnStop 可能就在这个 worker 上。
     // Run 真正返回后才取 future，宿主线程则仍可同步等待。
-    if (joined && bbt::coroutine::IsInCoroutineContext() && !m_engine_exit->done.load()) {
+    if (joined && bbt::co::IsInCoroutineContext() && !m_engine_exit->done.load()) {
         const auto status = m_engine_exit->waiter->WaitWithCallback({}, [exit = m_engine_exit] {
             if (exit->done.load())
                 exit->waiter->Notify();
             return true;
         });
-        if (status != bbt::coroutine::WaitStatus::Completed)
-            return std::make_error_code(status == bbt::coroutine::WaitStatus::Cancelled
+        if (status != bbt::co::WaitStatus::Completed)
+            return std::make_error_code(status == bbt::co::WaitStatus::Cancelled
                                             ? std::errc::operation_canceled
                                             : std::errc::resource_unavailable_try_again);
     }
@@ -163,14 +163,14 @@ std::error_code RedisNetResource::Close() noexcept try {
         // FinalizeNative 拒绝协程域：收口线程独立于 reactor worker，协程侧只
         // 用既有等待原语等完成信号。等待被取消时线程继续收口，结果由下一次
         // Close 收取；这里不做无界自动重试。
-        if (bbt::coroutine::IsInCoroutineContext() && !m_engine_finalize_exit->done.load()) {
+        if (bbt::co::IsInCoroutineContext() && !m_engine_finalize_exit->done.load()) {
             const auto status = m_engine_finalize_exit->waiter->WaitWithCallback({}, [exit = m_engine_finalize_exit] {
                 if (exit->done.load())
                     exit->waiter->Notify();
                 return true;
             });
-            if (status != bbt::coroutine::WaitStatus::Completed)
-                return std::make_error_code(status == bbt::coroutine::WaitStatus::Cancelled
+            if (status != bbt::co::WaitStatus::Completed)
+                return std::make_error_code(status == bbt::co::WaitStatus::Cancelled
                                                 ? std::errc::operation_canceled
                                                 : std::errc::resource_unavailable_try_again);
         }

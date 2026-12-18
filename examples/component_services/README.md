@@ -49,7 +49,7 @@
 
 唯一配置、构建与聚焦测试命令见[示例总览的运行入口](../README.md#运行-component_services)。
 `NEED_TEST=ON` 会触发仓库强制 wire 验收，因此需要 protobuf 3.21.12 前缀、infra
-HTTP/RPC 开关，以及 HEAD 为 `b0ba3e0239c06bf91a874f988187c7e2f56bf13d` 的完整
+HTTP/RPC 开关，以及 HEAD 为 `a3b2b8dab5efe3419a275982f3db103431f13d96` 的完整
 coroutine Git checkout；无 `.git` 的 archive 树不满足前置条件。
 
 手动 journal 请按总览中的 `build/local` 自有临时目录示例执行。

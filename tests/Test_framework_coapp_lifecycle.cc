@@ -50,7 +50,7 @@
 #include <bbt/framework/internal/NetworkHost.hpp>
 
 namespace fw = bbt::framework;
-namespace co = bbt::coroutine;
+namespace co = bbt::co;
 using Clock = std::chrono::steady_clock;
 
 namespace {
@@ -441,7 +441,7 @@ std::shared_ptr<fw::CoApp> MakeApp(
 template <class F>
 bool RunInManagedCoroutine(F&& fn,
                            std::chrono::milliseconds budget = std::chrono::milliseconds{10000}) {
-    if (bbt::coroutine::IsInCoroutineContext()) {
+    if (bbt::co::IsInCoroutineContext()) {
         fn();
         return true;
     }

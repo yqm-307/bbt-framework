@@ -192,7 +192,7 @@ void ActorMailbox::_Drain() {
             diag_token = queued.diag_token;
             if (queued.diag_gen != 0 && queued.diag_gen == diag::ActiveGeneration()) {
                 m_diag_drain_gen = queued.diag_gen;
-                m_diag_drain_co_id = bbt::coroutine::GetLocalCoroutineId();
+                m_diag_drain_co_id = bbt::co::GetLocalCoroutineId();
                 const auto depth = SampleDepth(m_queue.size() - 1);
                 if (diag_token.valid())
                     diag::RecordRelationUpdate(diag_token, RelationPhase::Executing, m_diag_drain_co_id,

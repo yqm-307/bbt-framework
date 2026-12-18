@@ -73,7 +73,7 @@ bbt_co_async result<void> InfraHttpHost::_ServeHttp(const std::shared_ptr<Handle
     for (;;) {
         bool stop;
         std::optional<Error> interrupt;
-        std::optional<bbt::coroutine::Deadline> deadline;
+        std::optional<bbt::co::Deadline> deadline;
         {
             std::lock_guard<std::mutex> lock(state->mtx);
             stop = !state->open;
@@ -117,7 +117,7 @@ bbt_co_async result<void> InfraHttpHost::_ServeHttp(const std::shared_ptr<Handle
                 return true;
             },
             nullptr);
-        if (waited != bbt::coroutine::WaitStatus::Completed)
+        if (waited != bbt::co::WaitStatus::Completed)
             return result<void>::err(MakeError(ErrorCode::RuntimeUnavailable, "HTTP owner stop wait failed"));
     }
 }

@@ -259,8 +259,8 @@ void InboundDispatcher::RemoveService(const std::string& service) {
 result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
     const bbt::infra::rpc::Request& request, const std::function<void()>& on_dispatched,
     [[maybe_unused]] std::uint64_t local_attempt_id) {
-    using bbt::coroutine::WaitOptions;
-    using bbt::coroutine::WaitStatus;
+    using bbt::co::WaitOptions;
+    using bbt::co::WaitStatus;
     using bbt::infra::rpc::Response;
 
     /* 调度门只覆盖同步校验和 Actor 入队；业务挂起之前必须放行后续请求。 */
@@ -455,7 +455,7 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
         const auto diag_gen = diag::ActiveGeneration();
         if (diag_gen == 0)
             return;
-        dispatch_co_id = bbt::coroutine::GetLocalCoroutineId();
+        dispatch_co_id = bbt::co::GetLocalCoroutineId();
         relation = diag::RecordRelationBegin(diag_gen, RelationKind::InboundDispatch, phase,
                                              request.Service(), target.service_generation,
                                              {}, 0, 0, 0, dispatch_co_id, 0, ctx->request_id, actor_key, 0, false,
@@ -590,7 +590,7 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                     return;
                 std::lock_guard<std::mutex> lock(diag_mtx);
                 diag_executing = true;
-                exec_co_id = bbt::coroutine::GetLocalCoroutineId();
+                exec_co_id = bbt::co::GetLocalCoroutineId();
                 const auto phase = diag_dispatch_exited ? RelationPhase::DispatchExitedExecuting : RelationPhase::Executing;
                 diag::RecordRelationUpdate(diag_token, phase, exec_co_id, enqueued_ns, 0, diag_dispatch_exited);
             }
@@ -616,9 +616,9 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
 #endif
         };
         auto slot = std::make_shared<Slot>();
-        bbt::coroutine::sync::CoWaiter::SPtr waiter;
+        bbt::co::sync::CoWaiter::SPtr waiter;
         try {
-            waiter = bbt::coroutine::sync::CoWaiter::Create();
+            waiter = bbt::co::sync::CoWaiter::Create();
         } catch (...) {
             return finish_ordered_error(MakeError(
                 ErrorCode::RuntimeUnavailable,

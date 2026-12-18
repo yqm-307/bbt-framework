@@ -94,7 +94,7 @@ public:
     result<void> Create() override;
     result<void> Start() override;
     void StopAccepting() noexcept override;
-    result<void> WaitHandlersDone(bbt::coroutine::Deadline deadline) override;
+    result<void> WaitHandlersDone(bbt::co::Deadline deadline) override;
     bool IsCurrentHandler() const override;
 
     /**
@@ -102,7 +102,7 @@ public:
      */
     void Close() noexcept override;
     void Close(bbt::infra::Error reason) noexcept override;
-    result<void> FinalizeNative(bbt::coroutine::Deadline deadline) override;
+    result<void> FinalizeNative(bbt::co::Deadline deadline) override;
     std::optional<bbt::infra::Error> CloseReason() const noexcept override;
     std::optional<bbt::infra::ListenAddress> bound_address() const;
     std::string bound_endpoint() const;
@@ -145,19 +145,19 @@ private:
 
         /* One unclaimed worker submission per newly admitted item, under mtx. */
         std::size_t pending_rpc_submissions{0};
-        bbt::coroutine::sync::CoWaiter rpc_work;
+        bbt::co::sync::CoWaiter rpc_work;
         std::size_t max_inflight{0};
 
         /* 仅传控制值；所有字段（除信号）由 mtx 保护。 */
-        bbt::coroutine::sync::CoWaiter http_stop;
-        std::optional<bbt::coroutine::Deadline> http_deadline;
+        bbt::co::sync::CoWaiter http_stop;
+        std::optional<bbt::co::Deadline> http_deadline;
         std::optional<result<void>> http_start;
         std::optional<result<void>> http_done;
         bool http_owner_pending{false};
 
         /* 仅在 Create 发布一次；同时取锁时，mtx 先于出站槽锁。 */
         std::shared_ptr<RpcEgressSlot> rpc_egress;
-        bbt::coroutine::sync::CoWaiter rpc_stop;
+        bbt::co::sync::CoWaiter rpc_stop;
         std::optional<result<void>> rpc_start;
         std::optional<result<void>> rpc_done;
         bool rpc_owner_pending{false};

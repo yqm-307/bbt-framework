@@ -12,7 +12,7 @@ bbt_co_async result<Resp> CoServiceBase::call(
     static_assert(rpc_detail::is_proto_codec_v<Req> &&
                       rpc_detail::is_proto_codec_v<Resp>,
                   "typed call requires ProtoCodec<Req>/ProtoCodec<Resp> specializations");
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     auto encoded = rpc_detail::ProtoCodec<Req>::Encode(request);
     if (!encoded)
         return result<Resp>::err(std::move(encoded.error()));

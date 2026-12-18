@@ -61,7 +61,7 @@
 #include <bbt/framework/Framework.hpp>
 
 namespace fw = bbt::framework;
-namespace co = bbt::coroutine;
+namespace co = bbt::co;
 namespace inf = bbt::infra;
 namespace net = bbt::infra::net;
 namespace rpc = bbt::infra::rpc;
@@ -141,7 +141,7 @@ struct DriverRuntime {
     rpc::RpcInvoker invoker;
     std::mutex mtx;
     std::condition_variable cv;
-    bbt::coroutine::sync::CoWaiter stop;
+    bbt::co::sync::CoWaiter stop;
     bool stop_requested{false};
     bool client_started{false};
     bool client_released{false};
@@ -293,7 +293,7 @@ bool StartRuntime() {
                     return true;
                 },
                 nullptr);
-            if (waited != bbt::coroutine::WaitStatus::Completed)
+            if (waited != bbt::co::WaitStatus::Completed)
                 break;
         }
         (void)client->Close();

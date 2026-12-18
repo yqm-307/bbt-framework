@@ -9,9 +9,9 @@
 namespace bbt::framework {
 
 /// 取显式期限和父期限中的较早者。要求有限预算，已过期返回 TimedOut。
-result<bbt::coroutine::Deadline> ResolveCallDeadline(
+result<bbt::co::Deadline> ResolveCallDeadline(
     const RequestContext* parent,
-    std::optional<bbt::coroutine::Deadline> deadline,
-    bbt::coroutine::Deadline now);
+    std::optional<bbt::co::Deadline> deadline,
+    bbt::co::Deadline now);
 
 } // namespace bbt::framework

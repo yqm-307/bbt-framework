@@ -41,13 +41,13 @@ struct InfraHttpHost::RpcEgressSlot {
     std::mutex mtx;
     rpc::RpcInvoker invoker;
     std::size_t active_egress{0};
-    bbt::coroutine::sync::CoWaiter egress_idle;
+    bbt::co::sync::CoWaiter egress_idle;
     bool open{true};
 };
 
 std::shared_ptr<InfraHttpHost::RpcEgressSlot> InfraHttpHost::_CreateRpcEgressSlot() {
-    static_assert(!bbt::coroutine::HasCoDomainRestriction_v<InfraHttpHost::RpcEgressSlot>);
-    static_assert(!bbt::coroutine::HasCoDomainRestriction_v<rpc::RpcInvoker>);
+    static_assert(!bbt::co::HasCoDomainRestriction_v<InfraHttpHost::RpcEgressSlot>);
+    static_assert(!bbt::co::HasCoDomainRestriction_v<rpc::RpcInvoker>);
     return std::make_shared<RpcEgressSlot>();
 }
 
@@ -195,7 +195,7 @@ bbt_co_async result<void> InfraHttpHost::_ServeRpc(const std::shared_ptr<Handler
                     return true;
                 },
                 nullptr);
-            if (waited != bbt::coroutine::WaitStatus::Completed)
+            if (waited != bbt::co::WaitStatus::Completed)
                 reason = MakeError(ErrorCode::RuntimeUnavailable, "RPC owner stop wait failed");
         }
     } catch (...) {
@@ -232,7 +232,7 @@ bbt_co_async result<void> InfraHttpHost::_ServeRpc(const std::shared_ptr<Handler
                             slot->egress_idle.Notify();
                         return true;
                     },
-                    nullptr) == bbt::coroutine::WaitStatus::Completed)
+                    nullptr) == bbt::co::WaitStatus::Completed)
                 continue;
         } catch (...) {
         }
@@ -257,7 +257,7 @@ bbt_co_async result<void> InfraHttpHost::_ServeRpc(const std::shared_ptr<Handler
 
 bbt_co_async result<rpc::Response> InfraHttpHost::RpcCall(
     std::string_view target, const rpc::Request& request, const bbt::infra::CallOptions& options) {
-    if (!bbt::coroutine::IsInCoroutineContext())
+    if (!bbt::co::IsInCoroutineContext())
         return result<rpc::Response>::err(MakeError(ErrorCode::InvalidContext, "RPC call requires coroutine context"));
     std::shared_ptr<RpcEgressSlot> slot;
     {
@@ -273,7 +273,7 @@ bbt_co_async result<rpc::Response> InfraHttpHost::RpcCall(
 
 bbt_co_async result<void> InfraHttpHost::RpcSend(
     std::string_view target, const rpc::Request& request, const rpc::SendOptions& options) {
-    if (!bbt::coroutine::IsInCoroutineContext())
+    if (!bbt::co::IsInCoroutineContext())
         return result<void>::err(MakeError(ErrorCode::InvalidContext, "RPC send requires coroutine context"));
     std::shared_ptr<RpcEgressSlot> slot;
     {

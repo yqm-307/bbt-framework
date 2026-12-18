@@ -28,7 +28,7 @@ ObjectInfo detail::ObjectBase::_ObjectInfo() const {
 }
 
 result<void> detail::ObjectBase::_CheckGetComponentContext() {
-    if (!bbt::coroutine::IsInCoroutineContext())
+    if (!bbt::co::IsInCoroutineContext())
         return result<void>::err(MakeError(
             ErrorCode::InvalidContext, "GetComponent requires coroutine context"));
     return result<void>::ok();

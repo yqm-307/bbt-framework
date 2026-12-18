@@ -292,7 +292,7 @@ protected:
         return result<void>::ok();
     }
     result<void> OnStart() override {
-        if (bbt::coroutine::GetLocalCoroutineId() != 0)
+        if (bbt::co::GetLocalCoroutineId() != 0)
             ++s_onstart_co;
         /**
          * hook 内同协程再调宿主控制面 → InvalidContext（自等待）。
@@ -311,7 +311,7 @@ protected:
         return result<void>::ok();
     }
     result<void> OnStop() override {
-        if (bbt::coroutine::GetLocalCoroutineId() != 0)
+        if (bbt::co::GetLocalCoroutineId() != 0)
             ++s_onstop_co;
         return result<void>::ok();
     }
@@ -360,14 +360,14 @@ protected:
     ~DepComponent() noexcept override = default;
 
     result<void> OnStart() override {
-        if (bbt::coroutine::GetLocalCoroutineId() != 0)
+        if (bbt::co::GetLocalCoroutineId() != 0)
             ++s_start_co;
         std::lock_guard<std::mutex> lk(s_order_mtx);
         s_order.push_back("start:" + std::to_string(m_tag));
         return result<void>::ok();
     }
     result<void> OnStop() override {
-        if (bbt::coroutine::GetLocalCoroutineId() != 0)
+        if (bbt::co::GetLocalCoroutineId() != 0)
             ++s_stop_co;
         const int ms = s_suspend_ms.load();
         /**
@@ -578,7 +578,7 @@ static_assert(!std::is_destructible_v<WorkerActor>);
 template <class F>
 bool RunInManagedCoroutine(F&& fn,
                            std::chrono::milliseconds budget = std::chrono::milliseconds{5000}) {
-    if (bbt::coroutine::IsInCoroutineContext()) {
+    if (bbt::co::IsInCoroutineContext()) {
         fn();
         return true;
     }
@@ -633,7 +633,7 @@ bool RunInManagedCoroutine(F&& fn,
  */
 class StageGate {
 public:
-    StageGate() : waiter_(bbt::coroutine::sync::CoWaiter::Create()) {}
+    StageGate() : waiter_(bbt::co::sync::CoWaiter::Create()) {}
 
     void Open() {
         open_.store(true, std::memory_order_release);
@@ -644,7 +644,7 @@ public:
     int Wait(int ms) {
         if (open_.load(std::memory_order_acquire))
             return 0;
-        bbt::coroutine::WaitOptions options;
+        bbt::co::WaitOptions options;
         options.deadline = std::chrono::steady_clock::now() +
                            std::chrono::milliseconds(ms);
         auto status = waiter_->WaitWithCallback(
@@ -654,7 +654,7 @@ public:
                     waiter_->Notify();
                 return true;
             });
-        if (status == bbt::coroutine::WaitStatus::Completed &&
+        if (status == bbt::co::WaitStatus::Completed &&
             open_.load(std::memory_order_acquire))
             return 0;
         return 1;
@@ -662,12 +662,12 @@ public:
 
     void Reset() {
         open_.store(false, std::memory_order_release);
-        waiter_ = bbt::coroutine::sync::CoWaiter::Create();
+        waiter_ = bbt::co::sync::CoWaiter::Create();
     }
 
 private:
     std::atomic<bool> open_{false};
-    bbt::coroutine::sync::CoWaiter::SPtr waiter_;
+    bbt::co::sync::CoWaiter::SPtr waiter_;
 };
 
 /** 阶段门闩服务（测试夹具，不改产品行为）：声明 DepComponent，仅作为停机屏障
@@ -1649,7 +1649,7 @@ CO_TEST_CASE(request_shutdown_is_not_stop) {
     auto app = fw::CoApp::Create(MakeAppOptions());
     BOOST_REQUIRE(bbt_co_await app->CoStart());
     app->RequestShutdown();
-    bbt::coroutine::WaitOptions wait;
+    bbt::co::WaitOptions wait;
     wait.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
     BOOST_REQUIRE(bbt_co_await app->CoWaitShutdownRequest(wait));
     BOOST_CHECK(app->State() == fw::AppState::Running);
@@ -1670,8 +1670,8 @@ CO_TEST_CASE(request_shutdown_is_not_stop) {
  */
 struct CoGate {
     std::atomic<bool> open{false};
-    bbt::coroutine::sync::CoWaiter::SPtr waiter =
-        bbt::coroutine::sync::CoWaiter::Create();
+    bbt::co::sync::CoWaiter::SPtr waiter =
+        bbt::co::sync::CoWaiter::Create();
 
     void Open() {
         open.store(true, std::memory_order_release);
@@ -1686,7 +1686,7 @@ struct CoGate {
         /**
          * 无期限：终态由 Open 放行
          */
-        bbt::coroutine::WaitOptions wo;
+        bbt::co::WaitOptions wo;
         waiter->WaitWithCallback(wo, [this] {
             if (open.load(std::memory_order_acquire))
                 waiter->Notify();
@@ -1728,7 +1728,7 @@ protected:
         return result<void>::ok();
     }
     result<void> OnStop() override {
-        if (bbt::coroutine::GetLocalCoroutineId() != 0)
+        if (bbt::co::GetLocalCoroutineId() != 0)
             s_onstop_co.store(true);
         ++s_onstop_entered;
         /**
@@ -2418,7 +2418,7 @@ public:
     }
     fw::result<void> Start() override { return fw::result<void>::ok(); }
     void StopAccepting() noexcept override {}
-    fw::result<void> WaitHandlersDone(bbt::coroutine::Deadline) override {
+    fw::result<void> WaitHandlersDone(bbt::co::Deadline) override {
         return fw::result<void>::ok();
     }
     void Close() noexcept override {}
