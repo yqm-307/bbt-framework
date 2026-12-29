@@ -94,8 +94,8 @@ public:
 
 protected:
     ~RedisNetResource() noexcept override;
-    result<void> OnStart() override;
-    result<void> OnStop(bbt::co::Deadline deadline) override;
+    bbt_co_async result<void> OnStart() override;
+    bbt_co_async result<void> OnStop(bbt::co::Deadline deadline) override;
 
 private:
     std::shared_ptr<bbt::infra::redis::CoRedisCli> LoadClient() const noexcept;

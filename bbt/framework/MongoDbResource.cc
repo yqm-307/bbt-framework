@@ -78,7 +78,7 @@ bool MongoDbResource::IsReclaimed() const noexcept {
     return m_closure.load() == Closure::Reclaimed;
 }
 
-result<void> MongoDbResource::OnStart() {
+bbt_co_async result<void> MongoDbResource::OnStart() {
     if (m_options.Database().empty() && !m_options.Collection().empty())
         return result<void>::err(MakeError(ErrorCode::InvalidArgument, "default Mongo collection requires a database"));
     auto created = mongo::MongoClient::Create(m_options.Config());
@@ -115,7 +115,7 @@ result<void> MongoDbResource::OnStart() {
     return result<void>::ok();
 }
 
-result<void> MongoDbResource::OnStop(bbt::co::Deadline deadline) {
+bbt_co_async result<void> MongoDbResource::OnStop(bbt::co::Deadline deadline) {
     if (m_closure.load() == Closure::Open) {
         auto handles = std::atomic_exchange(&m_handles, decltype(m_handles){});
         if (!handles)

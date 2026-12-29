@@ -1,22 +1,25 @@
 /**
  * AC25：OrderedSession 发送侧协议，不验证本地串行队列。
- * 用例真实断言；并发用屏障构造同时进入，不用 sleep 凑时序。
+ * 用例在受管协程中执行；并发用屏障构造同时进入。
  */
 #define BOOST_TEST_MAIN
+#define BOOST_TEST_NO_MAIN
 #include <boost/test/included/unit_test.hpp>
 
 #include <atomic>
 #include <algorithm>
-#include <condition_variable>
+#include <chrono>
 #include <cstdint>
+#include <limits>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
-#include <thread>
+#include <utility>
 #include <vector>
 
+#include <bbt/coroutine/coroutine.hpp>
+#include <bbt/coroutine/sync/CoSignal.hpp>
 #include <bbt/framework/OrderedSession.hpp>
 #include <bbt/framework/OrderedTypes.hpp>
 #include <bbt/framework/internal/CoAppSeam.hpp>
@@ -47,29 +50,6 @@ fw::OrderedTicket::BoundContent MakeContent(const std::string& tag) {
     c.request_bytes = "bytes." + tag;
     return c;
 }
-
-/**
- * 手工屏障：N 个线程全部到达后同时放行。
- */
-class Barrier {
-public:
-    explicit Barrier(std::size_t total) : total_(total) {}
-    void ArriveAndWait() {
-        std::unique_lock<std::mutex> lk(mtx_);
-        if (++arrived_ == total_) {
-            lk.unlock();
-            cv_.notify_all();
-        } else {
-            cv_.wait(lk, [this] { return arrived_ == total_; });
-        }
-    }
-
-private:
-    const std::size_t total_;
-    std::size_t arrived_ = 0;
-    std::mutex mtx_;
-    std::condition_variable cv_;
-};
 
 const std::string* DetailValue(const fw::Error& e, const std::string& key) {
     for (const auto& kv : e.details) {
@@ -109,40 +89,48 @@ BOOST_AUTO_TEST_CASE(sequence_starts_at_one_and_monotonic) {
  * request_id 两两不同、序号集合恰为 1..N。
  */
 BOOST_AUTO_TEST_CASE(prepare_concurrent_unique_and_dense) {
-    constexpr int kThreads = 8;
-    constexpr int kPerThread = 32;
+    constexpr int kTasks = 8;
+    constexpr int kPerTask = 32;
     constexpr std::uint64_t kTotal =
-        static_cast<std::uint64_t>(kThreads) * kPerThread;
+        static_cast<std::uint64_t>(kTasks) * kPerTask;
 
     auto s = fw::OrderedSession::Open(MakeGrant("t2")).value();
-    Barrier barrier(kThreads);
-    std::vector<std::vector<fw::OrderedStamp>> out(kThreads);
+    auto start = bbt::co::sync::CoSignal::Create();
+    auto done = bbt::co::sync::CoSignal::Create();
+    std::atomic<int> arriving{kTasks};
+    std::atomic<int> remaining{kTasks};
+    std::vector<std::vector<std::pair<std::uint64_t, std::string>>> out(kTasks);
     std::atomic<int> failures{0};
-    std::vector<std::thread> threads;
-    threads.reserve(kThreads);
-    for (int t = 0; t < kThreads; ++t) {
-        threads.emplace_back([&, t] {
-            barrier.ArriveAndWait();
-            for (int k = 0; k < kPerThread; ++k) {
+    bbt::co::WaitOptions wait;
+    wait.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (int t = 0; t < kTasks; ++t) {
+        bbtco [&, t, start, done]() {
+            if (--arriving == 0)
+                start->Notify();
+            if (bbt_co_await start->Wait(wait) != bbt::co::WaitStatus::Completed)
+                std::terminate();
+            for (int k = 0; k < kPerTask; ++k) {
                 auto r = s->prepare();
                 if (!r) {
                     ++failures;
                     continue;
                 }
-                out[t].push_back(r.value());
+                out[t].emplace_back(r.value().sequence(), r.value().request_id());
             }
-        });
+            if (--remaining == 0)
+                done->Notify();
+        };
     }
-    for (auto& th : threads)
-        th.join();
+    if (bbt_co_await done->Wait(wait) != bbt::co::WaitStatus::Completed)
+        std::terminate();
 
     BOOST_CHECK_EQUAL(failures.load(), 0);
     std::vector<std::uint64_t> seqs;
     std::set<std::string> ids;
     for (const auto& v : out) {
-        for (const auto& st : v) {
-            seqs.push_back(st.sequence());
-            ids.insert(st.request_id());
+        for (const auto& [sequence, request_id] : v) {
+            seqs.push_back(sequence);
+            ids.insert(request_id);
         }
     }
     BOOST_CHECK_EQUAL(seqs.size(), kTotal);
@@ -649,3 +637,14 @@ BOOST_AUTO_TEST_CASE(discarded_unbound_ticket_leaves_gap_at_one) {
 }
 
 BOOST_AUTO_TEST_SUITE_END()
+
+void setup_runtime() {
+    g_bbt_coroutine_config->m_cfg_static_thread_num = 4;
+    g_bbt_coroutine_config->m_cfg_stack_size = 64 * 1024;
+}
+
+int bbtco_main(int argc, char* argv[]) {
+    return boost::unit_test::unit_test_main(&init_unit_test_suite, argc, argv);
+}
+
+BBTCO_MAIN_WITH_SETUP_AND_ARGS()

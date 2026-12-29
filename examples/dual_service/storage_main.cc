@@ -179,7 +179,7 @@ public:
      * ——只有建连成功本服务才算启动；失败原错误透出（组件随启动失败
      * 回退收口，不留半装配句柄）。
      */
-    fw::result<void> OnStart() override {
+    bbt_co_async fw::result<void> OnStart() override {
         auto h = GetComponent<fw::RedisNetResource>("cache");
         if (!h)
             return fw::result<void>::err(std::move(h.error()));

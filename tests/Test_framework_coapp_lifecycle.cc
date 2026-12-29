@@ -1343,7 +1343,7 @@ public:
     std::atomic<int> uninstall_runs{0};
     std::atomic<const void*> stop_instance{nullptr};
 
-    fw::result<void> OnStop(bbt::co::Deadline) override {
+    bbt_co_async fw::result<void> OnStop(bbt::co::Deadline) override {
         stop_instance.store(this, std::memory_order_release);
         stop_runs.fetch_add(1, std::memory_order_acq_rel);
         return fw::result<void>::ok();
@@ -1622,7 +1622,7 @@ public:
 
 protected:
     ~PauseFailsSvc() noexcept override = default;
-    fw::result<void> OnPause() override {
+    bbt_co_async fw::result<void> OnPause() override {
         return fw::result<void>::err(fw::MakeError(fw::ErrorCode::InternalError, "pause safe point not reached"));
     }
     friend class fw::detail::Registry;

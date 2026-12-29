@@ -120,7 +120,9 @@ result<bbt::infra::rpc::Response> CoApp::dispatch_inbound(
     return m_net->runtime->Dispatch(request);
 }
 
-result<void> CoApp::grant_ordered_stream(OrderedGrant grant) {
+bbt_co_domain_only result<void> CoApp::grant_ordered_stream(OrderedGrant grant) {
+    if (auto ctx = _CheckCoContext(); !ctx)
+        return ctx;
     std::lock_guard<std::mutex> lk(m_net->publication_mutex);
     if (m_state.load() != AppState::Created)
         return result<void>::err(MakeError(

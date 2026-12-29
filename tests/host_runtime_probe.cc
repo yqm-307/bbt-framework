@@ -103,7 +103,7 @@ protected:
         return fw::result<void>::ok();
     }
 
-    fw::result<void> OnStart() override {
+    bbt_co_async fw::result<void> OnStart() override {
         if constexpr (Reply == -1)
             return fw::result<void>::err(fw::MakeError(fw::ErrorCode::InternalError, "injected hot service start failure"));
         return fw::result<void>::ok();

@@ -555,7 +555,7 @@ struct ComponentBindingSnapshot {
  * @tparam C 组件类型。
  */
 template <class C>
-class ComponentBorrow {
+class ComponentBorrow : public bbt::co::CoRuntimeOnly {
 public:
     ComponentBorrow(ComponentBorrow&& o) noexcept;
     ComponentBorrow& operator=(ComponentBorrow&& o) noexcept;
@@ -607,7 +607,7 @@ private:
  * @tparam C 组件类型。
  */
 template <class C>
-class ComponentHandle {
+class ComponentHandle : public bbt::co::CoRuntimeOnly {
 public:
     ComponentHandle() = default;
 
@@ -621,13 +621,17 @@ public:
     bool IsValid() const noexcept;
     /** @brief 发放本句柄的绑定代是否仍挂载。结果只代表查询时刻。 */
     bool IsBound() const noexcept;
-    /** @brief 取得该实例的共享 owner，仅保证 C++ 对象寿命。 */
+
+    /**
+     * @brief 取得该实例的共享 owner，仅保证 C++ 对象寿命；域外返回 nullptr。
+     */
     std::shared_ptr<C> lock() const noexcept;
     /** @brief 发放本句柄的绑定代。 */
     std::uint64_t BindingGeneration() const noexcept { return m_binding_gen; }
+
     /**
      * @brief 借用句柄指向的组件。
-     * @return 成功时返回持有借用的对象。对象或绑定已失效、状态不允许借用时返回 Closed 或 Overloaded。
+     * @return 域外调用返回 InvalidContext；其余失败返回 Closed 或 Overloaded。
      */
     result<ComponentBorrow<C>> Borrow() const;
 
@@ -650,10 +654,9 @@ private:
 /**
  * @brief 观察订阅 token。
  *
- * 析构即逻辑 Revoke；不强杀在途回调（回调 lease 由 Registry 排空）。
- * Revoke 之后回调不再被新派发。移动语义。
+ * 析构和移动赋值只逻辑撤销，不等待在途回调。需要确认排空时显式调用 CoRevoke。
  */
-class ObserverToken {
+class ObserverToken : public bbt::co::CoRuntimeOnly {
 public:
     ObserverToken() = default;
     ObserverToken(ObserverToken&& o) noexcept
@@ -673,9 +676,17 @@ public:
     ObserverToken& operator=(const ObserverToken&) = delete;
 
     /**
-     * @brief 逻辑撤销订阅；在途回调不被强杀，Revoke 后不再新派发。
+     * @brief 停止派发新回调，不挂起、不等待在途回调；可从回调本身调用。
      */
     void Revoke() noexcept;
+
+    /**
+     * @brief 逻辑撤销并等已接纳的回调退出，直到同一绝对 deadline。
+     *
+     * 超时不恢复订阅；保留本 token 即可再次等待。域外或从本订阅的在途回调
+     * 调用返回 InvalidContext，不撤销订阅。
+     */
+    bbt_co_async result<void> CoRevoke(bbt::co::Deadline deadline = bbt::co::Deadline::max());
     /**
      * @brief 订阅是否仍生效（Revoke 或 observer/target 卸载后为 false）。
      */

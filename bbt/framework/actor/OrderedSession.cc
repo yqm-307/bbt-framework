@@ -127,6 +127,8 @@ result<OrderedSession::SPtr> OpenOrderedSessionForTest(
 
 result<OrderedSession::SPtr> OrderedSession::OpenImpl(
     const OrderedGrant& grant, std::uint64_t first_sequence) {
+    if (!bbt::co::IsInCoroutineContext())
+        return result<SPtr>::err(MakeError(ErrorCode::InvalidContext, "ordered session requires coroutine context"));
     std::lock_guard<std::mutex> lk(g_registry_mutex);
     for (auto it = g_sessions.begin(); it != g_sessions.end();) {
         if (auto live = it->lock()) {
@@ -158,6 +160,8 @@ std::string OrderedSession::MakeRequestId(std::uint64_t sequence) const {
 }
 
 result<OrderedStamp> OrderedSession::prepare() {
+    if (!bbt::co::IsInCoroutineContext())
+        return result<OrderedStamp>::err(MakeError(ErrorCode::InvalidContext, "ordered prepare requires coroutine context"));
     std::lock_guard<std::mutex> lk(state_->mutex);
     if (state_->exhausted) {
         return result<OrderedStamp>::err(MakeError(
@@ -179,6 +183,8 @@ result<OrderedStamp> OrderedSession::prepare() {
 
 result<void> OrderedSession::BindForSend(
     const OrderedStamp& stamp, const OrderedTicket::BoundContent& content) {
+    if (!bbt::co::IsInCoroutineContext())
+        return result<void>::err(MakeError(ErrorCode::InvalidContext, "ordered send requires coroutine context"));
     if (!stamp.state_) {
         return result<void>::err(MakeError(
             ErrorCode::InvalidArgument, "empty ordered stamp"));

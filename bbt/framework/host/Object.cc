@@ -71,11 +71,18 @@ result<ObjectInfo> ObjectHandle::Info() const {
 void ObserverToken::Revoke() noexcept {
     if (m_id == 0)
         return;
-    auto reg = m_reg.lock();
-    const std::uint64_t id = m_id;
-    m_id = 0;
-    if (reg)
-        reg->RevokeObserver(id);
+    if (auto reg = m_reg.lock())
+        reg->RevokeObserver(m_id);
+}
+
+bbt_co_async result<void> ObserverToken::CoRevoke(bbt::co::Deadline deadline) {
+    if (!bbt::co::IsInCoroutineContext())
+        return result<void>::err(MakeError(ErrorCode::InvalidContext, "observer revoke requires coroutine context"));
+    if (m_id != 0) {
+        if (auto reg = m_reg.lock())
+            return bbt_co_await reg->CoRevokeObserver(m_id, deadline);
+    }
+    return result<void>::ok();
 }
 
 bool ObserverToken::IsActive() const noexcept {

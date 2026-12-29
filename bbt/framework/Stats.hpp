@@ -25,7 +25,7 @@ struct EntityLifecycleStats {
  * @brief 从任意执行域读取指定类别的进程级寿命快照。
  *
  * @param kind 实体类别。
- * @return 同一时刻的计数；未知类别返回零值。
+ * @return 各计数独立采样；并发更新时不保证来自同一时刻。未知类别返回零值。
  */
 EntityLifecycleStats GetEntityLifecycleStats(ObjectKind kind) noexcept;
 
@@ -179,7 +179,7 @@ struct RequestScopeStats {
 /**
  * @brief 从任意执行域读取请求作用域的进程级快照。
  *
- * @return 同一时刻的存量和累计次数。
+ * @return 各计数独立采样；并发进入或退出时不保证来自同一时刻。
  */
 RequestScopeStats GetRequestScopeStats() noexcept;
 

@@ -13,7 +13,7 @@ bool RedisNetResource::IsClosed() const noexcept {
     return !LoadClient();
 }
 
-result<void> RedisNetResource::OnStart() {
+bbt_co_async result<void> RedisNetResource::OnStart() {
     auto source = bbt_co_await BorrowNetworkSource();
     if (!source)
         return result<void>::err(std::move(source.error()));
@@ -25,7 +25,7 @@ result<void> RedisNetResource::OnStart() {
     return result<void>::ok();
 }
 
-result<void> RedisNetResource::OnStop(bbt::co::Deadline) {
+bbt_co_async result<void> RedisNetResource::OnStop(bbt::co::Deadline) {
     CloseClient();
     return result<void>::ok();
 }

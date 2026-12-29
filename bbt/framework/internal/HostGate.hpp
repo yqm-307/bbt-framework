@@ -1,7 +1,9 @@
 #pragma once
 
+#include <condition_variable>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <system_error>
 #include <bbt/coroutine/syntax/Async.hpp>
 #include <bbt/framework/Result.hpp>
@@ -30,7 +32,24 @@ public:
     bbt_co_native_only bool HasPendingEngine() const noexcept;
 
 private:
-    struct State;
+    struct State {
+        bbt_co_native_only void WaitForPublication(std::unique_lock<std::mutex>& lock) {
+            changed.wait(lock, [this] { return engine || main_done; });
+        }
+
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool prepared{false};
+        bool entered{false};
+        bool main_done{false};
+        bool finished{false};
+        bool pending{false};
+        bool finalizing{false};
+        std::shared_ptr<bbt::infra::net::Engine> engine;
+        bbt::infra::net::EngineConfig config;
+        OnRunFailure on_failure;
+    };
+
     const std::unique_ptr<State> m_state;
 };
 

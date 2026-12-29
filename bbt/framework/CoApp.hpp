@@ -141,13 +141,13 @@ public:
      * @brief 注册服务类型及其角色、配置和方法表工厂，不创建实例。
      */
     template <class S>
-    result<TypeId> RegisterServiceType(std::string type_key, ServiceTypeSpec spec = {});
+    bbt_co_domain_only result<TypeId> RegisterServiceType(std::string type_key, ServiceTypeSpec spec = {});
 
     /**
      * @brief 注册组件类型及其角色、配置工厂，不创建实例。
      */
     template <class C>
-    result<TypeId> RegisterComponentType(std::string type_key, ComponentTypeSpec spec = {});
+    bbt_co_domain_only result<TypeId> RegisterComponentType(std::string type_key, ComponentTypeSpec spec = {});
 
     /**
      * @brief 读取本 App 中已注册类型的快照；未知或外 App 的标识返回 NotFound。
@@ -195,18 +195,18 @@ public:
      * 须在受管协程内使用；组件不因此获得独立地址。
      */
     template <auto MemberPtr>
-    result<void> PublishComponentMethod(const ObjectHandle& service, std::string_view role, std::string method_name);
+    bbt_co_domain_only result<void> PublishComponentMethod(const ObjectHandle& service, std::string_view role, std::string method_name);
 
     /**
      * @brief 发布当前服务角色的方法，schema 由 Req 和 Resp 的 protobuf descriptor 推导。
      */
     template <auto MemberPtr, class Req, class Resp>
-    result<void> PublishComponentProtoMethod(const ObjectHandle& service, std::string_view role, std::string method_name);
+    bbt_co_domain_only result<void> PublishComponentProtoMethod(const ObjectHandle& service, std::string_view role, std::string method_name);
 
     /**
      * @brief 撤销当前实例的方法；新调用不再找到它，在途调用继续使用其快照。
      */
-    result<void> UnpublishMethod(const ObjectHandle& service, std::string_view method_name);
+    bbt_co_domain_only result<void> UnpublishMethod(const ObjectHandle& service, std::string_view method_name);
 
     /**
      * @brief 返回该实例的方法值快照，不持有服务、组件或活动方法表。
@@ -375,7 +375,7 @@ public:
      * 且 ServiceOptions 启用有序入口，授权字段由调用方提供，不自动创建
      * 未知服务或隐式放宽其他匹配条件。
      */
-    result<void> grant_ordered_stream(OrderedGrant grant);
+    bbt_co_domain_only result<void> grant_ordered_stream(OrderedGrant grant);
 
     /**
      * @brief 默认宿主的实际绑定接入点（"host:port"）。
@@ -480,7 +480,7 @@ private:
      * 调度器执行的 hook 由任务持有 owner，调用方用 CoWaiter 挂起等待。
      */
     template <class T, class... Args>
-    result<void> _RunHookCo(
+    bbt_co_async result<void> _RunHookCo(
         const ObjectId& id, result<void> (T::*hook)(Args...),
         const char* phase, bbt::co::Deadline deadline);
 
@@ -508,15 +508,16 @@ private:
      * 两种退出形态。
      */
     template <class T, class Abort>
-    result<void> _EnsureHookSettled(
+    bbt_co_async result<void> _EnsureHookSettled(
         const ObjectId& id, result<void> (T::*hook)(bbt::co::Deadline),
         const char* op_name, bbt::co::Deadline deadline,
         Abort&& abort);
+
     /**
-     * 对象收口尾部：撤销其签发的 observer token、FinishDestroy 移除登记、
-     * 排空 inactive observer lease、锁外派发事件并归还 owner。
+     * 对象收口尾部：确认观察者已排空，再移除登记、派发事件并归还 owner。
      */
-    void _FinishObject(const ObjectId& id);
+    bbt_co_async result<void> _FinishObject(const ObjectId& id, bbt::co::Deadline deadline,
+                                            const char* operation, ObjectState incomplete);
     /**
      * OnBindingChanged 锁外派发：调用方在锁内取得 subject 的回调资格，
      * 收口等已接纳通知退出。异常只记 LifecycleFailure，不回滚关系。
@@ -532,9 +533,9 @@ private:
         const ComponentOptions& placement, const LifecycleOptions& life,
         const std::function<result<CoComponent*>(detail::ConstructKey)>& make,
         void (*destroy)(CoComponent*));
-    result<ObjectHandle> _InstallServiceImpl(
+    bbt_co_async result<ObjectHandle> _InstallServiceImpl(
         const detail::RegisteredType& type, std::string name, ServiceOptions options);
-    result<void> _CloseService(const ObjectId& id, bbt::co::Deadline deadline, bool uninstall);
+    bbt_co_async result<void> _CloseService(const ObjectId& id, bbt::co::Deadline deadline, bool uninstall);
     result<ObjectHandle> _FindServiceImpl(std::string_view name, const std::type_info* type) const;
 
     template <class T, class Base>
@@ -546,7 +547,7 @@ private:
     result<ObjectHandle> _CreateComponentImpl(
         result<std::shared_ptr<const detail::RegisteredType>> type, std::string name, std::any config,
         const ComponentOptions& placement, const LifecycleOptions& life);
-    result<ObjectHandle> _CreateServiceImpl(
+    bbt_co_async result<ObjectHandle> _CreateServiceImpl(
         result<std::shared_ptr<const detail::RegisteredType>> type, std::string name, ServiceOptions options);
 
     result<detail::ComponentBindingSnapshot> _BindNamedComponent(
@@ -556,7 +557,7 @@ private:
         const ObjectHandle& subject, std::string_view role, bool replace,
         const ObjectHandle* target, const std::type_info* named_type = nullptr,
         std::string_view target_name = {}, const ComponentOptions* placement = nullptr);
-    result<void> _UnbindComponentImpl(
+    bbt_co_async result<void> _UnbindComponentImpl(
         const std::type_info* ctype, const ObjectHandle& subject,
         std::string_view slot, const ComponentOptions* placement,
         const LifecycleOptions* drain);
@@ -569,7 +570,7 @@ private:
      * 任一失败把本服务已完成的绑定解绑（契约：必需依赖缺失 → NotFound/
      * 原错误，不虚报事务回滚——已解绑动作本身完成并记录）。
      */
-    result<void> _ApplyServiceBindings(
+    bbt_co_async result<void> _ApplyServiceBindings(
         const ObjectHandle& service_handle,
         const std::vector<detail::ComponentBindingDecl>& decls,
         const LifecycleOptions& life);
@@ -583,16 +584,16 @@ private:
         std::vector<ObjectId> started;
         std::optional<Error> dependency_error;
     };
-    result<void> _TransitionOne(const ObjectHandle& handle, const LifecycleOptions& life, ObjectTransition transition);
-    result<void> _TransitionObject(const ObjectHandle& handle, bbt::co::Deadline deadline,
-                                   ObjectTransition transition, bool* dependency_rejected = nullptr);
+    bbt_co_async result<void> _TransitionOne(const ObjectHandle& handle, const LifecycleOptions& life, ObjectTransition transition);
+    bbt_co_async result<void> _TransitionObject(const ObjectHandle& handle, bbt::co::Deadline deadline,
+                                                ObjectTransition transition, bool* dependency_rejected = nullptr);
     result<ObjectKind> _BeginObjectTransition(const ObjectHandle& handle, ObjectTransition transition,
                                               const char* phase, bool& acquired, bool* dependency_rejected);
     result<void> _FinishObjectTransition(const ObjectHandle& handle, ObjectTransition transition,
                                          const char* phase, ObjectKind kind, result<void> outcome);
     std::vector<ObjectHandle> _SnapshotTransitionBatch(ObjectTransition transition);
-    result<void> _TransitionBatch(bbt::co::Deadline deadline, ObjectTransition transition,
-                                  StartProgress* startup = nullptr);
+    bbt_co_async result<void> _TransitionBatch(bbt::co::Deadline deadline, ObjectTransition transition,
+                                               StartProgress* startup = nullptr);
     void _RecordLifecycleFailure(const ObjectId& id, std::uint64_t generation,
                                  const char* operation, const char* phase, const Error& error);
     /**
@@ -600,11 +601,11 @@ private:
      * （borrow 排空 → OnStop → OnUninstall → 销毁），不销毁失败对象与
      * 未启动对象；各步独立推进，失败只记 LifecycleFailure 不中断回退。
      */
-    void _RollbackStart(const std::vector<ObjectId>& started,
-                        bbt::co::Deadline deadline) noexcept;
-    result<void> _PauseImpl(const LifecycleOptions& life);
-    result<void> _ResumeImpl(const LifecycleOptions& life);
-    result<void> _StopImpl(const LifecycleOptions& life);
+    bbt_co_async void _RollbackStart(const std::vector<ObjectId>& started,
+                                     bbt::co::Deadline deadline) noexcept;
+    bbt_co_async result<void> _PauseImpl(const LifecycleOptions& life);
+    bbt_co_async result<void> _ResumeImpl(const LifecycleOptions& life);
+    bbt_co_async result<void> _StopImpl(const LifecycleOptions& life);
 
     /**
      * run 前校验的对应物：listen/限额/身份/静态路由在启动网络宿主前校验，
@@ -617,7 +618,7 @@ private:
     result<void> _PublishDispatch();
     bbt_co_async result<void> _StartNetworkPhase(bbt::co::Deadline deadline);
     result<void> _PublishService(const ObjectId& id, InboundDispatcher& dispatcher);
-    result<void> _PublishComponentMethod(const ObjectHandle& service, RpcMethod method);
+    bbt_co_domain_only result<void> _PublishComponentMethod(const ObjectHandle& service, RpcMethod method);
     result<detail::RegistryEntry*> _ResolvePublicationServiceLocked(const ObjectHandle& service) const;
     result<void> _ValidateRoleTypeLocked(const CoServiceBase& service, const DependencySpec* dep,
                                          std::string_view role, const std::type_info& type) const;
@@ -643,16 +644,16 @@ private:
      * Component（后两者按依赖逆拓扑）。各分支独立推进，失败记
      * LifecycleFailure 并继续。
      */
-    void _StopAll(bbt::co::Deadline deadline);
-    result<void> _DestroyService(const ObjectId& id,
-                                 bbt::co::Deadline deadline,
-                                 bool uninstall = false, bool retain = false);
-    result<void> _FinishService(const ObjectId& id, const char* operation,
-                                ObjectState incomplete_state);
-    result<void> _DestroyComponent(const ObjectId& id,
-                                   bbt::co::Deadline deadline, bool uninstall = false, bool retain = false);
-    result<void> _DrainObject(const ObjectId& id, bbt::co::Deadline deadline,
-                              const char* operation, ObjectState incomplete);
+    bbt_co_async void _StopAll(bbt::co::Deadline deadline);
+    bbt_co_async result<void> _DestroyService(const ObjectId& id,
+                                              bbt::co::Deadline deadline,
+                                              bool uninstall = false, bool retain = false);
+    bbt_co_async result<void> _FinishService(const ObjectId& id, bbt::co::Deadline deadline,
+                                             const char* operation, ObjectState incomplete_state);
+    bbt_co_async result<void> _DestroyComponent(const ObjectId& id,
+                                                bbt::co::Deadline deadline, bool uninstall = false, bool retain = false);
+    bbt_co_async result<void> _DrainObject(const ObjectId& id, bbt::co::Deadline deadline,
+                                           const char* operation, ObjectState incomplete);
     void _FinishStop(const ObjectId& id);
 
     /**

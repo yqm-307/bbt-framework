@@ -17,7 +17,7 @@ namespace ecommerce {
 using namespace bbt::framework;
 
 #ifdef EC_STORAGE_AVAILABLE
-result<void> OrderService::OnStart() {
+bbt_co_async result<void> OrderService::OnStart() {
     if (!Storage().enabled)
         return result<void>::ok();
     /**

@@ -97,24 +97,24 @@ protected:
      *
      * @return 成功返回 ok；失败返回的错误即启动失败原因。
      */
-    virtual result<void> OnStart() { return result<void>::ok(); }
+    bbt_co_async virtual result<void> OnStart() { return result<void>::ok(); }
 
     /**
      * @brief 新接纳已关，协作确认组件到达暂停安全点。失败不进入 Paused。
      */
-    virtual result<void> OnPause() { return result<void>::ok(); }
+    bbt_co_async virtual result<void> OnPause() { return result<void>::ok(); }
 
     /**
      * @brief 恢复组件；返回成功后重开接纳。
      */
-    virtual result<void> OnResume() { return result<void>::ok(); }
+    bbt_co_async virtual result<void> OnResume() { return result<void>::ok(); }
 
     /**
      * @brief 停止应用或卸载组件时，在受管协程中停止该组件。
      * @param deadline 本轮停止或卸载的绝对期限；重试使用新一轮的期限。
      * @return 失败时框架记录 LifecycleFailures 并保留组件，以便重试。
      */
-    virtual result<void> OnStop(bbt::co::Deadline deadline) {
+    bbt_co_async virtual result<void> OnStop(bbt::co::Deadline deadline) {
         (void)deadline;
         return result<void>::ok();
     }

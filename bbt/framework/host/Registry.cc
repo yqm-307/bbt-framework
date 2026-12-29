@@ -83,16 +83,16 @@ std::uint64_t IssueRegistryId() noexcept {
 
 }
 
-bbt::co::WaitStatus Registry::WaitList::WaitUntilReady(std::mutex& mutex,
-                                                       const std::shared_ptr<bbt::co::sync::CoWaiter>& waiter,
-                                                       const std::function<bool()>& ready, const bbt::co::WaitOptions& options) {
+bbt_co_async bbt::co::WaitStatus Registry::WaitList::WaitUntilReady(std::mutex& mutex,
+                                                                    const std::shared_ptr<bbt::co::sync::CoWaiter>& waiter,
+                                                                    const std::function<bool()>& ready, const bbt::co::WaitOptions& options) {
     for (;;) {
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (ready())
                 return bbt::co::WaitStatus::Completed;
         }
-        const auto status = waiter->WaitWithCallback(options, [&] {
+        const auto status = bbt_co_await waiter->WaitWithCallback(options, [&] {
             bool done;
             {
                 std::lock_guard<std::mutex> lock(mutex);
@@ -117,15 +117,12 @@ bbt::co::WaitStatus Registry::WaitList::WaitUntilReady(std::mutex& mutex,
     }
 }
 
-void Registry::WaitList::NotifyAll(std::unique_lock<std::mutex> lock,
-                                   std::condition_variable* cv) {
+void Registry::WaitList::NotifyAll(std::unique_lock<std::mutex> lock) {
     decltype(m_waiters) waiters;
     waiters.swap(m_waiters);
     lock.unlock();
     for (const auto& waiter : waiters)
         waiter->Notify();
-    if (cv)
-        cv->notify_all();
 }
 
 result<RegistryEntry*> Registry::CreateEntryLocked(
@@ -411,7 +408,10 @@ Registry::SetStateAndGetEvents(const ObjectId& id, ObjectState s,
 }
 
 void Registry::DispatchEvents(ObserverEvents events) {
-    for (const auto& [token, ev] : events) {
+    const auto coroutine_id = bbt::co::GetLocalCoroutineId();
+    for (const auto& event : events) {
+        const auto token = event.first;
+        const auto& ev = event.second;
         try {
             ObjectObserver callback;
             {
@@ -420,13 +420,11 @@ void Registry::DispatchEvents(ObserverEvents events) {
                 if (it == m_observers.end() || !it->second.active)
                     continue;
                 callback = it->second.callback;
-                ++it->second.in_flight;
+                it->second.in_flight.push_back(coroutine_id);
             }
             auto release = boost::scope::make_scope_exit([&] {
                 callback = nullptr;
-                std::unique_lock<std::mutex> lk(m_mtx);
-                --m_observers.find(token)->second.in_flight;
-                m_observer_waiters.NotifyAll(std::move(lk), &m_cv);
+                _ReleaseObserver(token, coroutine_id);
             });
             callback(ev);
         } catch (...) {
@@ -465,12 +463,8 @@ void Registry::EndOpLocked(RegistryEntry& e) {
 /**
  * ---- 观察 ----
  *
- * ObserverRecord 的 callback lease：DispatchEvents 在锁外取 lease（++
- * in_flight）再执行业务回调；Revoke 先标 active=false 阻塞新派发，
- * 并等已派发 lease 归零后抹除记录与闭包——callback 捕获对象不会在
- * 回调仍在途时被销毁。
+ * 撤销和接纳回调共用一把锁。只有取得租约的派发可以越过撤销点继续执行。
  */
-
 result<ObserverToken> Registry::Observe(const ObjectHandle& observer,
                                         const ObjectHandle& target,
                                         ObjectObserver callback) {
@@ -518,53 +512,53 @@ result<ObserverToken> Registry::Observe(const ObjectHandle& observer,
 }
 
 void Registry::RevokeObserver(std::uint64_t token_id) noexcept {
-    /**
-     * 锁内撤销 + 等在途 lease 归零 + 抹除记录（闭包随之销毁）。
-     * 双域等待：协程内不阻塞 worker（挂起在 m_observer_waiters）。
-     */
-    {
-        std::unique_lock<std::mutex> lk(m_mtx);
-        auto it = m_observers.find(token_id);
-        if (it == m_observers.end())
-            return;
-        it->second.active = false;
-    }
-    _WaitObserversDone([this, token_id] {
-        auto it = m_observers.find(token_id);
-        return it == m_observers.end() || it->second.in_flight == 0;
-    });
-    decltype(m_observers)::node_type retired;
-    {
-        std::lock_guard<std::mutex> lk(m_mtx);
-        retired = m_observers.extract(token_id);
-    }
+    std::unique_lock<std::mutex> lk(m_mtx);
+    auto it = m_observers.find(token_id);
+    if (it == m_observers.end())
+        return;
+    it->second.active = false;
+    if (it->second.in_flight.empty() && !it->second.retiring)
+        _RetireObserverLocked(it, std::move(lk));
 }
 
-void Registry::_WaitObserversDone(
-    const std::function<bool()>& done) noexcept {
-    if (bbt::co::IsInCoroutineContext()) {
-        {
-            std::lock_guard<std::mutex> lk(m_mtx);
-            if (done())
-                return;
-        }
-        /**
-         * 协程域：CoWaiter 挂起不阻塞 worker；谓词在锁内复查，等待异常
-         * （AlreadyWaiting/Cancelled 等非 Completed 状态）时降级为
-         * 让出后轮询——撤销语义必须到达，不能把错误透成 noexcept 失败。
-         */
-        auto waiter = bbt::co::sync::CoWaiter::Create();
-        while (m_observer_waiters.WaitUntilReady(m_mtx, waiter, done, {}) !=
-               bbt::co::WaitStatus::Completed) {
-            bbtco_sleep(1);
-        }
-    } else {
-        /**
-         * native 域：m_cv 谓词等待（DispatchEvents 归还 lease 后唤醒）。
-         */
-        std::unique_lock<std::mutex> lk(m_mtx);
-        m_cv.wait(lk, done);
+/**
+ * 保留退役占位直到闭包析构结束，使排空不会与锁外销毁并发释放对象 owner。
+ */
+void Registry::_RetireObserverLocked(ObserverMap::iterator observer, std::unique_lock<std::mutex> lock) noexcept {
+    observer->second.retiring = true;
+    ObjectObserver callback;
+    callback.swap(observer->second.callback);
+    lock.unlock();
+    callback = nullptr;
+    lock.lock();
+    m_observers.erase(observer);
+    m_observer_waiters.NotifyAll(std::move(lock));
+}
+
+void Registry::_ReleaseObserver(std::uint64_t token_id, std::uint64_t coroutine_id) noexcept {
+    std::unique_lock<std::mutex> lk(m_mtx);
+    auto it = m_observers.find(token_id);
+    auto& rec = it->second;
+    rec.in_flight.erase(std::find(rec.in_flight.begin(), rec.in_flight.end(), coroutine_id));
+    if (!rec.active && rec.in_flight.empty())
+        _RetireObserverLocked(it, std::move(lk));
+}
+
+bbt_co_async result<void> Registry::CoRevokeObserver(std::uint64_t token_id, bbt::co::Deadline deadline) {
+    const auto coroutine_id = bbt::co::GetLocalCoroutineId();
+    if (coroutine_id == 0)
+        return result<void>::err(MakeError(ErrorCode::InvalidContext, "observer revoke requires coroutine context"));
+    {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        const auto it = m_observers.find(token_id);
+        if (it == m_observers.end())
+            return result<void>::ok();
+        const auto& in_flight = it->second.in_flight;
+        if (std::find(in_flight.begin(), in_flight.end(), coroutine_id) != in_flight.end())
+            return result<void>::err(MakeError(ErrorCode::InvalidContext, "observer callback cannot wait for itself"));
     }
+    RevokeObserver(token_id);
+    return bbt_co_await _WaitCoDrain(m_observer_waiters, [&] { return m_observers.find(token_id) == m_observers.end(); }, deadline, "observer revoke did not complete");
 }
 
 bool Registry::ObserverActive(std::uint64_t token_id) const noexcept {
@@ -579,41 +573,33 @@ void Registry::RevokeObserversOfLocked(std::string_view observer_id) {
             rec.active = false;
 }
 
-bool Registry::_ObserversDrainedLocked(const ObjectId& observer_id) const {
-    return std::none_of(m_observers.begin(), m_observers.end(), [&](const auto& item) {
-        return item.second.observer_id == observer_id && !item.second.active && item.second.in_flight != 0;
-    });
-}
-
 /**
  * 逐条摘出，闭包析构在锁外执行，避免析构回入 Registry 时死锁。
  */
 void Registry::_EraseInactiveObserversOf(const ObjectId& observer_id) {
     for (;;) {
-        decltype(m_observers)::node_type retired;
-        {
-            std::lock_guard<std::mutex> lk(m_mtx);
-            auto it = std::find_if(m_observers.begin(), m_observers.end(), [&](const auto& item) {
-                const auto& rec = item.second;
-                return rec.observer_id == observer_id && !rec.active && rec.in_flight == 0;
-            });
-            if (it == m_observers.end())
-                return;
-            retired = m_observers.extract(it);
-        }
+        std::unique_lock<std::mutex> lk(m_mtx);
+        auto it = std::find_if(m_observers.begin(), m_observers.end(), [&](const auto& item) {
+            const auto& rec = item.second;
+            return rec.observer_id == observer_id && !rec.active && rec.in_flight.empty() && !rec.retiring;
+        });
+        if (it == m_observers.end())
+            return;
+        _RetireObserverLocked(it, std::move(lk));
     }
 }
 
-result<void> Registry::DrainObserversOf(const ObjectId& observer_id, bbt::co::Deadline deadline) {
-    auto drained = _WaitCoDrain(m_observer_waiters, [&] { return _ObserversDrainedLocked(observer_id); }, deadline, "observer drain did not complete");
-    if (drained)
-        _EraseInactiveObserversOf(observer_id);
-    return drained;
+bbt_co_async result<void> Registry::DrainObserversOf(const ObjectId& observer_id, bbt::co::Deadline deadline) {
+    return bbt_co_await DrainInactiveObserversOf(observer_id, deadline);
 }
 
-void Registry::DrainInactiveObserversOf(const ObjectId& observer_id) noexcept {
-    _WaitObserversDone([&] { return _ObserversDrainedLocked(observer_id); });
+bbt_co_async result<void> Registry::DrainInactiveObserversOf(const ObjectId& observer_id, bbt::co::Deadline deadline) {
+    if (!bbt::co::IsInCoroutineContext())
+        return result<void>::err(MakeError(ErrorCode::InvalidContext, "observer drain requires coroutine context"));
     _EraseInactiveObserversOf(observer_id);
+    return bbt_co_await _WaitCoDrain(m_observer_waiters, [&] { return std::none_of(m_observers.begin(), m_observers.end(), [&](const auto& item) {
+                                                                   return item.second.observer_id == observer_id && !item.second.active;
+                                                               }); }, deadline, "observer drain did not complete");
 }
 
 bool Registry::OwnsHandle(const ObjectHandle& h) const noexcept {
@@ -795,9 +781,9 @@ void Registry::RetireTargetBindingsLocked(RegistryEntry& target) {
                    bindings.end());
 }
 
-result<void> Registry::DrainSubjectBorrows(const ObjectId& subject_id,
-                                           bbt::co::Deadline deadline) {
-    return _WaitCoDrain(m_borrow_waiters, [&] {
+bbt_co_async result<void> Registry::DrainSubjectBorrows(const ObjectId& subject_id,
+                                                        bbt::co::Deadline deadline) {
+    return bbt_co_await _WaitCoDrain(m_borrow_waiters, [&] {
         for (const auto& target : m_entries) {
             for (const auto& binding : target.bindings) {
                 if (binding.subject_id == subject_id && binding.borrows != 0)
@@ -827,18 +813,23 @@ void Registry::ReleaseBorrow(const ObjectId& component_id,
             break;
         }
     }
-    m_borrow_waiters.NotifyAll(std::move(lk), &m_cv);
+    m_borrow_waiters.NotifyAll(std::move(lk));
 }
 
-result<void> Registry::_WaitCoDrain(WaitList& waiters, const std::function<bool()>& ready,
-                                    bbt::co::Deadline deadline, const char* context) {
+bbt_co_async result<void> Registry::_WaitCoDrain(WaitList& waiters, const std::function<bool()>& ready,
+                                                 bbt::co::Deadline deadline, const char* context) {
     if (!bbt::co::IsInCoroutineContext())
         return result<void>::err(MakeError(ErrorCode::InvalidContext,
                                            "drain requires coroutine context"));
+    {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        if (ready())
+            return result<void>::ok();
+    }
     bbt::co::WaitOptions wait;
     wait.deadline = deadline;
     const auto waiter = bbt::co::sync::CoWaiter::Create();
-    const auto status = waiters.WaitUntilReady(m_mtx, waiter, ready, wait);
+    const auto status = bbt_co_await waiters.WaitUntilReady(m_mtx, waiter, ready, wait);
     if (status == bbt::co::WaitStatus::Completed)
         return result<void>::ok();
     const auto code = status == bbt::co::WaitStatus::TimedOut
@@ -849,17 +840,17 @@ result<void> Registry::_WaitCoDrain(WaitList& waiters, const std::function<bool(
     return result<void>::err(MakeError(code, context));
 }
 
-result<void> Registry::WaitBorrowsDrained(
+bbt_co_async result<void> Registry::WaitBorrowsDrained(
     std::string_view component_id, bbt::co::Deadline deadline) {
-    return _WaitCoDrain(m_borrow_waiters, [&] {
+    return bbt_co_await _WaitCoDrain(m_borrow_waiters, [&] {
         const auto* e = FindEntryLocked(component_id);
         return !e || e->component_borrows == 0; }, deadline, "borrow wait did not complete");
 }
 
-result<void> Registry::WaitBindingDrained(
+bbt_co_async result<void> Registry::WaitBindingDrained(
     const ObjectId& component_id, const ObjectId& subject_id,
     std::uint64_t binding_generation, bbt::co::Deadline deadline) {
-    return _WaitCoDrain(m_borrow_waiters, [&] {
+    return bbt_co_await _WaitCoDrain(m_borrow_waiters, [&] {
         const auto* e = FindEntryLocked(component_id);
         if (!e)
             return true;
@@ -933,11 +924,10 @@ void Registry::_NoteExecutionSettled(const ObjectId& id, bool stop_completed,
             w = e->hook_settled_waiter;
         }
     }
+
     /**
-     * Notify 在锁外：Notify 链路会触发协程唤醒/驱动回调，不阻塞 Registry
-     * 临界区；m_cv 唤醒宿主等待者同样不持锁（m_cv 谓词在锁内复查）。
+     * Notify 可能触发调度器工作，不占用 Registry 临界区。
      */
-    m_cv.notify_all();
     if (w)
         w->Notify();
 }
@@ -1223,7 +1213,7 @@ RegistryStats Registry::Stats() const noexcept {
     for (const auto& [_, observer] : m_observers) {
         if (observer.active)
             ++stats.active_observers;
-        stats.observer_callbacks_inflight += observer.in_flight;
+        stats.observer_callbacks_inflight += observer.in_flight.size();
     }
     return stats;
 }

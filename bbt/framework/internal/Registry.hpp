@@ -18,7 +18,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -171,11 +170,8 @@ public:
     /* 收口重试跳过已完成的 hook，包括等待超时后才成功的 OnStop。 */
     bool stop_hook_done = false;
     bool uninstall_hook_done = false;
-    /**
-     * 协程侧的「在途 hook 归零」等待位：宿主路径等 m_cv，Co* 入口不能
-     * 在 worker 上 std::cv 阻塞，改在本 waiter 上挂起；任务体结束经
-     * NoteHookSettled 在计数归零时 Notify。懒创建（仅协程等待时分配）。
-     */
+
+    /* 在途 hook 归零时由 NoteHookSettled 唤醒；仅在有协程等待时分配。 */
     std::shared_ptr<bbt::co::sync::CoWaiter> hook_settled_waiter;
 
     /**
@@ -198,9 +194,8 @@ public:
 /**
  * @brief 一条观察者注册：谁在看哪个对象，以及它的在途回调租约。
  *
- * 状态变更先生成待派发事件快照；真正派发时在 `m_mtx` 下复查 active 并
- * 增加 `in_flight`，再于锁外调用回调。Revoke 在同一把锁下标记 inactive，
- * 并等待已取得 lease 的回调归零后移除注册记录。待派发快照只存 token id。
+ * 在 `m_mtx` 下检查 active 并登记在途回调；回调和闭包析构均在锁外执行。
+ * 待派发快照只存 token id，撤销后未获租约的快照不再派发。
  */
 struct ObserverRecord {
     std::uint64_t id = 0;
@@ -210,12 +205,12 @@ struct ObserverRecord {
     std::uint64_t target_generation = 0;
     ObjectObserver callback;
     bool active = true;
-    /**
-     * 在途 callback lease：DispatchEvents 在锁内 ++、回调归还后 --。
-     * 「查 active + ++in_flight」与 Revoke 的「标 inactive + 等归零 +
-     * 抹除」同受 m_mtx 串行化，无锁外窗口；回调执行期记录不可抹除。
-     */
-    std::size_t in_flight = 0;
+
+    /* 每次回调一条，允许同一协程重入；用于拒绝等待自身的租约。 */
+    std::vector<std::uint64_t> in_flight;
+
+    /* 闭包正在锁外析构；排空方仍须等待摘除。 */
+    bool retiring = false;
 };
 
 using ObserverEvents = std::vector<std::pair<std::uint64_t, ObjectStateEvent>>;
@@ -302,15 +297,6 @@ public:
     }
 
     std::mutex& Mutex() noexcept { return m_mtx; }
-    /**
-     * hook 完成通知：hook 任务结束（正常或异常终态）时唤醒所有等待者
-     * （borrow 归零通知共用 m_cv）。调用方已持 m_mtx 时经本方法等待：
-     * 谓词在锁内复查，超时返回 false。宿主线程专用——协程内调用会阻塞
-     * worker（协程路径不得经此等待，用 Busy 语义）。
-     */
-    template <class Pred>
-    bool MutexCvWait(std::unique_lock<std::mutex>& lk,
-                     bbt::co::Deadline deadline, Pred&& pred);
 
     /**
      * 锁内稳定迭代：返回全部条目的 ObjectId（指针/引用会随 erase 失效，
@@ -387,24 +373,25 @@ public:
     result<ObserverToken> Observe(const ObjectHandle& observer,
                                   const ObjectHandle& target,
                                   ObjectObserver callback);
+
     /**
-     * 逻辑撤销：标记 active=false，并阻塞至已取得 callback lease 的回调归零
-     * 后抹除注册记录；尚未派发的事件快照会被跳过。
+     * 逻辑撤销：标记 inactive；没有在途回调时立即退役，否则由最后一个租约退役。
      */
     void RevokeObserver(std::uint64_t token_id) noexcept;
+    bbt_co_async result<void> CoRevokeObserver(std::uint64_t token_id, bbt::co::Deadline deadline);
     bool ObserverActive(std::uint64_t token_id) const noexcept;
     /**
      * observer 对象卸载时撤销其全部 token。Locked 版供已持锁路径调用：
      * 只标记 inactive；调用方解锁后继续排空。
      */
     void RevokeObserversOfLocked(std::string_view observer_id);
-    result<void> DrainObserversOf(const ObjectId& observer_id, bbt::co::Deadline deadline);
+    bbt_co_async result<void> DrainObserversOf(const ObjectId& observer_id, bbt::co::Deadline deadline);
     /**
      * 排空并抹除指定对象的 inactive observer 记录（等其 in_flight 归零；
      * 调用方不得持 m_mtx）。已取得 lease 的回调在返回前完成；尚未派发的
      * 事件快照会被跳过。
      */
-    void DrainInactiveObserversOf(const ObjectId& observer_id) noexcept;
+    bbt_co_async result<void> DrainInactiveObserversOf(const ObjectId& observer_id, bbt::co::Deadline deadline);
 
     /**
      * ---- handle 观察面 ----
@@ -437,17 +424,17 @@ public:
     void RetireBindingLocked(RegistryEntry& target, Binding& binding, bool drain);
     void RetireSubjectBindingsLocked(const ObjectId& subject_id);
     void RetireTargetBindingsLocked(RegistryEntry& target);
-    result<void> DrainSubjectBorrows(const ObjectId& subject_id,
-                                     bbt::co::Deadline deadline);
+    bbt_co_async result<void> DrainSubjectBorrows(const ObjectId& subject_id,
+                                                  bbt::co::Deadline deadline);
     void ReleaseBorrow(const ObjectId& component_id,
                        const ObjectId& subject_id,
                        std::uint64_t binding_generation) noexcept;
-    result<void> WaitBorrowsDrained(std::string_view component_id,
-                                    bbt::co::Deadline deadline);
-    result<void> WaitBindingDrained(const ObjectId& component_id,
-                                    const ObjectId& subject_id,
-                                    std::uint64_t binding_generation,
-                                    bbt::co::Deadline deadline);
+    bbt_co_async result<void> WaitBorrowsDrained(std::string_view component_id,
+                                                 bbt::co::Deadline deadline);
+    bbt_co_async result<void> WaitBindingDrained(const ObjectId& component_id,
+                                                 const ObjectId& subject_id,
+                                                 std::uint64_t binding_generation,
+                                                 bbt::co::Deadline deadline);
     bool EraseBindingLocked(RegistryEntry& target,
                             const ObjectId& subject_id, std::uint64_t generation);
 
@@ -455,7 +442,7 @@ public:
                            std::function<void(ObjectStopToken)> task);
     void RequestObjectTaskStop(const ObjectId& id);
     void RequestAllTaskStops();
-    result<void> DrainManagedTasks(const ObjectId& id, bbt::co::Deadline deadline);
+    bbt_co_async result<void> DrainManagedTasks(const ObjectId& id, bbt::co::Deadline deadline);
     bool IsManagedTaskExecution();
 
     /**
@@ -465,9 +452,9 @@ public:
     bool HookInFlightLocked(const RegistryEntry& e) const noexcept {
         return e.hooks_in_flight > 0;
     }
+
     /**
-     * 协程等待位（懒创建）：Co* 入口遇前序在途 hook 时在其上挂起至归零；
-     * 宿主路径仍走 m_cv（MutexCvWait），两等待域共享同一 hooks_in_flight。
+     * 协程等待位（懒创建）：Co* 入口遇前序在途 hook 时在其上挂起至归零。
      */
     std::shared_ptr<bbt::co::sync::CoWaiter>
     HookSettledWaiterLocked(RegistryEntry& e) {
@@ -598,15 +585,15 @@ private:
 
     class WaitList {
     public:
-        bbt::co::WaitStatus WaitUntilReady(std::mutex& mutex,
-                                           const std::shared_ptr<bbt::co::sync::CoWaiter>& waiter,
-                                           const std::function<bool()>& ready,
-                                           const bbt::co::WaitOptions& options);
+        bbt_co_async bbt::co::WaitStatus WaitUntilReady(std::mutex& mutex,
+                                                        const std::shared_ptr<bbt::co::sync::CoWaiter>& waiter,
+                                                        const std::function<bool()>& ready,
+                                                        const bbt::co::WaitOptions& options);
 
         /**
          * 接收修改谓词状态的同一把锁，保证摘除与状态更新之间没有登记插入。
          */
-        void NotifyAll(std::unique_lock<std::mutex> lock, std::condition_variable* cv = nullptr);
+        void NotifyAll(std::unique_lock<std::mutex> lock);
 
     private:
         std::vector<std::shared_ptr<bbt::co::sync::CoWaiter>> m_waiters;
@@ -617,22 +604,17 @@ private:
     void RecordTaskFailure(const ManagedTask& lease, const char* message) noexcept;
     friend struct StopSignal;
 
-    result<void> _WaitCoDrain(WaitList& waiters, const std::function<bool()>& ready,
-                              bbt::co::Deadline deadline, const char* context);
+    bbt_co_async result<void> _WaitCoDrain(WaitList& waiters, const std::function<bool()>& ready,
+                                           bbt::co::Deadline deadline, const char* context);
     void _RegisterInboundExecution(std::uint64_t coroutine_id);
     void _UnregisterInboundExecution(std::uint64_t coroutine_id) noexcept;
     bool _IsInboundExecution(std::uint64_t coroutine_id) const noexcept;
     void _NoteExecutionSettled(const ObjectId& id, bool stop_completed,
                                bool dispatch_lease) noexcept;
-    /**
-     * observer lease 排空等待（双域）：协程内挂起在 m_observer_waiters
-     * 上的 CoWaiter，native 线程走 m_cv；谓词每次均在 m_mtx 内复查。
-     * 供 noexcept 撤销路径使用——协程等待无期限（撤销终态唯一），
-     * 等待通道异常时降级为让出后轮询，不吞责任也不死等断言。
-     */
-    bool _ObserversDrainedLocked(const ObjectId& observer_id) const;
+    using ObserverMap = std::map<std::uint64_t, ObserverRecord>;
+    void _RetireObserverLocked(ObserverMap::iterator observer, std::unique_lock<std::mutex> lock) noexcept;
+    void _ReleaseObserver(std::uint64_t token_id, std::uint64_t coroutine_id) noexcept;
     void _EraseInactiveObserversOf(const ObjectId& observer_id);
-    void _WaitObserversDone(const std::function<bool()>& done) noexcept;
     WaitList m_borrow_waiters;
     WaitList m_observer_waiters;
     WaitList m_task_waiters;
@@ -650,17 +632,13 @@ private:
     /* 入站业务执行协程计数（按协程 id，支持嵌套登记），受 m_mtx 保护。 */
     std::unordered_map<std::uint64_t, std::size_t> m_inbound_coroutines;
 
-    /**
-     * borrow/lease 归零唤醒
-     */
-    std::condition_variable m_cv;
     std::deque<RegistryEntry> m_entries;
     std::vector<std::shared_ptr<const RegisteredType>> m_types;
     /**
      * id → deque 下标
      */
     std::unordered_map<std::string, std::size_t> m_index;
-    std::map<std::uint64_t, ObserverRecord> m_observers;
+    ObserverMap m_observers;
     std::uint64_t m_next_observer_id = 1;
     std::uint64_t m_next_generation = 1;
     /**

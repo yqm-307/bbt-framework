@@ -3,12 +3,16 @@
 namespace bbt::framework {
 
 template <auto MemberPtr>
-result<void> CoApp::PublishComponentMethod(const ObjectHandle& service, std::string_view role, std::string method_name) {
+bbt_co_domain_only result<void> CoApp::PublishComponentMethod(const ObjectHandle& service, std::string_view role, std::string method_name) {
+    if (auto ctx = _CheckCoContext(); !ctx)
+        return ctx;
     return _PublishComponentMethod(service, detail::MakeRoleMethod<MemberPtr>(role, std::move(method_name)));
 }
 
 template <auto MemberPtr, class Req, class Resp>
-result<void> CoApp::PublishComponentProtoMethod(const ObjectHandle& service, std::string_view role, std::string method_name) {
+bbt_co_domain_only result<void> CoApp::PublishComponentProtoMethod(const ObjectHandle& service, std::string_view role, std::string method_name) {
+    if (auto ctx = _CheckCoContext(); !ctx)
+        return ctx;
     return _PublishComponentMethod(service, detail::MakeRoleMethod<MemberPtr, Req, Resp>(role, std::move(method_name)));
 }
 
@@ -91,7 +95,9 @@ result<detail::RegisteredType> CoApp::_MakeType(std::string type_key, Spec spec)
 }
 
 template <class S>
-result<TypeId> CoApp::RegisterServiceType(std::string type_key, ServiceTypeSpec spec) {
+bbt_co_domain_only result<TypeId> CoApp::RegisterServiceType(std::string type_key, ServiceTypeSpec spec) {
+    if (auto ctx = _CheckCoContext(); !ctx)
+        return result<TypeId>::err(std::move(ctx.error()));
     auto type = _MakeType<S, CoServiceBase>(std::move(type_key), std::move(spec));
     if (!type)
         return result<TypeId>::err(std::move(type.error()));
@@ -99,7 +105,9 @@ result<TypeId> CoApp::RegisterServiceType(std::string type_key, ServiceTypeSpec 
 }
 
 template <class C>
-result<TypeId> CoApp::RegisterComponentType(std::string type_key, ComponentTypeSpec spec) {
+bbt_co_domain_only result<TypeId> CoApp::RegisterComponentType(std::string type_key, ComponentTypeSpec spec) {
+    if (auto ctx = _CheckCoContext(); !ctx)
+        return result<TypeId>::err(std::move(ctx.error()));
     auto type = _MakeType<C, CoComponent>(std::move(type_key), std::move(spec));
     if (!type)
         return result<TypeId>::err(std::move(type.error()));
@@ -157,11 +165,11 @@ bbt_co_async result<void> CoApp::CoInstallService(std::string instance_name, Ser
     const auto registered = _FindRegisteredType(typeid(S));
     auto installed = [&] {
         if (registered)
-            return _InstallServiceImpl(*registered, std::move(instance_name), std::move(options));
+            return bbt_co_await _InstallServiceImpl(*registered, std::move(instance_name), std::move(options));
         auto type = _MakeType<S, CoServiceBase>(CoServiceStaticName<S>::Get(), ServiceTypeSpec{});
         if (!type)
             return result<ObjectHandle>::err(std::move(type.error()));
-        return _InstallServiceImpl(type.value(), std::move(instance_name), std::move(options));
+        return bbt_co_await _InstallServiceImpl(type.value(), std::move(instance_name), std::move(options));
     }();
     if (!installed)
         return result<void>::err(std::move(installed.error()));
@@ -238,7 +246,7 @@ bbt_co_async result<void> CoApp::CoUnbindComponent(
         return result<void>::err(std::move(ctx.error()));
     static_assert(std::is_base_of_v<CoComponent, C>,
                   "CoUnbindComponent: C must derive from CoComponent");
-    return _UnbindComponentImpl(&typeid(C), subject, slot, &placement, nullptr);
+    return bbt_co_await _UnbindComponentImpl(&typeid(C), subject, slot, &placement, nullptr);
 }
 
 template <class C>
@@ -249,7 +257,7 @@ bbt_co_async result<void> CoApp::CoUnbindComponent(
         return result<void>::err(std::move(ctx.error()));
     static_assert(std::is_base_of_v<CoComponent, C>,
                   "CoUnbindComponent: C must derive from CoComponent");
-    return _UnbindComponentImpl(&typeid(C), subject, name, &placement, &life);
+    return bbt_co_await _UnbindComponentImpl(&typeid(C), subject, name, &placement, &life);
 }
 
 }

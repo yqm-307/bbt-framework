@@ -19,7 +19,7 @@ namespace bbt::framework {
 class OrderedSession;
 class ServiceCaller;
 
-class OrderedStamp {
+class OrderedStamp : public bbt::co::CoRuntimeOnly {
 public:
     OrderedStamp(const OrderedStamp&) noexcept = default;
     OrderedStamp& operator=(const OrderedStamp&) noexcept = default;
@@ -65,7 +65,7 @@ struct CallOptions {
  * 外部代码无法命名或构造，票据字段不可由业务修改。
  * 拷贝 OrderedStamp 共享同一票据，保证重发校验使用首次绑定的内容。
  */
-struct OrderedStamp::State {
+struct OrderedStamp::State : public bbt::co::CoRuntimeOnly {
     State(std::uint64_t sequence, std::string request_id,
           std::weak_ptr<OrderedSession> issuer)
         : ticket(sequence, std::move(request_id)), session(std::move(issuer)) {}

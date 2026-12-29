@@ -24,8 +24,15 @@ std::mutex g_scope_mtx;
 /* 按协程 id 索引；跨 worker 迁移时 id 不变。 */
 std::unordered_map<std::uint64_t, std::vector<ScopeEntry>> g_co_scopes;
 
-/* 与 g_co_scopes 一起受 g_scope_mtx 保护；active_coroutines 在读取时取表大小。 */
-RequestScopeStats g_scope_stats;
+static_assert(std::atomic<std::size_t>::is_always_lock_free);
+static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+
+std::atomic<std::size_t> g_active_coroutines{0};
+std::atomic<std::size_t> g_active_scopes{0};
+std::atomic<std::size_t> g_peak_active_scopes{0};
+std::atomic<std::uint64_t> g_entered_total{0};
+std::atomic<std::uint64_t> g_exited_total{0};
+std::atomic<std::uint64_t> g_ignored_invalid_total{0};
 
 void EraseScopeEntry(std::uint64_t co_id, std::uint64_t token) {
     auto it = g_co_scopes.find(co_id);
@@ -35,13 +42,15 @@ void EraseScopeEntry(std::uint64_t co_id, std::uint64_t token) {
     for (auto e = stack.rbegin(); e != stack.rend(); ++e) {
         if (e->token == token) {
             stack.erase(std::next(e).base());
-            --g_scope_stats.active_scopes;
-            ++g_scope_stats.exited_total;
+            g_active_scopes.fetch_sub(1, std::memory_order_relaxed);
+            g_exited_total.fetch_add(1, std::memory_order_relaxed);
             break;
         }
     }
-    if (stack.empty())
+    if (stack.empty()) {
         g_co_scopes.erase(it);
+        g_active_coroutines.fetch_sub(1, std::memory_order_relaxed);
+    }
 }
 
 }
@@ -53,11 +62,11 @@ RequestScope::RequestScope(std::shared_ptr<const RequestContext> ctx, [[maybe_un
       m_diag_flag(0)
 #endif
 {
-    std::lock_guard<std::mutex> lk(g_scope_mtx);
     if (!ctx_ || co_id_ == 0) {
-        ++g_scope_stats.ignored_invalid_total;
+        g_ignored_invalid_total.fetch_add(1, std::memory_order_relaxed);
         return;
     }
+    std::lock_guard<std::mutex> lk(g_scope_mtx);
     token_ = g_next_scope_token.fetch_add(1, std::memory_order_relaxed);
     auto [it, inserted] = g_co_scopes.try_emplace(co_id_);
     try {
@@ -67,8 +76,12 @@ RequestScope::RequestScope(std::shared_ptr<const RequestContext> ctx, [[maybe_un
             g_co_scopes.erase(it);
         throw;
     }
-    ++g_scope_stats.entered_total;
-    g_scope_stats.peak_active_scopes = std::max(g_scope_stats.peak_active_scopes, ++g_scope_stats.active_scopes);
+    if (inserted)
+        g_active_coroutines.fetch_add(1, std::memory_order_relaxed);
+    g_entered_total.fetch_add(1, std::memory_order_relaxed);
+    const auto active = g_active_scopes.fetch_add(1, std::memory_order_relaxed) + 1;
+    g_peak_active_scopes.store(std::max(g_peak_active_scopes.load(std::memory_order_relaxed), active),
+                               std::memory_order_relaxed);
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
     if (const auto diag_gen = diagnostics::detail::ActiveGeneration(); diag_gen != 0) {
         const auto& stack = it->second;
@@ -94,10 +107,12 @@ RequestScope::~RequestScope() {
 }
 
 RequestScopeStats GetRequestScopeStats() noexcept {
-    std::lock_guard<std::mutex> lk(g_scope_mtx);
-    auto stats = g_scope_stats;
-    stats.active_coroutines = g_co_scopes.size();
-    return stats;
+    return {g_active_coroutines.load(std::memory_order_relaxed),
+            g_active_scopes.load(std::memory_order_relaxed),
+            g_peak_active_scopes.load(std::memory_order_relaxed),
+            g_entered_total.load(std::memory_order_relaxed),
+            g_exited_total.load(std::memory_order_relaxed),
+            g_ignored_invalid_total.load(std::memory_order_relaxed)};
 }
 
 result<std::shared_ptr<const RequestContext>> CurrentRequestContext() {

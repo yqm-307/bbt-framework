@@ -7,6 +7,8 @@
 #include <memory>
 #include <string>
 
+#include <bbt/coroutine/object/CoRuntimeOnly.hpp>
+
 namespace bbt::framework {
 
 struct OrderedGrant {
@@ -58,7 +60,7 @@ inline constexpr const char* kStreamRejected = "StreamRejected";
 /**
  * @brief 一张票对应一个序号和一个请求编号。首次发送时记录请求内容，以后只能用它重试同一请求。
  */
-class OrderedTicket {
+class OrderedTicket : public bbt::co::CoRuntimeOnly {
 public:
     /**
      * 首次发送时绑定的请求内容：

@@ -1,7 +1,6 @@
 #include <bbt/framework/HostRuntime.hpp>
 #include <bbt/framework/internal/HostGate.hpp>
 
-#include <condition_variable>
 #include <cstdio>
 #include <mutex>
 #include <stdexcept>
@@ -11,20 +10,6 @@
 namespace bbt::framework {
 namespace detail {
 namespace net = bbt::infra::net;
-
-struct HostGate::State {
-    std::mutex mutex;
-    std::condition_variable changed;
-    bool prepared{false};
-    bool entered{false};
-    bool main_done{false};
-    bool finished{false};
-    bool pending{false};
-    bool finalizing{false};
-    std::shared_ptr<net::Engine> engine;
-    net::EngineConfig config;
-    OnRunFailure on_failure;
-};
 
 HostGate::HostGate() : m_state(std::make_unique<State>()) {}
 HostGate::~HostGate() = default;
@@ -86,7 +71,7 @@ bbt_co_native_only std::error_code HostGate::Run() noexcept {
         if (m_state->entered)
             return std::make_error_code(std::errc::device_or_resource_busy);
         m_state->entered = true;
-        m_state->changed.wait(lock, [this] { return m_state->engine || m_state->main_done; });
+        m_state->WaitForPublication(lock);
         if (!m_state->engine)
             return {};
         engine = m_state->engine;

@@ -13,7 +13,7 @@ namespace ecommerce {
 using namespace bbt::framework;
 
 #ifdef EC_STORAGE_AVAILABLE
-result<void> SettlementService::OnStart() {
+bbt_co_async result<void> SettlementService::OnStart() {
     if (!Storage().enabled)
         return result<void>::ok();
     /**

@@ -22,7 +22,7 @@ class CoServiceBase;
  * @brief 可显式交给组件的服务出站能力，不延长源服务或 App 寿命。
  * 使用时须在受管协程内；未接线或失效时不消耗有序票据。
  */
-class ServiceCaller {
+class ServiceCaller : public bbt::co::CoRuntimeOnly {
 public:
     /**
      * @brief 按 options.target 选择目标，继承当前请求预算或使用显式有限期限。

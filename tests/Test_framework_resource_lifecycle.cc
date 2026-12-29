@@ -163,7 +163,7 @@ public:
 protected:
     ~StubResource() noexcept override = default;
 
-    result<void> OnStart() override {
+    bbt_co_async result<void> OnStart() override {
         m_s->create_calls.fetch_add(1);
         if (m_s->fail_create.exchange(false))
             return result<void>::err(fw::MakeError(
@@ -189,7 +189,7 @@ protected:
     /**
      * infra 关闭是同步契约：Close() 返回即物理释放、幂等、noexcept。
      */
-    result<void> OnStop(bbt::co::Deadline) override {
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
         m_s->close_calls.fetch_add(1);
         if (m_s->on_close)
             m_s->on_close();
@@ -691,7 +691,7 @@ public:
 
 protected:
     ~ThrowingResource() noexcept override = default;
-    result<void> OnStart() override {
+    bbt_co_async result<void> OnStart() override {
         throw std::runtime_error("factory boom");
     }
 
@@ -765,7 +765,7 @@ public:
 
 protected:
     ~ThrowingStartResource() noexcept override = default;
-    result<void> OnStart() override {
+    bbt_co_async result<void> OnStart() override {
         m_s->create_calls.fetch_add(1);
         if (!g_scheduler->IsInitialized())
             return result<void>::err(fw::MakeError(
@@ -774,7 +774,7 @@ protected:
         m_s->start_calls.fetch_add(1);
         throw std::runtime_error("start threw");
     }
-    result<void> OnStop(bbt::co::Deadline) override {
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
         m_s->close_calls.fetch_add(1);
         m_s->closed.store(true);
         return result<void>::ok();

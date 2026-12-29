@@ -203,7 +203,7 @@ protected:
         return fw::result<void>::ok();
     }
 
-    fw::result<void> OnStart() override {
+    bbt_co_async fw::result<void> OnStart() override {
         if (auto* obs = std::exchange(obs_, nullptr))
             obs->start_observed = true;
         return fw::result<void>::ok();

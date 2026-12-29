@@ -117,11 +117,11 @@ protected:
         ++install_count;
         return result<void>::ok();
     }
-    result<void> OnStart() override {
+    bbt_co_async result<void> OnStart() override {
         ++start_count;
         return result<void>::ok();
     }
-    result<void> OnStop(bbt::co::Deadline) override {
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
         ++stop_count;
         return result<void>::ok();
     }
@@ -296,7 +296,7 @@ protected:
         }
         return result<void>::ok();
     }
-    result<void> OnStart() override {
+    bbt_co_async result<void> OnStart() override {
         if (bbt::co::GetLocalCoroutineId() != 0)
             ++s_onstart_co;
 
@@ -317,7 +317,7 @@ protected:
         }
         return result<void>::ok();
     }
-    result<void> OnStop(bbt::co::Deadline) override {
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
         if (bbt::co::GetLocalCoroutineId() != 0)
             ++s_onstop_co;
         return result<void>::ok();
@@ -368,14 +368,14 @@ public:
 protected:
     ~DepComponent() noexcept override = default;
 
-    result<void> OnStart() override {
+    bbt_co_async result<void> OnStart() override {
         if (bbt::co::GetLocalCoroutineId() != 0)
             ++s_start_co;
         std::lock_guard<std::mutex> lk(s_order_mtx);
         s_order.push_back("start:" + std::to_string(m_tag));
         return result<void>::ok();
     }
-    result<void> OnStop(bbt::co::Deadline) override {
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
         if (bbt::co::GetLocalCoroutineId() != 0)
             ++s_stop_co;
         const int ms = s_suspend_ms.load();
@@ -418,12 +418,12 @@ public:
 protected:
     ~UserComponent() noexcept override = default;
 
-    result<void> OnStart() override {
+    bbt_co_async result<void> OnStart() override {
         std::lock_guard<std::mutex> lk(DepComponent::s_order_mtx);
         DepComponent::s_order.push_back("start:U");
         return result<void>::ok();
     }
-    result<void> OnStop(bbt::co::Deadline) override {
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
         std::lock_guard<std::mutex> lk(DepComponent::s_order_mtx);
         DepComponent::s_order.push_back("stop:U");
         return result<void>::ok();
@@ -469,7 +469,7 @@ protected:
             throw std::runtime_error("install probe");
         return result<void>::ok();
     }
-    result<void> OnStart() override { throw 7; }
+    bbt_co_async result<void> OnStart() override { throw 7; }
     void OnUninstall() override { throw std::runtime_error("uninstall probe"); }
 
 private:
@@ -731,7 +731,7 @@ public:
 protected:
     ~PhaseService() noexcept override = default;
 
-    result<void> OnStop(bbt::co::Deadline) override {
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
         s_stop_seq.store(s_seq.fetch_add(1, std::memory_order_relaxed) + 1,
                          std::memory_order_relaxed);
         ++s_stop_entered;
@@ -1827,12 +1827,12 @@ public:
 protected:
     ~GateService() noexcept override = default;
 
-    result<void> OnStart() override {
+    bbt_co_async result<void> OnStart() override {
         if (s_start_gate)
             s_start_gate->Wait();
         return result<void>::ok();
     }
-    result<void> OnStop(bbt::co::Deadline) override {
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
         if (bbt::co::GetLocalCoroutineId() != 0)
             s_onstop_co.store(true);
         ++s_onstop_entered;
@@ -2341,7 +2341,7 @@ public:
 
 protected:
     ~StopCtlComponent() noexcept override = default;
-    result<void> OnStop(bbt::co::Deadline) override {
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
         ++s_stop_calls;
         {
             std::lock_guard<std::mutex> lk(s_mtx);
@@ -2384,12 +2384,12 @@ private:
 
 protected:
     ~FailTagComponent() noexcept override = default;
-    result<void> OnStart() override {
+    bbt_co_async result<void> OnStart() override {
         std::lock_guard<std::mutex> lk(s_order_mtx);
         s_order.push_back("start:" + std::to_string(m_tag));
         return result<void>::ok();
     }
-    result<void> OnStop(bbt::co::Deadline) override {
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
         std::lock_guard<std::mutex> lk(s_order_mtx);
         s_order.push_back("stop:" + std::to_string(m_tag));
         if (s_fail_tag.load(std::memory_order_relaxed) == m_tag)
@@ -2417,7 +2417,7 @@ public:
 
 protected:
     ~DepRetainService() noexcept override = default;
-    result<void> OnStop(bbt::co::Deadline) override {
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
         ++s_stop;
         return result<void>::ok();
     }
@@ -2485,7 +2485,7 @@ private:
 
 protected:
     ~GateStopComponent() noexcept override = default;
-    result<void> OnStop(bbt::co::Deadline) override {
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
         s_stop_enter.Open();
         if (s_stop_release)
             s_stop_release->Wait();
@@ -3035,7 +3035,7 @@ public:
 
 protected:
     ~DrainRetryService() noexcept override { ++s_destroyed; }
-    result<void> OnStop(bbt::co::Deadline) override {
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
         ++s_onstop;
         return result<void>::ok();
     }
@@ -3161,7 +3161,7 @@ public:
 
 protected:
     ~ClosingService() noexcept override = default;
-    result<void> OnStop(bbt::co::Deadline) override {
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
         ++s_onstop_entered;
         if (s_gate)
             s_gate->Wait();
@@ -3367,12 +3367,10 @@ CO_TEST_CASE(unbind_notification_after_borrow_drain) {
 }
 
 /**
- * 借用与订阅的最后持有者换成普通线程：受管任务取出 lease/令牌后移交
- * native 线程析构，Registry 的归还（ReleaseBorrow）与撤销（RevokeObserver）
- * 路径不要求 Co 域——借用计数归零后解绑不再等排空，撤销同时抹除订阅记录
- * 并释放回调闭包。
+ * 在受管协程中销毁借用与订阅：借用归还后解绑可直接完成，
+ * 没有在途回调的订阅在析构时释放闭包。
  */
-CO_TEST_CASE(borrow_and_observer_release_on_native_thread) {
+CO_TEST_CASE(borrow_and_observer_release_in_coroutine) {
     auto app = fw::CoApp::Create(MakeAppOptions());
     BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>(
         "counter", CounterComponent::Options{}));
@@ -3387,38 +3385,17 @@ CO_TEST_CASE(borrow_and_observer_release_on_native_thread) {
 
     auto probe = std::make_shared<int>(7);
     std::weak_ptr<int> weak_probe = probe;
-    auto borrow = bind.value().Borrow();
-    BOOST_REQUIRE(borrow);
-    auto token = bbt_co_await app->CoObserve(
-        app->Handle(), svc_h.value(),
-        [probe](const fw::ObjectStateEvent&) { (void)*probe; });
-    BOOST_REQUIRE(token);
-
-    /**
-     * 移交：线程内读取组件、确认订阅生效，随后在 native 线程显式析构两个
-     * RAII 值——释放发生的执行域就是本用例要锁定的边界。
-     */
-    std::optional<fw::ComponentBorrow<CounterComponent>> cross_borrow{
-        std::move(borrow.value())};
-    std::optional<fw::ObserverToken> cross_token{std::move(token.value())};
-    std::atomic<int> seen{-1};
-    std::atomic<bool> active{false};
-    std::thread native(
-        [b = std::move(cross_borrow), t = std::move(cross_token), &seen, &active]() mutable {
-            seen.store(b->Get().Get(), std::memory_order_release);
-            active.store(t->IsActive(), std::memory_order_release);
-            b.reset();
-            t.reset();
-        });
-    native.join();
-    BOOST_CHECK_EQUAL(seen.load(), 0);
-    BOOST_CHECK(active.load());
-
-    /**
-     * 归还已记账：解绑立即收口（若 native 释放未计入，解绑会超时）；
-     * 撤销已抹除记录，回调闭包随记录释放。
-     */
-    probe.reset();
+    {
+        auto borrow = bind.value().Borrow();
+        BOOST_REQUIRE(borrow);
+        auto token = bbt_co_await app->CoObserve(
+            app->Handle(), svc_h.value(),
+            [probe](const fw::ObjectStateEvent&) { (void)*probe; });
+        BOOST_REQUIRE(token);
+        BOOST_CHECK_EQUAL(borrow.value().Get().Get(), 0);
+        BOOST_CHECK(token.value().IsActive());
+        probe.reset();
+    }
     BOOST_CHECK(weak_probe.expired());
     BOOST_REQUIRE(bbt_co_await app->CoUnbindComponent<CounterComponent>(
         svc_h.value(), "counter"));

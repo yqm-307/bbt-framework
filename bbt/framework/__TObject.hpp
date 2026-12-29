@@ -16,7 +16,7 @@ template <class C>
 ComponentHandle<C> MakeComponentHandle(ComponentBindingSnapshot binding) {
     return ComponentHandle<C>(std::move(binding));
 }
-} // namespace detail
+}
 
 template <class C>
 ComponentBorrow<C>::~ComponentBorrow() noexcept {
@@ -51,6 +51,8 @@ bool ComponentHandle<C>::IsBound() const noexcept {
 
 template <class C>
 std::shared_ptr<C> ComponentHandle<C>::lock() const noexcept {
+    if (!bbt::co::IsInCoroutineContext())
+        return nullptr;
     return std::static_pointer_cast<C>(m_instance.lock());
 }
 

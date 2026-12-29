@@ -14,10 +14,10 @@ struct StopSignal {
         waiters.NotifyAll(std::move(lock));
     }
 
-    bbt::co::WaitStatus Wait(bbt::co::Deadline deadline) {
+    bbt_co_async bbt::co::WaitStatus Wait(bbt::co::Deadline deadline) {
         bbt::co::WaitOptions options;
         options.deadline = deadline;
-        return waiters.WaitUntilReady(mutex, bbt::co::sync::CoWaiter::Create(), [&] { return requested.load(std::memory_order_relaxed); }, options);
+        return bbt_co_await waiters.WaitUntilReady(mutex, bbt::co::sync::CoWaiter::Create(), [&] { return requested.load(std::memory_order_relaxed); }, options);
     }
 
     std::atomic_bool requested{false};
@@ -168,8 +168,8 @@ void Registry::RequestAllTaskStops() {
         signal->Request();
 }
 
-result<void> Registry::DrainManagedTasks(const ObjectId& id, bbt::co::Deadline deadline) {
-    return _WaitCoDrain(m_task_waiters, [&] {
+bbt_co_async result<void> Registry::DrainManagedTasks(const ObjectId& id, bbt::co::Deadline deadline) {
+    return bbt_co_await _WaitCoDrain(m_task_waiters, [&] {
         const auto* e = FindEntryLocked(id);
         return !e || e->managed_tasks_in_flight == 0; }, deadline, "managed tasks have not exited");
 }
@@ -184,7 +184,7 @@ bbt_co_async bbt::co::WaitStatus ObjectStopToken::CoWaitStop(bbt::co::Deadline d
     if (!bbt::co::IsInCoroutineContext() || !m_signal)
         return bbt::co::WaitStatus::InvalidContext;
     const auto signal = m_signal;
-    return signal->Wait(deadline);
+    return bbt_co_await signal->Wait(deadline);
 }
 
 }

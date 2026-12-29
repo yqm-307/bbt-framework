@@ -15,7 +15,7 @@
 
 namespace bbt::framework {
 
-class OrderedSession : public std::enable_shared_from_this<OrderedSession> {
+class OrderedSession : public bbt::co::CoRuntimeOnly, public std::enable_shared_from_this<OrderedSession> {
 public:
     using SPtr = std::shared_ptr<OrderedSession>;
 
@@ -26,13 +26,13 @@ public:
     /**
      * 打开授权流的发送实例：同一完整 grant 已有存活会话时返回该共享
      * 会话；流标识相同但 grant 冲突 → err(RemoteError, domain_code=
-     * StreamRejected)。
+     * StreamRejected)。域外调用返回 InvalidContext。
      */
     static result<SPtr> Open(const OrderedGrant& grant);
 
     /**
      * @brief 线程安全地分配序号和唯一请求编号。Open 创建的会话从 1 开始发号。
-     * @return 序号用尽时返回 InternalError，不会从头发号。
+     * @return 域外调用返回 InvalidContext；序号用尽时返回 InternalError，不从头发号。
      */
     result<OrderedStamp> prepare();
 
@@ -40,7 +40,8 @@ public:
      * @brief 首次发送时，把票据与服务、方法、Actor key、路由字段及请求字节绑定。
      * 同一张票可重试同一请求。
      * @return 跳号返回 SequenceGap，expected_sequence 给出下一张应使用的票号；
-     * 重试时内容不同返回 SequenceConflict；不是此会话签发的票返回 InvalidArgument。
+     * 重试时内容不同返回 SequenceConflict；不是此会话签发的票返回 InvalidArgument；
+     * 域外调用返回 InvalidContext。
      */
     result<void> BindForSend(const OrderedStamp& stamp,
                              const OrderedTicket::BoundContent& content);

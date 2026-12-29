@@ -67,7 +67,7 @@ private:
     friend class bbt::framework::detail::Registry;
 
 protected:
-    bbt::framework::result<void> OnStart() override {
+    bbt_co_async bbt::framework::result<void> OnStart() override {
         g_probe_component_starts.fetch_add(1);
         return bbt::framework::result<void>::ok();
     }

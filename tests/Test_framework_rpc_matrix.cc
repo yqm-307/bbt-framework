@@ -289,7 +289,7 @@ protected:
     /**
      * infra 关闭是同步契约：Close() 返回即物理释放、幂等。
      */
-    fw::result<void> OnStop(bbt::co::Deadline) override {
+    bbt_co_async fw::result<void> OnStop(bbt::co::Deadline) override {
         m_s->close_calls.fetch_add(1);
         m_s->closed.store(true, std::memory_order_release);
         if (g_seq)
