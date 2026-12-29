@@ -16,19 +16,13 @@ driver ──wire──> svc_b(gateway) ──wire──> svc_a(storage)
   `CoInstallComponent<MongoDbResource>("docs", …)` 装配为 App scope 受管
   组件，服务经 `ServiceOptions::BindComponent<C>(name)` 声明绑定，handler
   经 `GetComponent<C>(name)->Borrow()` 借用；无 KvStore 替身。
-  Redis 侧消费 infra 新 net 入口（`bbt::infra::redis::CoRedisCli`，
-  `net::TcpClient` 包装自有 `net::Engine`，并传入数值 `net::Address`），经框架 `RedisNetResource` 适配进
-  受管组件生命周期：组件 `OnStart` 拉起自有 Engine Run 线程 + 等 Running +
-  `CoRedisCli::Create`（只装配不拨号），`Connect` 只允许在协程上下文调用——
-  `StorageSvc::OnStart` 在受管协程内借 "cache" **显式 Connect**（5s 预算），
-  失败即服务 `Failed` 并参与启动失败回退，否则 handler 首个命令会得到
-  `RuntimeUnavailable "redis: not connected"`。地址只接受数值
-  IPv4/IPv6，主机名在装配期如实 `EX_USAGE`。
-  Mongo 侧由 `MongoDbResource` 持有 `MongoClient` 和 `Collection`。
-  `MongoClientOptions` 配置连接与 worker 预算，`SetDatabase` 和 `SetCollection`
-  选定集合。`OnStart` 启动客户端再取得集合；`OnStop` 先封口该句柄，
-  再关闭客户端并限时等待回收。命令调用用 `bbt_co_await` 标记；本示例使用
-  `UpdateOne`、`FindOne` 和 `DeleteOne`。
+  Redis 侧消费 infra 的 `bbt::infra::redis::CoRedisCli`，经框架 `RedisNetResource`
+  接入受管组件生命周期：组件 `OnStart` 通过 `BorrowNetworkSource()` 借用宿主共享网络
+  并装配客户端（不另起独立 `Engine` 或线程），`StorageSvc::OnStart` 在受管协程内借
+  `"cache"` 显式 `Connect`（5s 预算），`OnStop` 只关闭自身客户端、不影响宿主网络。
+  Mongo 侧由 `MongoDbResource` 持有 `MongoClient` 和 `Collection`：`OnStop(deadline)`
+  显式接收截止期限，超时保留原实例供续等收口。三个进程均通过 `BBT_FRAMEWORK_MAIN*` /
+  `BBTCO_MAIN*` 宿主入口启动，无手写调度器启动或后台 `Engine` 线程。
 - `svc_b` 托管 `gateway` 服务，`AddRoute` 把 `storage` 显式指到
   `svc_a` 的真实 `host:port`——未配置目标一律 `NotFound`，无自动发现。
 - `driver` 是第三个进程：`net::TcpClient` 包装自有 Engine 后传给 `rpc::CoRpcClient`，用 infra 公开头

@@ -10,7 +10,7 @@
 | 文件 | 作用 |
 |---|---|
 | `store.hpp` | 业务复用模块：`PriceBook` 组件、`CatalogService`、`CartService` |
-| `component_services_main.cc` | `BBTCO_MAIN_WITH_SETUP_AND_ARGS()` 受管主协程入口；`shared` / `node` 两种模式 |
+| `component_services_main.cc` | `BBT_FRAMEWORK_MAIN_WITH_SETUP_AND_ARGS()` 标准宿主入口（无网络路径）；`shared` / `node` 两种模式 |
 | `component_services_run.py` | Python 标准库驱动器：两次不同装配参数的 `shared`、参数校验、并发 `node` 进程与 journal 断言 |
 | `CMakeLists.txt` | `component_services` 可执行目标 + `examples.component_services` CTest |
 

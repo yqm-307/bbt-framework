@@ -19,7 +19,6 @@
 #include <deque>
 #include <mutex>
 #include <optional>
-#include <system_error>
 #include <utility>
 
 #include <boost/scope/scope_exit.hpp>
@@ -27,7 +26,6 @@
 #include <bbt/coroutine/syntax/SyntaxMacro.hpp>
 #include <bbt/infra/consul/Client.hpp>
 #include <bbt/infra/http/Client.hpp>
-#include <bbt/infra/net/TcpClient.hpp>
 
 namespace ecommerce {
 
@@ -92,14 +90,12 @@ bbt::infra::Error WaitError(bbt::co::WaitStatus status, const char* what) {
                      std::string(what) + ": unknown wait status");
 }
 
-} // namespace
+}
 
 ConsulDiscoveryComponent::ConsulDiscoveryComponent(
-    Options options, std::shared_ptr<bbt::framework::DynamicRouteTable> table,
-    std::shared_ptr<bbt::infra::net::Engine> engine)
+    Options options, std::shared_ptr<bbt::framework::DynamicRouteTable> table)
     : m_options(std::move(options)),
-      m_table(std::move(table)),
-      m_engine(std::move(engine)) {
+      m_table(std::move(table)) {
     m_watches.resize(m_options.watch_services.size());
     for (std::size_t i = 0; i < m_options.watch_services.size(); ++i)
         m_watches[i].service = m_options.watch_services[i];
@@ -110,16 +106,11 @@ ConsulDiscoveryComponent::~ConsulDiscoveryComponent() noexcept {
 }
 
 result<std::shared_ptr<ConsulDiscoveryComponent>> ConsulDiscoveryComponent::Create(
-    Options options, std::shared_ptr<bbt::framework::DynamicRouteTable> table,
-    std::shared_ptr<bbt::infra::net::Engine> engine) {
+    Options options, std::shared_ptr<bbt::framework::DynamicRouteTable> table) {
     if (!table)
         return result<std::shared_ptr<ConsulDiscoveryComponent>>::err(MakeError(
             ErrorCode::InvalidArgument,
             "consul discovery: route table must not be null"));
-    if (!engine)
-        return result<std::shared_ptr<ConsulDiscoveryComponent>>::err(MakeError(
-            ErrorCode::InvalidArgument,
-            "consul discovery: engine must not be null"));
     if (options.agent_url.empty())
         return result<std::shared_ptr<ConsulDiscoveryComponent>>::err(MakeError(
             ErrorCode::InvalidArgument, "consul discovery: agent_url is empty"));
@@ -129,6 +120,7 @@ result<std::shared_ptr<ConsulDiscoveryComponent>> ConsulDiscoveryComponent::Crea
                 MakeError(ErrorCode::InvalidArgument,
                           "consul discovery: empty watch service name"));
     }
+
     /**
      * adapter 的阻塞查询读档要容纳 wait，wait 必须严格小于总期限，否则阻塞
      * 返回会被总 deadline 打断。
@@ -139,8 +131,7 @@ result<std::shared_ptr<ConsulDiscoveryComponent>> ConsulDiscoveryComponent::Crea
             "consul discovery: query_wait must be smaller than request_timeout"));
 
     auto self = std::shared_ptr<ConsulDiscoveryComponent>(
-        new ConsulDiscoveryComponent(std::move(options), std::move(table),
-                                     std::move(engine)));
+        new ConsulDiscoveryComponent(std::move(options), std::move(table)));
     return result<std::shared_ptr<ConsulDiscoveryComponent>>::ok(std::move(self));
 }
 
@@ -289,8 +280,7 @@ bbt_co_async void ConsulDiscoveryComponent::_RunClients() {
     result<void> final_result = result<void>::ok();
     std::shared_ptr<Request> active_request;
     try {
-        auto made_http = bbt::infra::http::Client::Create(
-            std::make_shared<bbt::infra::net::TcpClient>(m_engine), HttpOptions());
+        auto made_http = bbt::infra::http::Client::Create(m_source, HttpOptions());
         if (!made_http) {
             final_result = result<void>::err(made_http.error());
             finish_owner(std::move(final_result));
@@ -404,27 +394,20 @@ bbt_co_async void ConsulDiscoveryComponent::_RunClients() {
     finish_owner(std::move(final_result));
 }
 
-bbt_co_async result<void> ConsulDiscoveryComponent::Start() {
+bbt_co_async result<void> ConsulDiscoveryComponent::StartWatching() {
     if (!bbt::co::IsInCoroutineContext())
         return result<void>::err(MakeError(
             ErrorCode::InvalidContext,
-            "consul discovery: Start requires coroutine context"));
+            "consul discovery: StartWatching requires coroutine context"));
     if (m_closed.load())
         return result<void>::err(
             MakeError(ErrorCode::Closed, "consul discovery: component closed"));
+    if (!m_source)
+        return result<void>::err(MakeError(
+            ErrorCode::RuntimeUnavailable, "consul discovery: no app network source"));
     if (m_started.exchange(true))
         return result<void>::err(MakeError(
-            ErrorCode::InvalidArgument, "consul discovery: Start called twice"));
-
-    auto running = m_engine->CoWaitRunning(
-        {std::chrono::steady_clock::now() + std::chrono::milliseconds{5000}});
-    if (!running) {
-        std::string message = "consul discovery: engine did not reach Running";
-        if (!running.error().message.empty())
-            message += ": " + running.error().message;
-        return result<void>::err(
-            MakeError(ErrorCode::RuntimeUnavailable, std::move(message)));
-    }
+            ErrorCode::InvalidArgument, "consul discovery: StartWatching called twice"));
 
     {
         std::lock_guard<std::mutex> lk(m_mtx);
@@ -437,15 +420,9 @@ bbt_co_async result<void> ConsulDiscoveryComponent::Start() {
     }
     bool owner_submitted = false;
 
-    /**
-     * owner 协程承载协议对象与 JSON 解析，栈显式放大，不用默认 12KB。
-     */
-    try {
-        g_scheduler->RegistCoroutineTask(
-            256 * 1024, [this] { bbt_co_await _RunClients(); }, owner_submitted);
-    } catch (...) {
-        owner_submitted = false;
-    }
+    /* owner 和 watcher 都继承 setup_runtime 的 512 KiB 栈；值捕获保活发现状态。 */
+    const auto self = shared_from_this();
+    bbtco_noexcept(&owner_submitted) [self]() { bbt_co_await self->_RunClients(); };
     if (!owner_submitted) {
         const auto error = MakeError(
             ErrorCode::RuntimeUnavailable,
@@ -510,11 +487,7 @@ bbt_co_async result<void> ConsulDiscoveryComponent::Start() {
             ++m_watchers_active;
         }
         bool submitted = false;
-        /**
-         * 查询路径含 JSON 解析：协程栈显式放大，不用默认 12KB。
-         */
-        g_scheduler->RegistCoroutineTask(
-            256 * 1024, [this, i] { bbt_co_await _WatchLoop(i); }, submitted);
+        bbtco_noexcept(&submitted) [self, i]() { bbt_co_await self->_WatchLoop(i); };
         if (!submitted) {
             std::lock_guard<std::mutex> lk(m_mtx);
             if (m_watchers_active > 0)
@@ -569,9 +542,7 @@ bbt_co_async void ConsulDiscoveryComponent::_WatchLoop(std::size_t index) {
         m_owner_done_wake.Notify();
     });
 
-    /**
-     * m_watches 在 Start 之后不再增删，引用稳定。
-     */
+    /* m_watches 在构造后不再增删，引用稳定。 */
     Watch& watch = m_watches[index];
 
     std::uint64_t last_index = 0;
@@ -726,29 +697,31 @@ bbt_co_async bbt::infra::result<void> ConsulDiscoveryComponent::DeregisterSelf()
     return result<void>::ok();
 }
 
-bbt_co_async result<void> ConsulDiscoveryComponent::Close() {
+bbt_co_async result<void> ConsulDiscoveryComponent::Close(bbt::co::Deadline deadline) {
     if (!bbt::co::IsInCoroutineContext())
         return result<void>::err(MakeError(
             ErrorCode::InvalidContext,
             "consul discovery: Close requires coroutine context"));
-    if (m_closed.exchange(true))
-        return result<void>::ok();
-    m_stop.store(true, std::memory_order_release);
 
     /**
-     * 视图不再由本进程维护：立即标记不可用，残留 gateway 不会继续打到旧地址。
+     * 首次关闭立即撤回视图；同一次关闭超时后，允许调用方继续等原来的任务。
      */
-    for (const auto& watch : m_watches)
-        m_table->MarkUnavailable(watch.service);
-    m_owner_wake.Notify();
+    if (!m_closed.exchange(true)) {
+        m_stop.store(true, std::memory_order_release);
+        for (const auto& watch : m_watches)
+            m_table->MarkUnavailable(watch.service);
+        m_owner_wake.Notify();
+    }
 
+    bbt::co::WaitOptions wait;
+    wait.deadline = deadline;
     for (;;) {
         {
             std::lock_guard<std::mutex> lk(m_mtx);
             if (m_watchers_active == 0 && (!m_owner_started || m_owner_done))
                 break;
         }
-        const auto status = bbt_co_await m_owner_done_wake.WaitWithCallback({}, [this] {
+        const auto status = bbt_co_await m_owner_done_wake.WaitWithCallback(wait, [this] {
             bool ready = false;
             {
                 std::lock_guard<std::mutex> lk(m_mtx);
@@ -765,6 +738,7 @@ bbt_co_async result<void> ConsulDiscoveryComponent::Close() {
     }
     for (const auto& watch : m_watches)
         m_table->MarkUnavailable(watch.service);
+    m_source.reset();
 
     result<void> outcome = result<void>::ok();
     {
@@ -808,4 +782,19 @@ bbt_co_async void ConsulDiscoveryComponent::_SleepWhileActive(
     bbt_co_await bbtco_sleep(static_cast<int>(budget.count()));
 }
 
-} // namespace ecommerce
+ConsulDiscoveryResource::ConsulDiscoveryResource(bbt::framework::detail::ConstructKey key, Options discovery)
+    : CoComponent(key), m_discovery(std::move(discovery)) {}
+
+bbt_co_async result<void> ConsulDiscoveryResource::OnStart() {
+    auto source = bbt_co_await BorrowNetworkSource();
+    if (!source)
+        return result<void>::err(std::move(source.error()));
+    m_discovery->m_source = std::move(source).value();
+    return result<void>::ok();
+}
+
+bbt_co_async result<void> ConsulDiscoveryResource::OnStop(bbt::co::Deadline deadline) {
+    return bbt_co_await m_discovery->Close(deadline);
+}
+
+}

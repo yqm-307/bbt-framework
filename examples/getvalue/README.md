@@ -75,9 +75,9 @@ class GetValueService final : public fw::CoService<> {
 };
 ```
 
-服务端装配（[`getvalue_server.cc`](getvalue_server.cc)）：普通 main +
-协程入口（`g_scheduler->Start` 后把装配/启动/收口投递进受管协程），
-公开 `AppOptions` 显式声明会话身份，V2 入站由框架默认装配——
+服务端装配（[`getvalue_server.cc`](getvalue_server.cc)）：经标准宿主入口
+`BBT_FRAMEWORK_MAIN_WITH_SETUP_AND_ARGS()` 在受管主协程完成装配、启动与收口，
+公开 `AppOptions` 显式声明会话身份，RPC 入站由框架默认装配——
 
 ```cpp
 fw::AppLimits limits;

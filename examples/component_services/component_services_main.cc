@@ -19,6 +19,7 @@
 
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/framework/Framework.hpp>
+#include <bbt/framework/HostRuntime.hpp>
 
 #include "store.hpp"
 
@@ -205,4 +206,4 @@ int bbtco_main(int argc, char* argv[]) {
     }
 }
 
-BBTCO_MAIN_WITH_SETUP_AND_ARGS()
+BBT_FRAMEWORK_MAIN_WITH_SETUP_AND_ARGS()

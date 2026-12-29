@@ -1,14 +1,14 @@
 # bbt-framework
 
 通用后端框架：受管 `CoApp` / `CoService` / `CoComponent` 对象模型，统一生命周期与关闭语义，
-基于 `bbtools-infra` V2 会话的 RPC 入站/出站与出站路由门。
+基于 `bbtools-infra` 共享网络引擎与 RPC 会话的入站/出站与路由门。
 
 ## 现状
 
 - **公共面唯一**：业务只使用 `bbt::framework`。聚合头 `bbt/framework/Framework.hpp`，宿主头
-  `bbt/framework/CoApp.hpp`。机器面头在 `bbt/framework/internal/`，业务不直接包含。
-- **装配与寿命**：服务与组件由 `CoApp` 管理，显式绑定依赖；运行中安装的实例用 `CoStartObject` 激活。
-  `GetComponent` 和 `Borrow` 提供受控访问，`CoObserve`、`PendingCleanup` 与 `LifecycleFailures` 提供状态和关闭证据。
+  `bbt/framework/CoApp.hpp` 与标准入口 `bbt/framework/HostRuntime.hpp`（`BBT_FRAMEWORK_MAIN*`）。机器面头在 `bbt/framework/internal/`，业务不直接包含。
+- **装配与寿命**：服务与组件由 `CoApp` 管理，支持按类型注册、显式角色依赖与按实例 `CoStartObject`/`CoPauseObject`/`CoStopObject`；
+  `GetComponent` 和 `Borrow` 提供受控访问，`InspectApp`/`InspectObject`、`CoObserve`、`PendingCleanup` 与 `LifecycleFailures` 提供无需高级诊断的状态与阻塞者证据。
 - **发布与调用**：服务使用通用逻辑地址，可以显式发布及撤销绑定角色的方法。`CallTarget::Local`、
   `CallTarget::Remote`、`CallTarget::Route` 选择调用目标；`ServiceCaller` 可显式交给组件，沿用相同的调用边界。
   服务可用 `ExecutionPolicy::SerialByKey` 按请求键串行执行，执行键不是服务地址。
@@ -131,8 +131,8 @@ bash scripts/ci/run_test_profile.sh --build-dir build --profile smoke
 
 ## 网络与 RPC
 
-- RPC 只经 infra V2 会话（`SessionFrame` + u32be 分帧 + Hello/HelloAck），不存在 HTTP header 或旧 wire 降级路径。
-- 入站与出站装配、执行槽、关闭顺序：[网络宿主与 RPC V2 消费](docs/guides/http-host.md)；
+- RPC 只经 infra 现行会话（`SessionFrame` + u32be 分帧 + Hello/HelloAck），不存在旧 wire 降级路径；无网络应用无需配置监听或 RPC。
+- 入站与出站装配、执行槽、关闭顺序：[网络宿主与 RPC 消费](docs/guides/http-host.md)；
   RPC 边界见[框架契约的网络宿主与协议职责](docs/architecture/framework-contract.md#7-网络宿主与协议职责)。
 - 身份：`AppOptions::SetLocalIdentity` 必填（配置监听时），与 peer 互异。当前明文 trusted-network 下
   `peer_principal` 恒为空，示例结果带 `auth_state=unauthenticated_loopback`，不证明授权完成。
@@ -149,6 +149,6 @@ bash scripts/ci/run_test_profile.sh --build-dir build --profile smoke
 - 验收矩阵（测试设计，非实测结果）：[distributed-framework-validation-matrix.md](docs/architecture/distributed-framework-validation-matrix.md)。
 - 开发流程与本地验证：[development.md](docs/guides/development.md)。
 - 测试规范：[testing.md](docs/guides/testing.md)；CI 说明：[ci.md](docs/guides/ci.md)。
-- 网络宿主与 RPC V2：[http-host.md](docs/guides/http-host.md)。
+- 网络宿主与 RPC：[http-host.md](docs/guides/http-host.md)。
 - 示例总览：[examples/README.md](examples/README.md)。
 - Agent 协作与门禁：[AGENTS.md](AGENTS.md)。
