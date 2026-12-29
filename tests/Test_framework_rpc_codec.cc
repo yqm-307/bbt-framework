@@ -1,6 +1,6 @@
 /**
  * CoRpcReq/CoRpcResp 公共面：位置参数、尾部协议错误、业务错误原样传递、
- * protobuf codec seam 与 ActorMethodAt 位置 key。
+ * protobuf codec seam 与 KeyedMethodAt 位置 key。
  * 服务实例断言运行在真实受管协程（受管构造要求协程上下文）。
  */
 #define BOOST_TEST_MAIN
@@ -163,7 +163,7 @@ protected:
 };
 
 /**
- * ActorMethodAt 位置 key：index>0 的字符串 key 与默认 index=0 的整型 key。
+ * KeyedMethodAt 位置 key：index>0 的字符串 key 与默认 index=0 的整型 key。
  */
 class Directory final : public fw::CoService<> {
 public:
@@ -185,8 +185,8 @@ public:
     }
 
     static constexpr auto kRpcMethods = fw::RpcMethods(
-        fw::ActorMethodAt<&Directory::Lookup, std::string, 1>("lookup"),
-        fw::ActorMethodAt<&Directory::ById, std::int32_t>("by_id"));
+        fw::KeyedMethodAt<&Directory::Lookup, std::string, 1>("lookup"),
+        fw::KeyedMethodAt<&Directory::ById, std::int32_t>("by_id"));
 
 protected:
     ~Directory() noexcept override = default;

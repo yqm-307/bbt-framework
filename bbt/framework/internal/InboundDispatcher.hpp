@@ -16,7 +16,7 @@
  *
  * 绑定语义：RequestContext 随逻辑请求/协程绑定（RequestScope），
  * 不用 thread_local 跨挂起缓存；Service 并发处理多请求互不串扰——
- * Concurrent 在派发协程内联执行；ActorSerial 把任务交由该
+ * Concurrent 在派发协程内联执行；SerialByKey 把任务交由该
  * (service,actor-key) 的 ActorMailbox 串行执行（服务对象是 Registry
  * 受管的同一个实例，串行性由邮箱保证），派发协程以每请求
  * 一个 CoWaiter 等待业务结果（登记成功后再入队；等待期间让出 worker，
@@ -124,6 +124,7 @@ public:
               accepting(std::move(can_accept)) {}
 
         CoServiceBase* instance = nullptr;
+        ObjectHandle handle;
         std::function<bool()> lease_acquire;
         std::function<void()> lease_release;
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
@@ -168,12 +169,11 @@ public:
 
     /**
      * 在受管协程内调用（infra 派发的 handler 上下文）。完成 envelope
-     * 校验 → 上下文落地 → 执行策略分发 → 回复封包。ActorSerial 路径
-     * 的 CoWaiter::WaitWithCallback 要求协程上下文；非协程调用在 actor
-     * 路径返回 InvalidContext 错误而不是未定义行为。
+     * 校验 → 上下文落地 → 执行策略分发 → 回复封包。SerialByKey 路径
+     * 的 CoWaiter::WaitWithCallback 要求协程上下文。
      *
      * 执行租约：handler 执行前对服务对象取 Registry 分发租约
-     *（与 hook 收口共用计数），gate 已封（对象收口中）→ Closed 拒绝，
+     * （与 hook 收口共用计数），gate 已封（对象收口中）→ Closed 拒绝，
      * 不在收口窗口内进入业务。
      */
     bbt_co_async result<bbt::infra::rpc::Response> Dispatch(

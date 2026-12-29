@@ -92,6 +92,7 @@ protected:
      * @brief 启动钩子，组件先于服务启动，按依赖拓扑顺序执行。
      *
      * 由 CoStart 或 CoStartObject 调用，安装不启动组件。
+     * 可用 SpawnTask 提交首个受管任务；任务在本次启动成功后才执行，不可在此等待。
      * 在受管协程中执行，可挂起；失败时组件进入 Failed，
      * 错误记入 LifecycleFailures。
      *

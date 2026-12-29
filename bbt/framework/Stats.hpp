@@ -105,7 +105,8 @@ struct MailboxStats {
 /**
  * @brief 当前发布中单个服务安装代的分发与邮箱统计。
  *
- * admitted_total 计通过服务级在途上限的请求。每个已接纳请求最终只计入
+ * admitted_total 计通过在途上限且完成目标绑定的请求；组件借用失败不计接纳。
+ * 每个已接纳请求最终只计入
  * completed_total（成功结果）或 error_total（错误结果或异常）之一；
  * cancelled_total 与 timed_out_total 是 error_total 的互斥子集。
  * 有序重放同样按结果计入成功或错误。拒绝计数按框架拒绝点统计：接纳前拒绝

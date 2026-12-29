@@ -271,7 +271,7 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
     using bbt::co::WaitStatus;
     using bbt::infra::rpc::Response;
 
-    /* 调度门只覆盖同步校验和 Actor 入队；业务挂起之前必须放行后续请求。 */
+    /* 调度门只覆盖同步校验和串行任务入队；业务挂起之前必须放行后续请求。 */
     bool dispatched = false;
     const auto ready = [&] {
         if (!dispatched) {
@@ -407,6 +407,15 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                                                    "' reached max_inflight"));
     }
     InflightGuard guard(svc->inflight);
+    auto bound = method->BindForDispatch(target.handle);
+    if (!bound) {
+        const auto code = bound.error().code;
+        count(code == ErrorCode::Closed       ? &RequestCounters::rejected_closed_total
+              : code == ErrorCode::Overloaded ? &RequestCounters::rejected_overloaded_total
+                                              : &RequestCounters::rejected_invalid_total);
+        return result<Response>::err(std::move(bound.error()));
+    }
+    auto invoke = std::move(bound.value());
     count(&RequestCounters::admitted_total);
 
     /* 未构造出终态就抛异常时仍记一次 error；拒绝计数只在对应的框架拒绝点更新。 */
@@ -456,7 +465,7 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
     ctx->trace_id = std::move(trace_id);
 
     /**
-     * 入站「已过期不进 handler」在共享入口统一拒绝，actor 与
+     * 入站「已过期不进 handler」在共享入口统一拒绝，串行与
      * Concurrent 两条策略一致——不再进入等待/内联执行，也不扩大 actor
      * 路径职责。此处尚未做有序流接纳（Admit），故过期的请求不产生
      * ordered 终态副作用；0 预算已在 wire 解码期拒绝，本门承载「可解码
@@ -489,10 +498,10 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
 
     std::vector<std::uint8_t> reply_payload;
 
+    /**
+     * 串行键取自解码后的请求，不信任 metadata 中的值。
+     */
     if (method->extract_key != nullptr) {
-        /**
-         * ActorSerial：key 由解码请求的提取器得出（不从 metadata 伪造）。
-         */
         auto key = method->extract_key(request.Payload());
         if (!key) {
             count(&RequestCounters::rejected_invalid_total);
@@ -587,10 +596,14 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
          * 回传；handler 完成即 Notify（登记后同步 Notify 走 PENDING 早到
          * 路径），入队失败则记入 slot 并 Notify 自唤醒。
          */
-        struct Slot {
+        struct Slot : public bbt::co::CoRuntimeOnly {
+            Slot(std::shared_ptr<PerService> owner, InflightGuard admission)
+                : service(std::move(owner)), inflight(std::move(admission)) {}
+            std::shared_ptr<PerService> service;
+            InflightGuard inflight;
             result<std::vector<std::uint8_t>> r =
                 result<std::vector<std::uint8_t>>::err(MakeError(
-                    ErrorCode::InternalError, "actor task produced no result"));
+                    ErrorCode::InternalError, "serial task produced no result"));
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
 
             /* 发布前写入，此后只读。 */
@@ -633,7 +646,9 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
             }
 #endif
         };
-        auto slot = std::make_shared<Slot>();
+
+        /* 超时只结束等待；未出队或仍在执行的任务继续占用接纳位。 */
+        auto slot = std::make_shared<Slot>(svc, std::move(guard));
         bbt::co::sync::CoWaiter::SPtr waiter;
         try {
             waiter = bbt::co::sync::CoWaiter::Create();
@@ -644,8 +659,6 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
         }
         WaitOptions wo;
         wo.deadline = ctx->deadline;
-
-        RpcMethod method_copy = *method;
 
         /**
          * 邮箱任务可能比 Dispatch 活得更久：持有原发布的服务记录与 App 计数，
@@ -660,8 +673,8 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
             slot->diag_token = relation;
 #endif
             auto enq = mb->TryEnqueue(
-                [ctx, method = std::move(method_copy), instance, slot, waiter,
-                 lease_acquire, lease_release, totals = m_totals, service = svc,
+                [ctx, invoke = std::move(invoke), instance, slot, waiter,
+                 lease_acquire, lease_release, totals = m_totals,
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
                  service_name = request.Service(), service_gen = target.service_generation,
                  local_attempt_id, enqueued_ns,
@@ -672,7 +685,9 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                         slot->CompleteDiagnostic();
                     });
 #endif
+                    const auto& service = slot->service;
                     const auto notify = [&] {
+                        slot->inflight.Reset();
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
                         slot->CompleteDiagnostic();
                         complete.set_active(false);
@@ -683,7 +698,7 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                         _CountRequest(*totals, service.get(), &RequestCounters::rejected_closed_total);
                         slot->r = result<std::vector<std::uint8_t>>::err(
                             MakeError(ErrorCode::Closed,
-                                      "actor handler refused: service closing"));
+                                      "serial handler refused: service closing"));
                         notify();
                         return;
                     }
@@ -723,7 +738,7 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
                         slot->StartDiagnosticExecution(enqueued_ns);
 #endif
-                        return method.invoke(*instance, payload);
+                        return invoke(*instance, payload);
                     }();
                     notify();
                 });
@@ -757,14 +772,14 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
             break;
         case WaitStatus::TimedOut:
             return finish_ordered_error(MakeError(ErrorCode::TimedOut,
-                                                  "actor handler did not finish within request budget"));
+                                                  "serial handler did not finish within request budget"));
         case WaitStatus::Cancelled:
             return finish_ordered_error(MakeError(ErrorCode::Cancelled,
                                                   "inbound request cancelled while queued/running"));
         case WaitStatus::RuntimeUnavailable:
             return finish_ordered_error(MakeError(
                 ErrorCode::RuntimeUnavailable,
-                "runtime unavailable while waiting actor result"));
+                "runtime unavailable while waiting for serial result"));
         case WaitStatus::InvalidContext:
 
             /**
@@ -951,22 +966,25 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
             };
 
             auto slot = std::make_shared<LocalSlot>();
+
+            /* 调度闭包只带弱引用，任务未运行时由派发协程释放组件租约。 */
+            std::shared_ptr<RpcMethod::Invoker> pending;
             std::shared_ptr<LocalTaskOwnership> ownership;
             std::function<void()> release_inflight;
             std::function<void()> task_fn;
             try {
+                pending = std::make_shared<RpcMethod::Invoker>(std::move(invoke));
                 slot->waiter = bbt::co::sync::CoWaiter::Create();
                 ownership = std::make_shared<LocalTaskOwnership>(slot);
                 release_inflight = [service = svc]() noexcept {
                     service->inflight.fetch_sub(1, std::memory_order_acq_rel);
                 };
-                RpcMethod method_copy = *method;
                 auto payload = request.Payload();
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
                 const auto service_name = request.Service();
                 const auto service_gen = target.service_generation;
 #endif
-                task_fn = [ctx, method = std::move(method_copy), instance, slot,
+                task_fn = [ctx, instance, slot, weak_handler = std::weak_ptr{pending},
                            ownership = std::move(ownership), totals = m_totals,
                            service = svc,
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
@@ -976,12 +994,19 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                     auto release_resources = boost::scope::make_scope_exit([&]() noexcept {
                         slot->ReleaseResources();
                     });
+                    auto held = weak_handler.lock();
+                    if (!held)
+                        return;
+
+                    /* 只有任务协程访问调用器；异常展开也在协程栈上归还租约。 */
+                    auto handler = std::move(*held);
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
                     auto complete = boost::scope::make_scope_exit([&]() noexcept {
                         slot->CompleteDiagnostic();
                     });
 #endif
                     const auto finish_task = [&](result<std::vector<std::uint8_t>> outcome) noexcept {
+                        handler = nullptr;
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
                         slot->CompleteDiagnostic();
                         complete.set_active(false);
@@ -1050,7 +1075,7 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
                         slot->StartDiagnosticExecution();
 #endif
-                        return method.invoke(*instance, payload);
+                        return handler(*instance, payload);
                     }();
                     finish_task(std::move(outcome));
                 };
@@ -1170,7 +1195,7 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                 if (relation.valid())
                     diag::RecordRelationUpdate(relation, RelationPhase::Executing, dispatch_co_id, 0, 0, false);
 #endif
-                return method->invoke(*instance, request.Payload());
+                return invoke(*instance, request.Payload());
             }();
             if (!r) {
                 if (auto valid = ValidateErrorAtBoundary(r.error()); !valid)

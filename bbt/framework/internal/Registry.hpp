@@ -35,6 +35,7 @@
 #include <vector>
 
 #include <bbt/coroutine/object/CoRuntimeOnly.hpp>
+#include <bbt/coroutine/sync/CoSignal.hpp>
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
@@ -166,6 +167,16 @@ public:
 
     std::size_t managed_tasks_in_flight = 0;
     std::shared_ptr<StopSignal> stop_signal;
+
+    /**
+     * @brief 每次启动独立裁决，后续重试不能放行前次失败留下的任务。
+     */
+    struct StartGate {
+        bbt::co::sync::CoSignal ready;
+        std::atomic_bool committed{false};
+    };
+    std::uint64_t start_hook_id = 0;
+    std::shared_ptr<StartGate> start_gate;
 
     /* 仅在组件 OnStart 窗口内发放拨号源，复用调用方的绝对期限。 */
     std::optional<bbt::co::Deadline> component_start_deadline;

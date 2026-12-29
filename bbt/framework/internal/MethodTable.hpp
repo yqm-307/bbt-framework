@@ -1,9 +1,10 @@
-#pragma once
 /**
+ * @file MethodTable.hpp
  * @brief 把服务声明的 RPC 方法注册为可调用的处理函数。
- * ActorMethodAt 从指定位置参数取 key。签名不受支持会编译失败；
+ * KeyedMethodAt 从指定位置参数取 key。签名不受支持会编译失败；
  * 方法名为空或重复会在构建方法表时抛 std::invalid_argument。
  */
+#pragma once
 
 #include <cstdint>
 #include <functional>
@@ -32,14 +33,17 @@
 namespace bbt::framework {
 
 /**
- * invoke 调用实际服务对象的方法；需要按 key 派发时，extract_key 从请求中取 key。
+ * @brief 服务方法直接调用；组件方法在接纳时绑定目标，执行时不再查角色。
  */
-
 struct RpcMethod : public bbt::co::CoRuntimeOnly {
     using Invoker = std::function<result<std::vector<std::uint8_t>>(
         CoServiceBase&, const std::vector<std::uint8_t>&)>;
+    using ComponentInvoker = result<std::vector<std::uint8_t>> (*)(
+        CoComponent&, const std::vector<std::uint8_t>&);
     using KeyExtractor = std::function<result<std::string>(
         const std::vector<std::uint8_t>&)>;
+
+    bbt_co_domain_only result<Invoker> BindForDispatch(const ObjectHandle& service) const;
 
     RpcMethod() = default;
     RpcMethod(std::string method_name, std::string req_schema, std::string resp_schema,
@@ -60,6 +64,7 @@ struct RpcMethod : public bbt::co::CoRuntimeOnly {
     KeyExtractor extract_key;
     std::string role;
     const std::type_info* component_type = nullptr;
+    ComponentInvoker invoke_component = nullptr;
 };
 
 /**
@@ -68,6 +73,7 @@ struct RpcMethod : public bbt::co::CoRuntimeOnly {
 class RpcMethodTable : public bbt::co::CoRuntimeOnly {
 public:
     const RpcMethod* find(std::string_view name) const noexcept;
+    bool AllowsRole(std::string_view role, const std::type_info& type) const noexcept;
     const std::vector<RpcMethod>& methods() const noexcept { return m_methods; }
     std::size_t size() const noexcept { return m_methods.size(); }
 
@@ -91,12 +97,12 @@ template <class T>
 bbt_co_domain_only RpcMethodTable BuildMethodTable();
 
 /**
- * 启动期校验——ActorSerial 服务的每个方法都必须经 ActorMethod 安装
+ * 启动期校验——SerialByKey 服务的每个方法都必须经 KeyedMethodAt 安装
  * key 提取器。缺失 → err(InvalidArgument)，message 指明方法名。
- * Concurrent 不要求提取器；Concurrent 下声明 ActorMethod 此处不拒绝。
+ * Concurrent 不要求提取器；Concurrent 下声明 KeyedMethodAt 此处不拒绝。
  */
-bbt_co_domain_only result<void> ValidateActorKeying(const RpcMethodTable& table,
-                                                    ExecutionPolicy execution);
+bbt_co_domain_only result<void> ValidateSerialKeying(const RpcMethodTable& table,
+                                                     ExecutionPolicy execution);
 
 }
 

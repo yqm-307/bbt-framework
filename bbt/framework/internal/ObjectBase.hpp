@@ -65,7 +65,9 @@ protected:
     ObjectInfo _ObjectInfo() const;
 
     /**
-     * @brief 从受管协程为 Running 对象提交任务。关闭对象会通知任务退出并等待归还寿命租约。
+     * @brief 在本对象的 OnStart 中或 Running 期间提交受管任务。
+     * OnStart 提交的任务先占配额，仅在本次启动成功后执行；启动失败则撤销，hook 内不可等它完成。
+     * 关闭对象会通知任务退出并等待归还寿命租约。
      * @param task_name 非空诊断名。
      * @param task 回调自行响应停止信号，不能同步等待所属对象或 App 停止。
      * @return 成功表示已接纳，配额或调度失败不保留租约。

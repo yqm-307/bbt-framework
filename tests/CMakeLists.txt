@@ -193,7 +193,7 @@ set_tests_properties(framework.close_gate PROPERTIES
     TIMEOUT 30 LABELS "smoke;integration")
 
 # CoRpcReq/CoRpcResp 公共面：位置参数、尾部协议错误、业务错误原样
-# 传递、protobuf codec seam 与 ActorMethodAt 位置 key。
+# 传递、protobuf codec seam 与 KeyedMethodAt 位置 key。
 add_executable(Test_framework_rpc_codec Test_framework_rpc_codec.cc)
 target_link_libraries(Test_framework_rpc_codec PRIVATE bbt::framework)
 target_compile_options(Test_framework_rpc_codec PRIVATE -Wall -Wextra)

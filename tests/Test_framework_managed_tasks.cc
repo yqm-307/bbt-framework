@@ -1,14 +1,21 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <utility>
 
 #include <bbt/coroutine/coroutine.hpp>
+#include <bbt/coroutine/sync/CoSignal.hpp>
 #include <bbt/framework/Framework.hpp>
 #include <bbt/framework/internal/CoAppSeam.hpp>
 #include <bbt/framework/internal/Registry.hpp>
+
+#include "TestNetworkHostStub.hpp"
 
 namespace fw = bbt::framework;
 namespace co = bbt::co;
@@ -80,6 +87,195 @@ fw::ObjectState StateOf(const fw::ObjectHandle& object) {
     const auto info = object.Info();
     REQUIRE_TASK(info);
     return info.value().state;
+}
+
+struct StartupTrace {
+    bool fail_first{false};
+    int attempts{0};
+    int submissions{0};
+    std::atomic<int> failed_runs{0};
+    std::atomic<int> successful_runs{0};
+    std::atomic<bool> entered_running{false};
+    std::atomic<bool> resample{false};
+    std::atomic<int> first_value{0};
+    std::atomic<int> rebound_value{0};
+    std::atomic<bool> stopped{false};
+    std::function<void(fw::ObjectStopToken)> on_entered;
+};
+
+class SharedValue final : public fw::CoComponent {
+public:
+    struct Options {
+        int value;
+    };
+    SharedValue(fw::detail::ConstructKey key, Options options) : CoComponent(key), m_value(options.value) {}
+    int Value() const { return m_value; }
+
+protected:
+    ~SharedValue() noexcept override = default;
+
+private:
+    int m_value;
+    friend class fw::detail::Registry;
+};
+
+template <class Base> class StartupOwner final : public Base {
+public:
+    struct Options {
+        std::shared_ptr<StartupTrace> trace;
+    };
+    static constexpr std::string_view kServiceName = "startup-tasks";
+    StartupOwner(fw::detail::ConstructKey key, Options options) : Base(key), m_trace(std::move(options.trace)) {}
+
+protected:
+    ~StartupOwner() noexcept override = default;
+
+    bbt_co_async fw::result<void> OnStart() override {
+        const auto trace = m_trace;
+        const bool failing = ++trace->attempts == 1 && trace->fail_first;
+        auto submitted = this->SpawnTask("first-task", [this, trace, failing](fw::ObjectStopToken token) {
+            if (failing) {
+                ++trace->failed_runs;
+                return;
+            }
+            trace->entered_running = this->Info().state == fw::ObjectState::Running;
+            ++trace->successful_runs;
+            if (trace->on_entered)
+                trace->on_entered(token);
+            if constexpr (std::is_same_v<Base, fw::CoComponent>) {
+                const auto sample = [this] {
+                    auto borrowed = this->template BorrowComponent<SharedValue>("value");
+                    return borrowed ? borrowed.value().Get().Value() : -1;
+                };
+                trace->first_value = sample();
+                if (!trace->fail_first) {
+                    bbt_co_await WaitUntil([&] { return trace->resample || token.IsStopRequested(); });
+                    if (trace->resample)
+                        trace->rebound_value = sample();
+                }
+            }
+            const auto result = bbt_co_await token.CoWaitStop(std::chrono::steady_clock::now() + 6s);
+            trace->stopped = result == co::WaitStatus::Completed && token.IsStopRequested();
+        });
+        if (!submitted)
+            return submitted;
+        ++trace->submissions;
+        if (failing)
+            return fw::result<void>::err(fw::MakeError(fw::ErrorCode::InvalidArgument, "intentional startup failure"));
+        return fw::result<void>::ok();
+    }
+
+private:
+    std::shared_ptr<StartupTrace> m_trace;
+    friend class fw::detail::Registry;
+};
+
+bbt_co_async void VerifyPublicStartupTasks(bool fail_first) {
+    using Service = StartupOwner<fw::CoService<>>;
+    using Worker = StartupOwner<fw::CoComponent>;
+    auto service_trace = std::make_shared<StartupTrace>();
+    auto worker_trace = std::make_shared<StartupTrace>();
+    service_trace->fail_first = worker_trace->fail_first = fail_first;
+
+    fw::AppLimits limits;
+    limits.max_tasks = 2;
+    auto app = fw::CoApp::Create(fw::AppOptions{}.SetAppLimits(limits));
+    REQUIRE_TASK(bbt_co_await app->CoInstallComponent<SharedValue>("old-value", SharedValue::Options{17}));
+    REQUIRE_TASK(bbt_co_await app->CoInstallComponent<SharedValue>("next-value", SharedValue::Options{29}));
+    const auto old = app->FindComponent<SharedValue>("old-value");
+    const auto next = app->FindComponent<SharedValue>("next-value");
+    REQUIRE_TASK(old && next);
+    if (fail_first)
+        REQUIRE_TASK(bbt_co_await app->CoStart());
+
+    REQUIRE_TASK(bbt_co_await app->CoInstallService<Service>(fw::ServiceOptions{}.SetConfig(Service::Options{service_trace})));
+    REQUIRE_TASK(bbt_co_await app->CoInstallComponent<Worker>("startup-worker", Worker::Options{worker_trace}));
+    const auto service = app->FindService(Service::kServiceName);
+    const auto worker = app->FindComponent<Worker>("startup-worker");
+    REQUIRE_TASK(service && worker);
+    REQUIRE_TASK(bbt_co_await app->CoBindRole(worker.value(), "value", old.value()));
+
+    if (fail_first) {
+        for (const auto& object : {service.value(), worker.value()}) {
+            const auto failed = bbt_co_await app->CoStartObject(object);
+            REQUIRE_TASK(!failed && failed.error().code == fw::ErrorCode::InvalidArgument);
+            REQUIRE_TASK(StateOf(object) == fw::ObjectState::Failed);
+            const auto snapshot = app->InspectObject(object.Id());
+            REQUIRE_TASK(snapshot && snapshot.value().active_tasks == 0);
+            REQUIRE_TASK(bbt_co_await app->CoStartObject(object));
+        }
+    } else {
+        REQUIRE_TASK(bbt_co_await app->CoStart());
+    }
+
+    REQUIRE_TASK(app->BoundEndpoint().empty());
+    REQUIRE_TASK(bbt_co_await WaitUntil([&] {
+        return service_trace->successful_runs > 0 && worker_trace->first_value != 0;
+    }));
+    REQUIRE_TASK(worker_trace->first_value == 17);
+    if (!fail_first) {
+        REQUIRE_TASK(bbt_co_await app->CoRebindRole(worker.value(), "value", next.value()));
+        worker_trace->resample = true;
+        REQUIRE_TASK(bbt_co_await WaitUntil([&] { return worker_trace->rebound_value != 0; }));
+        REQUIRE_TASK(worker_trace->rebound_value == 29);
+        REQUIRE_TASK(StateOf(old.value()) == fw::ObjectState::Running);
+    }
+    REQUIRE_TASK(bbt_co_await app->CoStop(Deadline(2s)));
+    for (const auto& trace : {service_trace, worker_trace}) {
+        REQUIRE_TASK(trace->attempts == (fail_first ? 2 : 1));
+        REQUIRE_TASK(trace->submissions == trace->attempts);
+        REQUIRE_TASK(trace->successful_runs == 1 && trace->entered_running);
+        REQUIRE_TASK(trace->failed_runs == 0);
+        REQUIRE_TASK(trace->stopped);
+    }
+}
+
+class RollbackHost final : public framework_test::NetworkHostStub {
+public:
+    co::sync::CoSignal task_entered;
+    std::optional<fw::ObjectStopToken> stop_token;
+    std::optional<bool> stop_requested_at_close;
+
+    bbt_co_async fw::result<void> Start(co::Deadline deadline) override {
+        co::WaitOptions wait;
+        wait.deadline = deadline;
+        if (bbt_co_await task_entered.Wait(wait) != co::WaitStatus::Completed)
+            return fw::result<void>::err(fw::MakeError(fw::ErrorCode::TimedOut, "startup task did not enter"));
+        return fw::result<void>::err(fw::MakeError(fw::ErrorCode::InternalError, "injected network start failure"));
+    }
+
+    void Close(fw::Error reason) noexcept override {
+        if (!stop_requested_at_close.has_value())
+            stop_requested_at_close = stop_token && stop_token->IsStopRequested();
+        NetworkHostStub::Close(std::move(reason));
+    }
+};
+
+bbt_co_async void VerifyRollbackStopsTasksBeforeNetworkClose() {
+    using Service = StartupOwner<fw::CoService<>>;
+    auto host = std::make_shared<RollbackHost>();
+    auto trace = std::make_shared<StartupTrace>();
+    trace->on_entered = [host](fw::ObjectStopToken token) {
+        host->stop_token.emplace(std::move(token));
+        host->task_entered.Notify();
+    };
+    auto app = fw::MakeCoAppForTest(
+        fw::AppOptions{}
+            .SetLocalIdentity("task-start-rollback")
+            .SetNetworkLimits(bbt::infra::NetworkLimits{64, 64, 8192, 65536, 3s}),
+        fw::CoAppSeam{host, {}});
+    REQUIRE_TASK(bbt_co_await app->CoInstallService<Service>(fw::ServiceOptions{}.SetConfig(Service::Options{trace})));
+    const auto outcome = bbt_co_await app->CoStart(Deadline(3s));
+    REQUIRE_TASK(!outcome && outcome.error().code == fw::ErrorCode::InternalError);
+    REQUIRE_TASK(outcome.error().message == "injected network start failure");
+
+    /**
+     * 必须在关闭网络前请求任务停止，不能靠后续对象收口补发。
+     */
+    REQUIRE_TASK(host->stop_requested_at_close.value_or(false));
+
+    REQUIRE_TASK(trace->successful_runs == 1 && trace->entered_running && trace->stopped);
+    REQUIRE_TASK(app->State() == fw::AppState::Stopped);
 }
 
 template <class Owner>
@@ -170,6 +366,9 @@ bbt_co_async void VerifyManagedTasks() {
 
 int bbtco_main() {
     try {
+        bbt_co_await VerifyPublicStartupTasks(false);
+        bbt_co_await VerifyPublicStartupTasks(true);
+        bbt_co_await VerifyRollbackStopsTasksBeforeNetworkClose();
         bbt_co_await VerifyManagedTasks();
         std::puts("Managed task quotas, exception attribution, incomplete close and resumed destruction verified");
         return 0;

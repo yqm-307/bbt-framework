@@ -10,7 +10,6 @@ namespace bbt::framework {
 enum class ExecutionPolicy {
     Concurrent,
     SerialByKey,
-    ActorSerial = SerialByKey, ///< 兼容旧拼写。
 };
 
 } // namespace bbt::framework

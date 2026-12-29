@@ -668,7 +668,7 @@ private:
 };
 
 /**
- * "acct"：ActorSerial；actor key 取自第一个位置参数
+ * "acct"：SerialByKey；actor key 取自第一个位置参数
  * （客户端填 "acct-<v>"）。Xfer 在远端（echo.slow）等待，XferFast 走
  * 即时远端；事件日志证明同 key 不重入、异 key 并发。
  */
@@ -733,9 +733,9 @@ public:
     }
 
     static constexpr auto kRpcMethods = fw::RpcMethods(
-        fw::ActorMethodAt<&AcctSvc::Xfer, std::string>("xfer"),
-        fw::ActorMethodAt<&AcctSvc::XferFast, std::string>("xfer_fast"),
-        fw::ActorMethodAt<&AcctSvc::WaitEcho, std::string>("wait_echo"));
+        fw::KeyedMethodAt<&AcctSvc::Xfer, std::string>("xfer"),
+        fw::KeyedMethodAt<&AcctSvc::XferFast, std::string>("xfer_fast"),
+        fw::KeyedMethodAt<&AcctSvc::WaitEcho, std::string>("wait_echo"));
 
 protected:
     ~AcctSvc() noexcept override = default;
@@ -756,7 +756,7 @@ fw::ServiceOptions ConcurrentOpts() {
 
 fw::ServiceOptions ActorOpts(std::size_t serial_queue_capacity = 16) {
     return fw::ServiceOptions{}
-        .SetExecution(fw::ExecutionPolicy::ActorSerial)
+        .SetExecution(fw::ExecutionPolicy::SerialByKey)
         .SetMaxInflight(64)
         .SetMaxSerialKeys(8)
         .SetSerialQueueCapacity(serial_queue_capacity);
@@ -1338,7 +1338,7 @@ inf::rpc::Request MakeEnv(std::string service, std::string method,
 }
 
 /**
- * ActorSerial 服务的入站：第一个位置参数为 actor key，第二个为 v。
+ * SerialByKey 服务的入站：第一个位置参数为 actor key，第二个为 v。
  */
 inf::rpc::Request MakeAcctEnv(std::string method, std::string rid,
                               std::int32_t v) {
@@ -2319,6 +2319,50 @@ BOOST_AUTO_TEST_CASE(listen_trailing_chars_rejected_before_bind) {
     BOOST_CHECK(failures[0].code == fw::ErrorCode::InvalidArgument);
     BOOST_CHECK(failures[0].message.find("listen host is empty") !=
                 std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(serial_timeout_keeps_inflight_until_handler_exits) {
+    g_probe = std::make_shared<ProbeState>(1);
+    auto box = StartDispatchApp([](fw::CoApp& app) {
+        return bbt_co_await app.CoInstallService<AcctSvc>(ActorOpts().SetMaxInflight(1));
+    });
+    const auto app = box.App();
+    const auto held = g_probe->GateFor("v11-held");
+
+    /**
+     * 异 key 请求预先放行，确保拒绝来自服务在途额度，而不是邮箱背压。
+     */
+    g_probe->GateFor("v11-overloaded")->Open();
+    g_probe->GateFor("v11-recovered")->Open();
+
+    DispatchControl control;
+    control.incoming_budget = std::chrono::milliseconds{500};
+    const auto timed = SpawnDispatchDirect(app, MakeAcctEnv("wait_echo", "v11-held", 1), std::move(control));
+    BOOST_REQUIRE(timed);
+    BOOST_REQUIRE(g_probe->arrived.WaitFor(kWait));
+    BOOST_REQUIRE(timed->done.WaitFor(kWait));
+    BOOST_REQUIRE(timed->out && !*timed->out);
+    BOOST_REQUIRE(timed->out->error().code == fw::ErrorCode::TimedOut);
+
+    const auto running = app->GetDispatcherStats();
+    BOOST_REQUIRE_EQUAL(running.services.size(), 1u);
+    BOOST_REQUIRE_EQUAL(running.services.front().executing, 1u);
+    BOOST_CHECK_EQUAL(running.services.front().inflight, 1u);
+    const auto rejected = DispatchDirect(app, MakeAcctEnv("wait_echo", "v11-overloaded", 2));
+    BOOST_REQUIRE(!rejected);
+    BOOST_CHECK(rejected.error().code == fw::ErrorCode::Overloaded);
+
+    held->Open();
+    BOOST_REQUIRE(WaitUntil([&] {
+        const auto stats = app->GetDispatcherStats();
+        return stats.services.size() == 1 && stats.services.front().executing == 0 &&
+               stats.services.front().inflight == 0;
+    }));
+    const auto recovered = DecodeReply(DispatchDirect(app, MakeAcctEnv("wait_echo", "v11-recovered", 2)));
+    BOOST_REQUIRE(recovered);
+    BOOST_CHECK_EQUAL(recovered.value(), 2);
+    StopApp(box);
+    BOOST_CHECK_EQUAL(box.run->rc, kExitOk);
 }
 
 BOOST_AUTO_TEST_CASE(dispatcher_exec_lease_timeout_and_republish_stats) {

@@ -112,6 +112,7 @@ protected:
      * @brief 启动钩子。
      *
      * 由 CoStart 或 CoStartObject 调用，安装不启动服务。
+     * 可用 SpawnTask 提交首个受管任务；任务在本次启动成功后才执行，不可在此等待。
      * 失败时服务进入 Failed，错误记入 LifecycleFailures。
      *
      * @return 成功返回 ok；失败返回的错误即启动失败原因。

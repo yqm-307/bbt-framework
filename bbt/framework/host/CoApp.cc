@@ -585,7 +585,7 @@ AppSnapshot CoApp::InspectApp() const {
         if (service != services.end() && service->service_name == object.service_address) {
             const auto& options = description->second->options;
             service->max_inflight = options.MaxInflight();
-            if (options.Execution() == ExecutionPolicy::ActorSerial)
+            if (options.Execution() == ExecutionPolicy::SerialByKey)
                 service->serial_queue_capacity = options.SerialQueueCapacity();
         }
     }
@@ -872,11 +872,29 @@ bbt_co_async result<void> CoApp::_TransitionObject(const ObjectHandle& handle, b
     const char* phase = start ? "start" : pause ? "pause"
                                                 : "resume";
     bool acquired = false;
-    auto release = boost::scope::make_scope_exit([&] {
-        if (acquired) {
+    ObjectError interrupted{ErrorCode::InternalError, phase, {}};
+    auto release = boost::scope::make_scope_exit([&]() noexcept {
+        if (!acquired)
+            return;
+        std::shared_ptr<detail::RegistryEntry::StartGate> aborted;
+        {
             std::lock_guard lk(m_registry->Mutex());
-            m_registry->EndOpLocked(*m_registry->FindEntryLocked(id));
+            auto& entry = *m_registry->FindEntryLocked(id);
+
+            /**
+             * 发布或失败记账抛出时仍须唤醒任务；正常路径在状态提交时已取走闸门。
+             */
+            if (start && entry.state == ObjectState::Starting) {
+                entry.start_hook_id = 0;
+                aborted = std::move(entry.start_gate);
+                entry.state = ObjectState::Failed;
+                entry.last_error = std::move(interrupted);
+                ++entry.revision;
+            }
+            m_registry->EndOpLocked(entry);
         }
+        if (aborted)
+            aborted->ready.Notify();
     });
     auto prepared = bbt_co_await _BeginObjectTransition(handle, transition, phase, deadline, acquired, dependency_rejected);
     if (!prepared)
@@ -912,8 +930,8 @@ bbt_co_async result<ObjectKind> CoApp::_BeginObjectTransition(const ObjectHandle
     const bool restart = start && kind == ObjectKind::Service && entry->state == ObjectState::Stopped;
     if (!restart && (entry->gate_closed || (entry->state != expected && !retry)))
         return result<ObjectKind>::err(MakeError(ErrorCode::Closed, std::string(phase) + ": invalid instance state: " + handle.Id()));
-    if (retry && m_registry->HookInFlightLocked(*entry))
-        return result<ObjectKind>::err(MakeError(ErrorCode::Overloaded, "start: previous hook has not exited"));
+    if (retry && (m_registry->HookInFlightLocked(*entry) || entry->managed_tasks_in_flight != 0))
+        return result<ObjectKind>::err(MakeError(ErrorCode::Overloaded, "start: previous hook or tasks have not exited"));
     if (!m_registry->BeginOpLocked(*entry))
         return result<ObjectKind>::err(MakeError(ErrorCode::Overloaded, "instance operation in progress: " + handle.Id()));
     acquired = true;
@@ -961,6 +979,8 @@ bbt_co_async result<void> CoApp::_FinishObjectTransition(const ObjectHandle& han
         _RecordLifecycleFailure(id, handle.Generation(), phase, phase, outcome.error());
         bbt_co_await m_registry->CoSetStateAndDispatch(
             id, ObjectState::Failed, ObjectError{outcome.error().code, phase, {}});
+        if (transition == ObjectTransition::Start)
+            (void)bbt_co_await m_registry->DrainManagedTasks(id, deadline);
         return outcome;
     }
     bbt_co_await m_registry->CoSetStateAndDispatch(
@@ -1363,6 +1383,7 @@ bbt_co_async void CoApp::_RollbackStart(const std::vector<ObjectId>& started,
             std::lock_guard<std::mutex> lk(m_registry->Mutex());
             m_state.store(AppState::Stopping);
         }
+        m_registry->RequestAllTaskStops();
         m_net->runtime->Release();
         const bool network_closed = bbt_co_await _CloseNetwork(deadline, MakeError(ErrorCode::Closed, "framework start rolled back"));
         m_net->network_published = false;
@@ -1794,7 +1815,16 @@ result<bool> CoApp::_SubmitHookCo(
      */
     try {
         bbtco_desc(phase) [object, hook, slot, reg = m_registry, id, hook_co = m_hook_co, owner = std::move(owner), deadline]() {
-            hook_co->store(bbt::co::GetLocalCoroutineId(), std::memory_order_release);
+            const auto coroutine_id = bbt::co::GetLocalCoroutineId();
+            hook_co->store(coroutine_id, std::memory_order_release);
+            if constexpr (!is_stop) {
+                if (hook == &T::OnStart) {
+                    std::lock_guard lock(reg->Mutex());
+                    auto* entry = reg->FindEntryLocked(id);
+                    if (entry && entry->state == ObjectState::Starting)
+                        entry->start_hook_id = coroutine_id;
+                }
+            }
             auto r = RunHookCaught([&] {
                 if constexpr (is_stop)
                     return bbt_co_await(object->*hook)(deadline);
@@ -2125,7 +2155,7 @@ bbt_co_async result<ObjectHandle> CoApp::_InstallServiceImpl(
     }
     if (table->size() != 0 && options.MaxInflight() == 0)
         return Installed::err(MakeError(ErrorCode::InvalidArgument, "InstallService: RPC methods require max_inflight > 0"));
-    if (auto r = ValidateActorKeying(*table, options.Execution()); !r)
+    if (auto r = ValidateSerialKeying(*table, options.Execution()); !r)
         return Installed::err(std::move(r.error()));
 
     if (options.ServiceAddress().empty())
@@ -2385,6 +2415,7 @@ result<detail::ComponentBindingSnapshot> CoApp::_BindRoleImpl(
             m_registry->ReleaseBindingCallback(bound.subject_id, co);
     });
     {
+        std::lock_guard publication_lock(m_net->publication_mutex);
         std::lock_guard<std::mutex> lk(m_registry->Mutex());
         if (IsStopState(m_state.load()))
             return BindResult::err(MakeError(ErrorCode::Closed, "BindComponent: app is stopping or stopped"));
@@ -2433,6 +2464,14 @@ result<detail::ComponentBindingSnapshot> CoApp::_BindRoleImpl(
                  (!target->type_info || dependency->type_key != target->type_info->type_key)))
                 return BindResult::err(MakeError(ErrorCode::InvalidArgument,
                                                  "BindRole: target '" + target->name + "' has the wrong type for role '" + std::string(role) + "'"));
+        }
+        if (subj->kind == ObjectKind::Service) {
+            const auto description = m_net->service_descriptions.find(subj->id);
+            if (description == m_net->service_descriptions.end())
+                return BindResult::err(MakeError(ErrorCode::Closed, "BindRole: service is closed"));
+            if (!description->second->table->AllowsRole(role, *target->object_type))
+                return BindResult::err(MakeError(ErrorCode::InvalidArgument,
+                                                 "BindRole: type conflicts with published role '" + std::string(role) + "'"));
         }
         if (IsActiveOrPausingState(subj->state) &&
             target->state != ObjectState::Running &&
@@ -2691,10 +2730,13 @@ bbt_co_domain_only result<void> CoApp::_PublishComponentMethod(const ObjectHandl
         return result<void>::err(MakeError(
             ErrorCode::InvalidArgument,
             "PublishComponentMethod: published RPC methods require max_inflight > 0"));
-    if (desc.options.Execution() == ExecutionPolicy::ActorSerial && !method.extract_key)
+    if (desc.options.Execution() == ExecutionPolicy::SerialByKey && !method.extract_key)
         return result<void>::err(MakeError(
             ErrorCode::InvalidArgument,
-            "PublishComponentMethod: ActorSerial method requires key extractor: '" + method.name + "'"));
+            "PublishComponentMethod: SerialByKey method requires key extractor: '" + method.name + "'"));
+    if (!desc.table->AllowsRole(method.role, *method.component_type))
+        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
+                                           "PublishComponentMethod: conflicting type for role '" + method.role + "'"));
     if (desc.table->find(method.name) != nullptr)
         return result<void>::err(MakeError(
             ErrorCode::InvalidArgument,

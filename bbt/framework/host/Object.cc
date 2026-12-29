@@ -18,10 +18,10 @@ result<void> ServiceOptions::Validate() const {
     if (m_execution == ExecutionPolicy::SerialByKey) {
         if (m_max_serial_keys == 0)
             return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                               "ServiceOptions: ActorSerial requires max_serial_keys > 0"));
+                                               "ServiceOptions: SerialByKey requires max_serial_keys > 0"));
         if (m_serial_queue_capacity == 0)
             return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                               "ServiceOptions: ActorSerial requires serial_queue_capacity > 0"));
+                                               "ServiceOptions: SerialByKey requires serial_queue_capacity > 0"));
     } else {
         if (m_max_serial_keys != 0 || m_serial_queue_capacity != 0)
             return result<void>::err(MakeError(ErrorCode::InvalidArgument,
@@ -30,7 +30,7 @@ result<void> ServiceOptions::Validate() const {
     if (m_ordered_ingress.enabled) {
         if (m_execution != ExecutionPolicy::SerialByKey)
             return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                               "ServiceOptions: ordered_ingress only allowed with ActorSerial"));
+                                               "ServiceOptions: ordered_ingress only allowed with SerialByKey"));
         if (m_ordered_ingress.max_ordered_streams == 0 ||
             m_ordered_ingress.max_cached_results == 0 ||
             m_ordered_ingress.max_cached_result_bytes == 0)

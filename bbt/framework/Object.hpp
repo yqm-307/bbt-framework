@@ -819,7 +819,7 @@ struct ComponentBindingDecl {
  * @brief 接收端有序流授权的服务级上限（OrderedIngress 的装配来源）。
  *
  * enabled=false 时三项上限必须为 0；enabled=true 时三项必须为有限正值，
- * 且只允许 ActorSerial 服务（执行策略见 ServiceOptions::SetExecution）。
+ * 且只允许 SerialByKey 服务（执行策略见 ServiceOptions::SetExecution）。
  */
 struct OrderedIngressOptions {
     bool enabled = false;
@@ -841,8 +841,8 @@ struct OrderedIngressOptions {
  * @brief Service 安装选项。
  *
  * 有 RPC 方法才要求 max_inflight > 0；Concurrent 不创建串行队列，
- * ActorSerial 要求 MaxSerialKeys > 0 且
- * SerialQueueCapacity > 0；有序入口只允许 ActorSerial，启用时三项上限
+ * SerialByKey 要求 MaxSerialKeys > 0 且
+ * SerialQueueCapacity > 0；有序入口只允许 SerialByKey，启用时三项上限
  * 均为有限正值，禁用时均为 0。
  */
 class ServiceOptions {
@@ -889,22 +889,25 @@ public:
         m_max_inflight = n;
         return *this;
     }
+
     /**
-     * @brief 按 key 串行的最大 key 数（ActorSerial 必须为有限正值）。
+     * @brief 按 key 串行的最大 key 数（SerialByKey 必须为有限正值）。
      */
     ServiceOptions& SetMaxSerialKeys(std::size_t n) {
         m_max_serial_keys = n;
         return *this;
     }
+
     /**
-     * @brief 串行队列容量（ActorSerial 必须为有限正值）。
+     * @brief 串行队列容量（SerialByKey 必须为有限正值）。
      */
     ServiceOptions& SetSerialQueueCapacity(std::size_t n) {
         m_serial_queue_capacity = n;
         return *this;
     }
+
     /**
-     * @brief 接收端有序流授权上限（只允许 ActorSerial）。
+     * @brief 接收端有序流授权上限（只允许 SerialByKey）。
      */
     ServiceOptions& SetOrderedIngress(OrderedIngressOptions o) {
         m_ordered_ingress = o;

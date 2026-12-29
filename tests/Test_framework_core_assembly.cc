@@ -886,7 +886,7 @@ public:
 
     static constexpr auto kRpcMethods = [] {
         if constexpr (Keyed)
-            return fw::RpcMethods(fw::ActorMethodAt<&AddressProbe::Deliver, std::string>("deliver"));
+            return fw::RpcMethods(fw::KeyedMethodAt<&AddressProbe::Deliver, std::string>("deliver"));
         else
             return fw::RpcMethods(fw::Method<&AddressProbe::Deliver>("deliver"));
     }();
@@ -900,7 +900,7 @@ static void VerifyServiceAddressDispatch() {
     auto app = fw::CoApp::Create(MakeAppOptions());
     const auto ordinary = fw::ServiceOptions{}.SetMaxInflight(4);
     auto keyed = ordinary;
-    keyed.SetExecution(fw::ExecutionPolicy::ActorSerial).SetMaxSerialKeys(4).SetSerialQueueCapacity(4);
+    keyed.SetExecution(fw::ExecutionPolicy::SerialByKey).SetMaxSerialKeys(4).SetSerialQueueCapacity(4);
     BOOST_REQUIRE(bbt_co_await app->CoInstallService<AddressProbe<false>>("sender", ordinary));
     BOOST_REQUIRE(bbt_co_await app->CoInstallService<AddressProbe<false>>(ordinary));
     BOOST_REQUIRE(bbt_co_await app->CoInstallService<AddressProbe<true>>(keyed));

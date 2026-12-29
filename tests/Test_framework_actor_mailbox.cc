@@ -143,7 +143,7 @@ BOOST_TEST_GLOBAL_FIXTURE(SchedulerFixture);
 namespace {
 
 /**
- * 混合声明：一个无 key 的普通方法 + 一个 ActorMethodAt。
+ * 混合声明：一个无 key 的普通方法 + 一个 KeyedMethodAt。
  */
 class MixedService final : public fw::CoService<MixedService> {
 public:
@@ -156,11 +156,11 @@ public:
     }
     static constexpr auto kRpcMethods = fw::RpcMethods(
         fw::Method<&MixedService::Unkeyed>("unkeyed"),
-        fw::ActorMethodAt<&MixedService::Keyed, std::int32_t>("keyed"));
+        fw::KeyedMethodAt<&MixedService::Keyed, std::int32_t>("keyed"));
 };
 
 /**
- * 全部方法都经 ActorMethodAt 声明。
+ * 全部方法都经 KeyedMethodAt 声明。
  */
 class AllKeyedService final : public fw::CoService<AllKeyedService> {
 public:
@@ -172,8 +172,8 @@ public:
         return fw::CoRpcResp::From(std::tuple<>{});
     }
     static constexpr auto kRpcMethods = fw::RpcMethods(
-        fw::ActorMethodAt<&AllKeyedService::A, std::int32_t>("a"),
-        fw::ActorMethodAt<&AllKeyedService::B, std::int32_t>("b"));
+        fw::KeyedMethodAt<&AllKeyedService::A, std::int32_t>("a"),
+        fw::KeyedMethodAt<&AllKeyedService::B, std::int32_t>("b"));
 };
 
 constexpr std::chrono::milliseconds kWait{5000};
@@ -212,7 +212,7 @@ BOOST_AUTO_TEST_SUITE(legacy_service_configuration)
  */
 BOOST_AUTO_TEST_CASE(validate_service_options_rules) {
     const auto actor_base = fw::ServiceOptions{}
-                                .SetExecution(fw::ExecutionPolicy::ActorSerial)
+                                .SetExecution(fw::ExecutionPolicy::SerialByKey)
                                 .SetMaxInflight(64)
                                 .SetMaxSerialKeys(16)
                                 .SetSerialQueueCapacity(64);
@@ -227,7 +227,7 @@ BOOST_AUTO_TEST_CASE(validate_service_options_rules) {
     BOOST_CHECK(concurrent.Validate());
 
     auto ordered = fw::ServiceOptions{}
-                       .SetExecution(fw::ExecutionPolicy::ActorSerial)
+                       .SetExecution(fw::ExecutionPolicy::SerialByKey)
                        .SetMaxInflight(64)
                        .SetMaxSerialKeys(16)
                        .SetSerialQueueCapacity(64)
@@ -313,20 +313,20 @@ BOOST_AUTO_TEST_CASE(validate_service_options_rules) {
 }
 
 /**
- * 整服务 ActorSerial 的所有方法须有 key 提取器；5.3 随旧模式退役。
+ * SerialByKey 服务的所有方法须有 key 提取器。
  */
 BOOST_AUTO_TEST_CASE(actor_serial_requires_key_extractor) {
     const auto mixed = fw::BuildMethodTable<MixedService>();
-    auto bad = fw::ValidateActorKeying(mixed, fw::ExecutionPolicy::ActorSerial);
+    auto bad = fw::ValidateSerialKeying(mixed, fw::ExecutionPolicy::SerialByKey);
     BOOST_REQUIRE(!bad);
     BOOST_CHECK(bad.error().code == fw::ErrorCode::InvalidArgument);
     BOOST_TEST(bad.error().message.find("unkeyed") != std::string::npos);
 
     BOOST_CHECK(
-        fw::ValidateActorKeying(mixed, fw::ExecutionPolicy::Concurrent));
-    BOOST_CHECK(fw::ValidateActorKeying(
+        fw::ValidateSerialKeying(mixed, fw::ExecutionPolicy::Concurrent));
+    BOOST_CHECK(fw::ValidateSerialKeying(
         fw::BuildMethodTable<AllKeyedService>(),
-        fw::ExecutionPolicy::ActorSerial));
+        fw::ExecutionPolicy::SerialByKey));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

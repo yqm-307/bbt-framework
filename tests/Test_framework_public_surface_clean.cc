@@ -82,8 +82,11 @@ CHECK_REMOVED_MEMBER(fw::CoApp, MutableLegacyRegistry, std::declval<T&>().Regist
 CHECK_REMOVED_MEMBER(fw::OrderedSession, LegacyOpen, T::OpenForTest(std::declval<const fw::OrderedGrant&>(), std::uint64_t{}));
 CHECK_REMOVED_MEMBER(fw::InboundDispatcher, LegacyServiceEntry, typename T::ServiceEntry{});
 CHECK_REMOVED_MEMBER(fw::InboundDispatcher, LegacyDispatch, T(std::declval<std::map<std::string, typename T::ServiceEntry>>()));
+CHECK_REMOVED_MEMBER(fw::ExecutionPolicy, LegacySerialPolicy, T::REMOVED_NAME(Actor, Serial));
 #undef CHECK_REMOVED_MEMBER
 #undef REMOVED_NAME
+
+static_assert(fw::ExecutionPolicy::SerialByKey != fw::ExecutionPolicy::Concurrent);
 
 static_assert(std::string_view(BBT_FRAMEWORK_NATIVE_WAIT_HEADERS).empty(),
               "public headers directly including native wait primitives:" BBT_FRAMEWORK_NATIVE_WAIT_HEADERS);
@@ -238,6 +241,15 @@ std::string ReadAll(const fs::path& p) {
 }
 
 BOOST_AUTO_TEST_SUITE(framework_public_surface_clean)
+
+BOOST_AUTO_TEST_CASE(legacy_keyed_method_is_absent_from_public_headers) {
+    const auto root = fs::path(kSourceRoot) / "bbt/framework";
+    const std::regex old_name(R"(\bActorMethodAt\b)");
+    for (const auto& file : fs::directory_iterator(root)) {
+        if (file.is_regular_file() && file.path().extension() == ".hpp")
+            BOOST_CHECK_MESSAGE(!std::regex_search(ReadAll(file.path()), old_name), file.path());
+    }
+}
 
 BOOST_AUTO_TEST_CASE(public_headers_do_not_name_native_sync_types) {
     const auto root = fs::path(kSourceRoot) / "bbt/framework";

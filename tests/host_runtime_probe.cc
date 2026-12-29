@@ -125,7 +125,7 @@ public:
     fw::CoRpcResp Count(fw::CoRpcReq) { return fw::CoRpcResp::From(++m_hits); }
 
     static constexpr auto kRpcMethods = fw::RpcMethods(
-        fw::ActorMethodAt<&ExistingOrderedService::Count, std::int32_t>("count"));
+        fw::KeyedMethodAt<&ExistingOrderedService::Count, std::int32_t>("count"));
 
 protected:
     ~ExistingOrderedService() noexcept override = default;
@@ -316,7 +316,7 @@ bbt_co_async int ProbeMain(int argc, char** argv) {
         return Fail("install probe services");
     if (mode == "services") {
         auto ordered = service;
-        ordered.SetExecution(fw::ExecutionPolicy::ActorSerial).SetMaxSerialKeys(4).SetSerialQueueCapacity(4).SetOrderedIngress({true, 4, 8, 8192});
+        ordered.SetExecution(fw::ExecutionPolicy::SerialByKey).SetMaxSerialKeys(4).SetSerialQueueCapacity(4).SetOrderedIngress({true, 4, 8, 8192});
         if (!(bbt_co_await app->CoInstallService<ExistingOrderedService>(ordered)))
             return Fail("install existing ordered service");
         fw::OrderedGrant grant;

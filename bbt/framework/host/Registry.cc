@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <mutex>
+#include <new>
 #include <vector>
 
 #include <boost/scope/scope_exit.hpp>
@@ -400,9 +401,9 @@ std::vector<ObjectId> Registry::ListIdsByKindLocked(ObjectKind kind) const {
 ObserverEvents
 Registry::SetStateLocked(RegistryEntry& e, ObjectState s,
                          std::optional<ObjectError> err) {
-    e.state = s;
     if (err)
         e.last_error = CopyErrorMetadata(err);
+    e.state = s;
     ++e.revision;
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
     if (e.diag_token.valid()) {
@@ -430,10 +431,18 @@ Registry::SetStateLocked(RegistryEntry& e, ObjectState s,
             ++m_cumulative_stats.observer_events_dropped_total;
             continue;
         }
-        if (!ev)
-            ev.emplace(ObjectStateEvent{e.id, e.generation, s, e.revision,
-                                        std::chrono::system_clock::now(), CopyErrorMetadata(e.last_error)});
-        out.emplace_back(tid, *ev);
+
+        /**
+         * 观察快照分配失败只丢弃本条通知，不中断状态提交或启动任务唤醒。
+         */
+        try {
+            if (!ev)
+                ev.emplace(ObjectStateEvent{e.id, e.generation, s, e.revision,
+                                            std::chrono::system_clock::now(), CopyErrorMetadata(e.last_error)});
+            out.emplace_back(tid, *ev);
+        } catch (const std::bad_alloc&) {
+            ++m_cumulative_stats.observer_events_dropped_total;
+        }
     }
     return out;
 }
@@ -635,12 +644,22 @@ bbt_co_async void Registry::CoSetStateAndDispatch(const ObjectId& id, ObjectStat
                                                   std::optional<ObjectError> err,
                                                   std::optional<bbt::co::Deadline> deadline) {
     ObserverEvents events;
+    std::shared_ptr<RegistryEntry::StartGate> startup;
     {
         std::lock_guard<std::mutex> lk(m_mtx);
         auto* e = FindEntryLocked(id);
         if (!e)
             return;
+        const bool starting = e->state == ObjectState::Starting;
         events = SetStateLocked(*e, s, std::move(err));
+        if (starting) {
+            e->start_hook_id = 0;
+            startup = std::move(e->start_gate);
+        }
+    }
+    if (startup) {
+        startup->committed.store(s == ObjectState::Running, std::memory_order_release);
+        startup->ready.Notify();
     }
     bbt_co_await CoDispatchEvents(std::move(events), deadline);
 }

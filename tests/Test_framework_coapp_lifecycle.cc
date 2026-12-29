@@ -263,7 +263,7 @@ public:
         return fw::CoRpcResp::From(value.value());
     }
     static constexpr auto kRpcMethods = fw::RpcMethods(
-        fw::ActorMethodAt<&KeyedSvc::Get, std::int32_t>("get"));
+        fw::KeyedMethodAt<&KeyedSvc::Get, std::int32_t>("get"));
 
 protected:
     ~KeyedSvc() noexcept override = default;
@@ -273,7 +273,7 @@ private:
 };
 
 /**
- * ActorSerial 缺 key 提取器（声明为普通 Method）：装配期校验失败用。
+ * SerialByKey 缺 key 提取器（声明为普通 Method）：装配期校验失败用。
  */
 class UnkeyedSvc final : public fw::CoService<> {
 public:
@@ -381,7 +381,7 @@ fw::ServiceOptions ConcurrentOpts() {
 
 fw::ServiceOptions ActorOpts() {
     return fw::ServiceOptions{}
-        .SetExecution(fw::ExecutionPolicy::ActorSerial)
+        .SetExecution(fw::ExecutionPolicy::SerialByKey)
         .SetMaxInflight(64)
         .SetMaxSerialKeys(8)
         .SetSerialQueueCapacity(16);
@@ -828,13 +828,11 @@ CO_TEST_CASE(install_registers_and_rejects_duplicate) {
     BOOST_REQUIRE(!missing);
     BOOST_CHECK(missing.error().code == fw::ErrorCode::NotFound);
 
-    /**
-     * ActorSerial 服务同样登记在服务表：FindService 可查到（新模型中
-     * key 派发是邮箱执行资格，不是独立 actor 对象表）。
-     */
+    /* SerialByKey 仍登记在服务表，按 key 串行只影响派发。 */
     auto keyed = app->FindService("keyed");
     BOOST_REQUIRE(keyed);
     BOOST_CHECK(keyed.value().IsValid());
+
     /**
      * 未注册名 → NotFound。
      */
@@ -864,8 +862,9 @@ CO_TEST_CASE(invalid_options_fail_before_any_startup) {
         BOOST_REQUIRE(!r);
         BOOST_CHECK(r.error().code == fw::ErrorCode::InvalidArgument);
     }
+
     /**
-     * ActorSerial 缺 serial 额度（旧 mailbox_capacity=0 对应物：新矩阵
+     * SerialByKey 缺 serial 额度（旧 mailbox_capacity=0 对应物：新矩阵
      * 要求 max_serial_keys/serial_queue_capacity 均为有限正值）。
      */
     {
@@ -874,8 +873,9 @@ CO_TEST_CASE(invalid_options_fail_before_any_startup) {
         BOOST_REQUIRE(!r);
         BOOST_CHECK(r.error().code == fw::ErrorCode::InvalidArgument);
     }
+
     /**
-     * ActorSerial 服务存在无 key 提取器方法 → 装配期失败（方法名透出）。
+     * SerialByKey 服务存在无 key 提取器方法 → 装配期失败（方法名透出）。
      */
     {
         auto r = bbt_co_await app->CoInstallService<UnkeyedSvc>(ActorOpts());
@@ -1250,7 +1250,7 @@ public:
         return fw::CoRpcResp::From(std::get<1>(args.value()));
     }
     static constexpr auto kRpcMethods = fw::RpcMethods(
-        fw::ActorMethodAt<&OrderedEchoSvc::Echo, std::string>("echo"));
+        fw::KeyedMethodAt<&OrderedEchoSvc::Echo, std::string>("echo"));
 
     std::shared_ptr<std::atomic<int>> hits{std::make_shared<std::atomic<int>>(0)};
 
@@ -1333,8 +1333,8 @@ public:
         return fw::CoRpcResp::From(value.value());
     }
     static constexpr auto kRpcMethods = fw::RpcMethods(
-        fw::ActorMethodAt<&HoldSvc::Hold, std::int32_t>("hold"),
-        fw::ActorMethodAt<&HoldSvc::Touch, std::int32_t>("touch"));
+        fw::KeyedMethodAt<&HoldSvc::Hold, std::int32_t>("hold"),
+        fw::KeyedMethodAt<&HoldSvc::Touch, std::int32_t>("touch"));
 
     std::shared_ptr<TestLatch> entered{std::make_shared<TestLatch>(1)};
     std::shared_ptr<CoReleaseGate> release{std::make_shared<CoReleaseGate>()};
@@ -1464,7 +1464,7 @@ CO_TEST_CASE(paused_app_rejects_start_and_resume_keeps_ordered_state) {
     BOOST_REQUIRE(r);
     const fw::ServiceOptions ordered_opts =
         fw::ServiceOptions{}
-            .SetExecution(fw::ExecutionPolicy::ActorSerial)
+            .SetExecution(fw::ExecutionPolicy::SerialByKey)
             .SetMaxInflight(64)
             .SetMaxSerialKeys(8)
             .SetSerialQueueCapacity(16)
@@ -1740,7 +1740,7 @@ CO_TEST_CASE(uninstall_contract_inflight_settles_and_rejects_fresh) {
     BOOST_REQUIRE(queued_b->done.WaitFor(kWait));
     BOOST_REQUIRE(queued_b->out.has_value() && !*queued_b->out);
     BOOST_CHECK(queued_b->out->error().code == fw::ErrorCode::Closed);
-    BOOST_TEST(queued_b->out->error().message.find("actor handler refused") !=
+    BOOST_TEST(queued_b->out->error().message.find("serial handler refused") !=
                std::string::npos);
     BOOST_REQUIRE(queued_c->done.WaitFor(kWait));
     BOOST_REQUIRE(queued_c->out.has_value() && !*queued_c->out);

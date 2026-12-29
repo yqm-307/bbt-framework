@@ -87,6 +87,7 @@ result<void> CoApp::_PublishService(const ObjectId& id, InboundDispatcher& dispa
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
     target.service_generation = e->generation;
 #endif
+    target.handle = reg->MakeHandleLocked(*e);
     target.accepting = [reg, id, epoch] { return reg->CanDispatch(id, epoch); };
     if (!dispatcher.AddService(name, {description, std::move(target)}))
         return result<void>::err(MakeError(ErrorCode::InvalidArgument, "dispatch: service already published: " + name));

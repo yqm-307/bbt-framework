@@ -1,9 +1,10 @@
-#pragma once
 /**
+ * @file RpcMethods.hpp
  * @brief 在服务的 kRpcMethods 中列出允许远程调用的方法。
- * 用 Method 声明普通方法；用 ActorMethodAt 指定哪个位置参数是 Actor 的 key；
+ * 用 Method 声明普通方法；用 KeyedMethodAt 指定用于串行调度的参数位置；
  * 用 ProtoMethod 指定 protobuf 请求和回复类型。空方法名或重名会在构建方法表时被拒绝。
  */
+#pragma once
 
 #include <cstddef>
 #include <string>
@@ -30,7 +31,7 @@ struct MethodDecl {
 };
 
 template <auto Ptr, class Key, std::size_t Index>
-struct PositionalActorMethodDecl {
+struct PositionalKeyedMethodDecl {
     const char* name;
 };
 
@@ -58,15 +59,14 @@ struct MethodList {
 /**
  * 声明构造（constexpr）：CoService<T> 经 kRpcMethods 消费。
  * fw::Method\<&Svc::Ping\>("ping")
- * fw::ActorMethodAt<&Svc::Xfer, std::string>("xfer")
+ * fw::KeyedMethodAt<&Svc::Xfer, std::string>("xfer")
  */
-
 template <auto Ptr>
 constexpr detail::MethodDecl<Ptr> Method(const char* name);
 
 template <auto Ptr, class Key, std::size_t Index = 0>
-constexpr detail::PositionalActorMethodDecl<Ptr, Key, Index>
-ActorMethodAt(const char* name);
+constexpr detail::PositionalKeyedMethodDecl<Ptr, Key, Index>
+KeyedMethodAt(const char* name);
 
 /**
  * proto schema 方法声明。
@@ -83,7 +83,7 @@ ProtoMethod(const char* name);
 
 /**
  * @brief 在服务的 kRpcMethods 中发布绑定角色的位置编解码方法。
- * 方法只通过服务地址可达；调用时借用该角色的当前组件实例。
+ * 方法只通过服务地址可达；接纳时借用该角色的组件，后续换绑不改变本次调用目标。
  */
 template <auto Ptr>
 constexpr detail::RoleMethodDecl<Ptr> RoleMethod(const char* role, const char* method_name);

@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <exception>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -28,6 +29,7 @@
 #include <bbt/framework/CoApp.hpp>
 #include <bbt/framework/Framework.hpp>
 #include <bbt/framework/internal/CoAppSeam.hpp>
+#include <bbt/framework/internal/InboundDispatcher.hpp>
 #include <bbt/framework/internal/MethodTable.hpp>
 #include "TestNetworkHostStub.hpp"
 #include <bbt/framework/internal/RequestScope.hpp>
@@ -273,7 +275,7 @@ public:
         fw::Method<&EchoService::Notify>("notify"),
         fw::Method<&EchoService::Fail>("fail"),
         fw::Method<&EchoService::Boom>("boom"),
-        fw::ActorMethodAt<&EchoService::WhoAmI, std::string>("who-am-i"));
+        fw::KeyedMethodAt<&EchoService::WhoAmI, std::string>("who-am-i"));
 
 protected:
     ~EchoService() noexcept override = default;
@@ -351,16 +353,25 @@ std::shared_ptr<fw::CoApp> MakeApp(fw::AppOptions options = AppOpts()) {
         fw::CoAppSeam{std::make_shared<StubNetHost>(), {}});
 }
 
+std::shared_ptr<fw::CoApp> MakeLocalApp() {
+    return fw::CoApp::Create(
+        fw::AppOptions{}
+            .SetAppLimits({64, 64, 64})
+            .SetShutdownBudget(std::chrono::milliseconds{2000})
+            .SetLifecycleBudget(std::chrono::milliseconds{2000}));
+}
+
 /**
  * 取已安装服务的受管实例（锁内取 owner+指针，保活纪律与宿主一致；
- * 返回的 owner 由调用方持有，invoke 调用期对象不可销毁）。
+ * 返回的 owner 由调用方持有，invoke 调用期对象不可销毁）。注册类型按
+ * RegisterServiceType 的 type key 查找，不按服务实例名查找。
  */
 template <class S>
-S* ManagedService(fw::CoApp& app, std::shared_ptr<void>& owner) {
+S* ManagedService(fw::CoApp& app, std::shared_ptr<void>& owner, std::string_view type_name = S::kServiceName) {
     const auto reg = fw::RegistryForTest(app);
     std::lock_guard<std::mutex> lk(reg->Mutex());
     auto* e = reg->FindByTypeNameLocked(
-        fw::ObjectKind::Service, S::kServiceName);
+        fw::ObjectKind::Service, type_name);
     if (!e)
         return nullptr;
     owner = e->object;
@@ -435,11 +446,7 @@ BOOST_AUTO_TEST_SUITE(framework_f0)
 CO_TEST_CASE(component_role_publication_and_inflight_borrow) {
     using Clock = std::chrono::steady_clock;
     using Code = fw::ErrorCode;
-    auto app = fw::CoApp::Create(
-        fw::AppOptions{}
-            .SetAppLimits({64, 64, 64})
-            .SetShutdownBudget(std::chrono::milliseconds{2000})
-            .SetLifecycleBudget(std::chrono::milliseconds{2000}));
+    auto app = MakeLocalApp();
     BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoService>(fw::ServiceOptions{}.SetMaxInflight(4)));
     auto source = app->FindService(EchoService::kServiceName);
     BOOST_REQUIRE(source);
@@ -560,6 +567,139 @@ CO_TEST_CASE(component_role_publication_and_inflight_borrow) {
     }
     BOOST_REQUIRE(bbt_co_await app->CoUninstall(old.value()));
     BOOST_CHECK(old_gate->destroyed.load());
+    BOOST_REQUIRE(bbt_co_await app->CoStop());
+}
+
+CO_TEST_CASE(unregistered_service_rejects_role_type_conflicts) {
+    using Code = fw::ErrorCode;
+    static constexpr auto role = "user_info";
+    static constexpr auto method = "query-user-info";
+    auto app = MakeLocalApp();
+    const auto opts = fw::ServiceOptions{}.SetMaxInflight(4);
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoService>(opts));
+
+    /**
+     * 不注册服务类型，两种组件都由 CoService 的类型参数许可。
+     */
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService<UserInfoService>(opts));
+
+    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<UserInfoComp>(
+        "user.a", UserInfoComp::Options{17, std::make_shared<UserInfoComp::Gate>()}));
+    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<DummyComponent>("user.b", DummyComponent::Options{29}));
+    const auto service = app->FindService(UserInfoService::kServiceName);
+    const auto a = app->FindComponent("user.a");
+    const auto b = app->FindComponent("user.b");
+    BOOST_REQUIRE(service && a && b);
+    BOOST_REQUIRE(bbt_co_await app->CoBindRole(service.value(), role, a.value()));
+    BOOST_REQUIRE(bbt_co_await app->CoStart());
+    BOOST_REQUIRE(app->PublishComponentMethod<&UserInfoComp::QueryUserInfo>(service.value(), role, method));
+
+    const auto before = app->InspectObject(service.value().Id());
+    BOOST_REQUIRE(before && before.value().bindings.size() == 1);
+    const auto check_preserved = [&] {
+        const auto after = app->InspectObject(service.value().Id());
+        BOOST_REQUIRE(after && after.value().bindings.size() == 1);
+        const auto& binding = after.value().bindings.front();
+        BOOST_CHECK(!binding.retiring);
+        BOOST_CHECK_EQUAL(binding.target_id, a.value().Id());
+        BOOST_CHECK_EQUAL(binding.binding_generation, before.value().bindings.front().binding_generation);
+        const auto published = app->PublishedMethods(service.value());
+        BOOST_REQUIRE(published && published.value().size() == 1);
+        BOOST_CHECK_EQUAL(published.value().front().method_name, method);
+    };
+
+    const auto rebind = bbt_co_await app->CoRebindRole(service.value(), role, b.value());
+    BOOST_REQUIRE(!rebind);
+    BOOST_CHECK(rebind.error().code == Code::InvalidArgument);
+    check_preserved();
+
+    /* 反向校验：角色已绑定 A 时，也不得发布 B 的方法。 */
+    const auto publish = app->PublishComponentMethod<&DummyComponent::Query>(service.value(), role, "query-b");
+    BOOST_REQUIRE(!publish);
+    BOOST_CHECK(publish.error().code == Code::InvalidArgument);
+    check_preserved();
+
+    std::shared_ptr<void> owner;
+    const auto* source = ManagedService<EchoService>(*app, owner);
+    BOOST_REQUIRE(source);
+    fw::CallOptions call_options;
+    call_options.target = fw::CallTarget::Local();
+    call_options.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const auto reply = bbt_co_await source->Caller().Call(UserInfoService::kServiceName, method, Request(false), {}, call_options);
+    BOOST_REQUIRE(reply);
+    const auto value = fw::CoRpcReq(reply.value().payload()).Parse<int>();
+    BOOST_REQUIRE(value);
+    BOOST_CHECK_EQUAL(value.value(), 17);
+    BOOST_REQUIRE(bbt_co_await app->CoStop());
+}
+
+CO_TEST_CASE(component_role_is_frozen_before_handler_entry) {
+    namespace rpc = bbt::infra::rpc;
+    using Clock = std::chrono::steady_clock;
+    auto app = MakeLocalApp();
+    auto old_gate = std::make_shared<UserInfoComp::Gate>();
+    auto next_gate = std::make_shared<UserInfoComp::Gate>();
+    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<UserInfoComp>("user.old", UserInfoComp::Options{17, old_gate}));
+    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<UserInfoComp>("user.next", UserInfoComp::Options{29, next_gate}));
+    const std::string name(DeclaredUserInfoService::kServiceName);
+    const auto opts = fw::ServiceOptions{}.SetMaxInflight(4);
+    fw::ServiceTypeSpec spec;
+    spec.RequireRole<UserInfoComp>("user_info");
+    const std::string type_name = "qa.declared-user-info";
+    const auto type = app->RegisterServiceType<DeclaredUserInfoService>(type_name, spec);
+    BOOST_REQUIRE(type);
+    const auto service = bbt_co_await app->CoCreateService(type.value(), name, opts);
+    const auto old = app->FindComponent("user.old");
+    const auto next = app->FindComponent("user.next");
+    BOOST_REQUIRE(service && old && next);
+    BOOST_REQUIRE(bbt_co_await app->CoBindRole(service.value(), "user_info", old.value()));
+    BOOST_REQUIRE(bbt_co_await app->CoStart());
+
+    std::shared_ptr<void> owner;
+    auto* instance = ManagedService<DeclaredUserInfoService>(*app, owner, type_name);
+    BOOST_REQUIRE(instance);
+    auto table = std::make_shared<fw::RpcMethodTable>(fw::BuildMethodTable<DeclaredUserInfoService>());
+    auto description = std::make_shared<fw::InboundDispatcher::ServiceDescription>(opts, std::move(table));
+    auto target = fw::InboundDispatcher::ServiceTarget{instance};
+    target.handle = service.value();
+    fw::InboundDispatcher dispatcher(std::map<std::string, fw::InboundDispatcher::ServiceBinding>{
+        {name, {std::move(description), std::move(target)}}});
+
+    const auto request = [&](const char* id) {
+        rpc::Request env(name, "query-user-info");
+        env.SetRequestId(id)
+            .SetRequestSchema(std::string(fw::kCoRpcPositionalSchema))
+            .SetResponseSchema(std::string(fw::kCoRpcPositionalSchema))
+            .SetReply(rpc::ReplyMode::Required)
+            .SetTraffic(rpc::TrafficClass::Service)
+            .SetPayload(Request(false).payload());
+        rpc::detail::RequestContextAccess::Set(env, {Clock::now() + std::chrono::seconds(2), "qa-peer", {}});
+        return env;
+    };
+    const auto check_value = [](const auto& reply, int expected) {
+        BOOST_REQUIRE_MESSAGE(static_cast<bool>(reply), (reply ? std::string{} : reply.error().message));
+        const auto decoded = fw::CoRpcReq(reply.value().Payload()).Parse<int>();
+        BOOST_REQUIRE(decoded);
+        BOOST_CHECK_EQUAL(decoded.value(), expected);
+    };
+
+    std::optional<fw::result<void>> rebound;
+
+    /**
+     * 非本地 Concurrent 路径在进入 handler 前同步触发回调；
+     * 拒绝也会触发，所以先确认请求已接纳、未执行。
+     */
+    const auto first = bbt_co_await dispatcher.Dispatch(request("before-rebind"), [&] {
+        const auto stats = dispatcher.Stats();
+        if (stats.admitted_total == 1 && stats.started_total == 0 && stats.executing == 0)
+            rebound = bbt_co_await app->CoRebindRole(service.value(), "user_info", next.value());
+    });
+
+    BOOST_REQUIRE_MESSAGE(rebound.has_value(), (first ? std::string{"admission callback did not precede handler entry"}
+                                                      : first.error().message));
+    BOOST_REQUIRE_MESSAGE(static_cast<bool>(*rebound), (*rebound ? std::string{} : rebound->error().message));
+    check_value(first, 17);
+    check_value(bbt_co_await dispatcher.Dispatch(request("after-rebind")), 29);
     BOOST_REQUIRE(bbt_co_await app->CoStop());
 }
 

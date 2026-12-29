@@ -676,7 +676,7 @@ public:
 
     static constexpr auto kRpcMethods = [] {
         if constexpr (Actor)
-            return fw::RpcMethods(fw::ActorMethodAt<&PoolService::Run, std::string>("run"));
+            return fw::RpcMethods(fw::KeyedMethodAt<&PoolService::Run, std::string>("run"));
         else
             return fw::RpcMethods(fw::Method<&PoolService::Run>("run"));
     }();
@@ -817,7 +817,7 @@ BOOST_AUTO_TEST_CASE(live_shared_http_pool_and_actor_backlog_r9) {
         BOOST_REQUIRE(bbt_co_await app.CoInstallService<PoolService<false>>(fw::ServiceOptions{}
                           .SetExecution(fw::ExecutionPolicy::Concurrent).SetMaxInflight(4)));
         BOOST_REQUIRE(bbt_co_await app.CoInstallService<PoolService<true>>(fw::ServiceOptions{}
-                          .SetExecution(fw::ExecutionPolicy::ActorSerial).SetMaxInflight(4)
+                          .SetExecution(fw::ExecutionPolicy::SerialByKey).SetMaxInflight(4)
                           .SetMaxSerialKeys(4).SetSerialQueueCapacity(4)));
         InstalledService<PoolService<false>>(app).client = backend.client;
         InstalledService<PoolService<true>>(app).client = backend.client;

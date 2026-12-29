@@ -16,7 +16,7 @@
  * T4 shutdown_incomplete_actor_late   预算耗尽 → StopIncomplete（LifecycleFailure
  * _egress                           与失败相位可观察、run 不返回、调度器与
  *                                   出站 runtime 保留、Service 强持有）
- *                                   → 放行后 actor handler 在 StopIncomplete
+ *                                   → 放行后 serial handler 在 StopIncomplete
  *                                   期间完成真实出站 → 迟到收口 → 第二次
  *                                   CoStop 推进 → kExitStopIncomplete。
  * T5 late_callback_past_logical_end   诊断区分逻辑请求结束与物理清理：
@@ -506,7 +506,7 @@ private:
 };
 
 /**
- * "acct"：ActorSerial。park_dial 挂起后出站；第一个位置参数为 key。
+ * "acct"：SerialByKey。park_dial 挂起后出站；第一个位置参数为 key。
  */
 class AcctRelaySvc final : public fw::CoService<> {
 public:
@@ -546,9 +546,9 @@ public:
         return response.value();
     }
     static constexpr auto kRpcMethods = fw::RpcMethods(
-        fw::ActorMethodAt<&AcctRelaySvc::Ping, std::string>("ping"),
-        fw::ActorMethodAt<&AcctRelaySvc::StopSelf, std::string>("stop_self"),
-        fw::ActorMethodAt<&AcctRelaySvc::ParkDial, std::string>(
+        fw::KeyedMethodAt<&AcctRelaySvc::Ping, std::string>("ping"),
+        fw::KeyedMethodAt<&AcctRelaySvc::StopSelf, std::string>("stop_self"),
+        fw::KeyedMethodAt<&AcctRelaySvc::ParkDial, std::string>(
             "park_dial"));
 
 protected:
@@ -600,7 +600,7 @@ fw::ServiceOptions ConcurrentOpts() {
 
 fw::ServiceOptions ActorOpts() {
     return fw::ServiceOptions{}
-        .SetExecution(fw::ExecutionPolicy::ActorSerial)
+        .SetExecution(fw::ExecutionPolicy::SerialByKey)
         .SetMaxInflight(64)
         .SetMaxSerialKeys(8)
         .SetSerialQueueCapacity(16);
@@ -1050,7 +1050,7 @@ inf::rpc::Request MakeEnv(std::string service, std::string method,
 }
 
 /**
- * ActorSerial 服务的入站：第一个位置参数为 actor key，第二个为 v。
+ * SerialByKey 服务的入站：第一个位置参数为 actor key，第二个为 v。
  */
 inf::rpc::Request MakeAcctEnv(std::string method, std::string rid,
                               std::int32_t v) {
@@ -1689,7 +1689,7 @@ BOOST_AUTO_TEST_CASE(shutdown_incomplete_actor_late_egress) {
     BOOST_CHECK(svc.value().IsValid());
 
     /**
-     * 迟到收尾放行：actor handler 在 StopIncomplete 期间完成真实
+     * 迟到收尾放行：serial handler 在 StopIncomplete 期间完成真实
      * 出站——晚到操作访问的一切资源（协程、ctx、实例、egress、对端）
      * 必须仍有效。
      */

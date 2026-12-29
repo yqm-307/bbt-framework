@@ -1,6 +1,6 @@
 /**
  * AC25：OrderedIngress 真实 V2 会话接线验收；不验证本地队列调度。
- * ActorSerial/ActorMethodAt 仅用于搭建当前接线，5.3 切换后不再依赖。
+ * 使用 SerialByKey 和 KeyedMethodAt 搭建有序入站接线。
  * 覆盖无票拒绝、grant、成功执行、重复重放、内容冲突与序号缺口；
  * 入站经真实 InfraHttpHost + V2 Call（SessionFrame），出站客户端是互异身份
  * 的第二个会话 owner；不直接调用业务 handler。
@@ -86,7 +86,7 @@ public:
     }
 
     static constexpr auto kRpcMethods = fw::RpcMethods(
-        fw::ActorMethodAt<&OrderedSvc::Echo, std::string>("echo"));
+        fw::KeyedMethodAt<&OrderedSvc::Echo, std::string>("echo"));
 
 protected:
     ~OrderedSvc() noexcept override = default;
@@ -262,7 +262,7 @@ struct Fixture {
 
                         const fw::ServiceOptions service_options =
                             fw::ServiceOptions{}
-                                .SetExecution(fw::ExecutionPolicy::ActorSerial)
+                                .SetExecution(fw::ExecutionPolicy::SerialByKey)
                                 .SetMaxInflight(64)
                                 .SetMaxSerialKeys(8)
                                 .SetSerialQueueCapacity(16)
@@ -509,7 +509,7 @@ BOOST_AUTO_TEST_CASE(ordered_direct_error_boundary_matches_replay) {
     BOOST_REQUIRE(ingress->GrantStream(grant));
     const fw::ServiceOptions opts =
         fw::ServiceOptions{}
-            .SetExecution(fw::ExecutionPolicy::ActorSerial)
+            .SetExecution(fw::ExecutionPolicy::SerialByKey)
             .SetMaxInflight(64)
             .SetMaxSerialKeys(8)
             .SetSerialQueueCapacity(16)
@@ -581,7 +581,7 @@ BOOST_AUTO_TEST_CASE(ordered_uninstall_reinstall_same_address_rejects_old_grant)
                     fw::AppOptions{}.SetAppLimits({64, 64, 64}).SetLifecycleBudget(std::chrono::seconds{2}).SetShutdownBudget(std::chrono::seconds{2}));
                 const fw::ServiceOptions opts =
                     fw::ServiceOptions{}
-                        .SetExecution(fw::ExecutionPolicy::ActorSerial)
+                        .SetExecution(fw::ExecutionPolicy::SerialByKey)
                         .SetMaxInflight(64)
                         .SetMaxSerialKeys(8)
                         .SetSerialQueueCapacity(16)

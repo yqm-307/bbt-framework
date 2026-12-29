@@ -185,7 +185,7 @@ public:
     bbt_co_async result<void> CoUninstallById(const ObjectId& id, const LifecycleOptions& life = {});
 
     /**
-     * @brief 发布当前服务角色的位置编解码方法；重名不覆盖，调用时借用当前绑定代。
+     * @brief 发布当前服务角色的位置编解码方法；重名不覆盖，请求接纳时锁定绑定代。
      * 须在受管协程内使用；组件不因此获得独立地址。
      */
     template <auto MemberPtr>

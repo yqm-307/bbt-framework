@@ -224,7 +224,7 @@ public:
     }
 
     static constexpr auto kRpcMethods = fw::RpcMethods(
-        fw::ActorMethodAt<&GatedService::Hold, std::string>("hold"));
+        fw::KeyedMethodAt<&GatedService::Hold, std::string>("hold"));
     std::shared_ptr<DispatchGate> gate = std::make_shared<DispatchGate>();
 
 protected:
@@ -285,7 +285,7 @@ public:
     }
 
     static constexpr auto kRpcMethods = fw::RpcMethods(
-        fw::ActorMethodAt<&AttemptService::Hold, std::string>("hold"));
+        fw::KeyedMethodAt<&AttemptService::Hold, std::string>("hold"));
     std::shared_ptr<AttemptGate> gate = std::make_shared<AttemptGate>();
 
 protected:
@@ -505,7 +505,7 @@ BOOST_AUTO_TEST_CASE(actor_dispatch_timeout_keeps_running_relation_until_exit) {
     RunInManagedCoroutine([] {
         auto app = MakeTestApp();
         BOOST_REQUIRE(app);
-        const auto options = fw::ServiceOptions{}.SetExecution(fw::ExecutionPolicy::ActorSerial)
+        const auto options = fw::ServiceOptions{}.SetExecution(fw::ExecutionPolicy::SerialByKey)
                                  .SetMaxInflight(4).SetMaxSerialKeys(4).SetSerialQueueCapacity(4);
         BOOST_REQUIRE(bbt_co_await app->CoInstallService<GatedService>(options));
         auto registry = fw::RegistryForTest(*app);
@@ -605,7 +605,7 @@ BOOST_AUTO_TEST_CASE(dispatch_local_attempt_id_and_actor_serial_child_scope) {
     RunInManagedCoroutine([] {
         auto app = MakeTestApp();
         BOOST_REQUIRE(app);
-        const auto options = fw::ServiceOptions{}.SetExecution(fw::ExecutionPolicy::ActorSerial)
+        const auto options = fw::ServiceOptions{}.SetExecution(fw::ExecutionPolicy::SerialByKey)
                                  .SetMaxInflight(4).SetMaxSerialKeys(4).SetSerialQueueCapacity(4);
         BOOST_REQUIRE(bbt_co_await app->CoInstallService<AttemptService>(options));
         auto registry = fw::RegistryForTest(*app);

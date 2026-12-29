@@ -8,9 +8,9 @@ constexpr detail::MethodDecl<Ptr> Method(const char* name) {
 }
 
 template <auto Ptr, class Key, std::size_t Index>
-constexpr detail::PositionalActorMethodDecl<Ptr, Key, Index>
-ActorMethodAt(const char* name) {
-    return detail::PositionalActorMethodDecl<Ptr, Key, Index>{name};
+constexpr detail::PositionalKeyedMethodDecl<Ptr, Key, Index>
+KeyedMethodAt(const char* name) {
+    return detail::PositionalKeyedMethodDecl<Ptr, Key, Index>{name};
 }
 
 template <auto Ptr, class Req, class Resp>

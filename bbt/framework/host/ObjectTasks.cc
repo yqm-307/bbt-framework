@@ -72,6 +72,7 @@ result<void> Registry::SpawnTask(const ObjectHandle& handle, std::string_view na
 
     try {
         auto lease = std::make_shared<ManagedTask>();
+        std::shared_ptr<RegistryEntry::StartGate> startup;
         lease->id = handle.Id();
         lease->name = name;
         lease->task = std::move(task);
@@ -81,13 +82,19 @@ result<void> Registry::SpawnTask(const ObjectHandle& handle, std::string_view na
             if (!resolved)
                 return result<void>::err(std::move(resolved.error()));
             auto& e = *resolved.value();
-            if (m_task_admission_closed || e.gate_closed || e.state != ObjectState::Running)
+            const bool starting = e.state == ObjectState::Starting && e.start_hook_id == bbt::co::GetLocalCoroutineId();
+            if (m_task_admission_closed || e.gate_closed || (!starting && e.state != ObjectState::Running))
                 return result<void>::err(MakeError(ErrorCode::Closed, "SpawnTask: object is not accepting tasks"));
             constexpr std::size_t max_tasks_per_object = 64;
             if (m_managed_tasks_in_flight >= m_limits.max_tasks || e.managed_tasks_in_flight >= max_tasks_per_object)
                 return result<void>::err(MakeError(ErrorCode::Overloaded, "SpawnTask: task limit reached"));
             if (!e.stop_signal)
                 e.stop_signal = std::make_shared<StopSignal>();
+            if (starting) {
+                if (!e.start_gate)
+                    e.start_gate = std::make_shared<RegistryEntry::StartGate>();
+                startup = e.start_gate;
+            }
             lease->generation = e.generation;
             lease->signal = e.stop_signal;
             lease->reg = shared_from_this();
@@ -98,9 +105,18 @@ result<void> Registry::SpawnTask(const ObjectHandle& handle, std::string_view na
         /**
          * 调度器销毁未执行的回调也会归还租约。投递抛出时，局部所有权在返回错误前回滚。
          */
-        bbtco_desc("framework.object_task") [lease]() {
+        bbtco_desc("framework.object_task") [lease, startup = std::move(startup)]() {
             auto settle = boost::scope::make_scope_exit([&] { lease->Settle(); });
             try {
+                if (startup) {
+                    const auto status = bbt_co_await startup->ready.Wait();
+                    if (status != bbt::co::WaitStatus::Completed) {
+                        lease->reg->RecordTaskFailure(*lease, "start gate wait failed");
+                        return;
+                    }
+                    if (!startup->committed.load(std::memory_order_acquire))
+                        return;
+                }
                 {
                     std::lock_guard lock(lease->reg->m_mtx);
                     lease->reg->m_task_coroutines.insert(bbt::co::GetLocalCoroutineId());
