@@ -241,6 +241,10 @@ struct ProbeState {
         std::lock_guard<std::mutex> lk(mtx);
         return completed;
     }
+    std::size_t GateCount() {
+        std::lock_guard<std::mutex> lk(mtx);
+        return gates.size();
+    }
     void CompleteAll() {
         std::vector<std::shared_ptr<CoGate>> all;
         {
@@ -884,6 +888,14 @@ BOOST_AUTO_TEST_CASE(explicit_local_and_remote_share_public_call_boundary) {
             reject(cancellation.get(), Code::Cancelled);
             BOOST_CHECK_EQUAL(app->GetDispatcherStats().started_total, initial.started_total + 2);
 
+            const auto service_inflight = [&](const fw::DispatcherStats& s) -> std::size_t {
+                for (const auto& svc_stats : s.services) {
+                    if (svc_stats.service_name == name)
+                        return svc_stats.inflight;
+                }
+                return 0;
+            };
+            const auto gates_before_hold = g_probe->GateCount();
             auto holding = std::make_shared<std::promise<fw::result<MatrixReply>>>();
             auto held = holding->get_future();
             g_scheduler->RegistCoroutineTask([owner, target, holding, context] {
@@ -892,9 +904,11 @@ BOOST_AUTO_TEST_CASE(explicit_local_and_remote_share_public_call_boundary) {
             }, submitted);
             BOOST_REQUIRE(submitted);
             const auto joined_by = Clock::now() + 2s;
-            while (!app->GetDispatcherStats().executing && Clock::now() < joined_by)
+            while ((!app->GetDispatcherStats().executing || g_probe->GateCount() <= gates_before_hold) &&
+                   Clock::now() < joined_by)
                 bbtco_sleep(1);
             BOOST_REQUIRE_EQUAL(app->GetDispatcherStats().executing, 1U);
+            BOOST_REQUIRE_GT(g_probe->GateCount(), gates_before_hold);
             reject(bbt_co_await owner->Send("Fast", target, 2s), Code::Overloaded);
 
             /**
@@ -923,12 +937,14 @@ BOOST_AUTO_TEST_CASE(explicit_local_and_remote_share_public_call_boundary) {
             const auto drained_by = Clock::now() + 2s;
             while (Clock::now() < drained_by) {
                 const auto now = app->GetDispatcherStats();
-                if (!now.executing && now.completed_total + now.error_total == initial.completed_total + initial.error_total + 3)
+                if (!now.executing && service_inflight(now) == 0 &&
+                    now.completed_total + now.error_total == initial.completed_total + initial.error_total + 3)
                     break;
                 bbtco_sleep(1);
             }
             const auto drained = app->GetDispatcherStats();
             BOOST_CHECK_EQUAL(drained.executing, 0U);
+            BOOST_CHECK_EQUAL(service_inflight(drained), 0U);
             BOOST_CHECK_EQUAL(drained.started_total, initial.started_total + 3);
             BOOST_CHECK_EQUAL(drained.admitted_total, initial.admitted_total + 3);
             BOOST_CHECK_EQUAL(drained.completed_total + drained.error_total,
@@ -938,16 +954,17 @@ BOOST_AUTO_TEST_CASE(explicit_local_and_remote_share_public_call_boundary) {
             BOOST_CHECK_EQUAL(drained.rejected_overloaded_total, initial.rejected_overloaded_total + 2);
 
             /**
-             * 迟到 handler 真实退出后，并发配额必须恢复。
+             * 迟到 handler 真实退出且 inflight 归零后，并发配额必须恢复。
              */
             check_value(bbt_co_await owner->Send("Fast", target, 2s));
 
             /**
-             * Local 运行中取消：handler 已进入 Hold 后取消调用方，调用方须立即返回 Cancelled，
-             * 取消后 handler 退出前并发配额继续被占用，退出后恢复。
+             * Local 运行中取消：先确认 Hold 已登记独立门再取消调用方，调用方须立即返回 Cancelled，
+             * 取消后 handler 退出前并发配额继续被占用，退出且 inflight 归零后恢复。
              */
             if (target.kind == fw::CallTargetKind::Local) {
                 const auto before_cancel = app->GetDispatcherStats();
+                const auto gates_before_cancel = g_probe->GateCount();
                 auto inflight_cancel = std::make_shared<std::promise<fw::result<MatrixReply>>>();
                 auto inflight_cancel_f = inflight_cancel->get_future();
                 using CoroutineHandle = decltype(co::detail::Processer::TryGetLocalProcesser()->GetCurrentCoroutine());
@@ -962,10 +979,12 @@ BOOST_AUTO_TEST_CASE(explicit_local_and_remote_share_public_call_boundary) {
                 BOOST_REQUIRE(cancel_submitted);
                 const auto cancel_join_by = Clock::now() + 2s;
                 while ((!app->GetDispatcherStats().executing ||
+                        g_probe->GateCount() <= gates_before_cancel ||
                         caller_co_f.wait_for(0ms) != std::future_status::ready) &&
                        Clock::now() < cancel_join_by)
                     bbtco_sleep(1);
                 BOOST_REQUIRE_EQUAL(app->GetDispatcherStats().executing, 1U);
+                BOOST_REQUIRE_GT(g_probe->GateCount(), gates_before_cancel);
                 BOOST_REQUIRE(caller_co_f.wait_for(0ms) == std::future_status::ready);
                 auto running_co = caller_co_f.get();
                 BOOST_REQUIRE(running_co);
@@ -981,7 +1000,7 @@ BOOST_AUTO_TEST_CASE(explicit_local_and_remote_share_public_call_boundary) {
                 const auto cancel_drain_by = Clock::now() + 2s;
                 while (Clock::now() < cancel_drain_by) {
                     const auto now = app->GetDispatcherStats();
-                    if (!now.executing &&
+                    if (!now.executing && service_inflight(now) == 0 &&
                         now.completed_total + now.error_total ==
                             before_cancel.completed_total + before_cancel.error_total + 1)
                         break;
@@ -989,6 +1008,7 @@ BOOST_AUTO_TEST_CASE(explicit_local_and_remote_share_public_call_boundary) {
                 }
                 const auto after_cancel = app->GetDispatcherStats();
                 BOOST_CHECK_EQUAL(after_cancel.executing, 0U);
+                BOOST_CHECK_EQUAL(service_inflight(after_cancel), 0U);
                 BOOST_CHECK_EQUAL(after_cancel.rejected_overloaded_total,
                                   before_cancel.rejected_overloaded_total + 1);
                 check_value(bbt_co_await owner->Send("Fast", target, 2s));

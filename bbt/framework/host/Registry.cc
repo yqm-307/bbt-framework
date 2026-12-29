@@ -510,15 +510,17 @@ Registry::_SubmitObserverEvents(ObserverEvents events) noexcept {
                 test_submitter = m_observer_submitter_for_test;
             }
 
-            /* 租约保住订阅记录；业务闭包的复制、调用和析构均在锁外。 */
+            /**
+             * 先分配所有权护卫再复制业务闭包，确保任意异常路径都不会先归还租约、后析构闭包。
+             */
             job = std::make_shared<ObserverDelivery>();
             job->reg = shared_from_this();
             job->token = token;
             job->ev = std::move(ev);
-            job->callback = *registered;
             auto owner = std::make_shared<ObserverLeaseOwner>(job);
             job->lease_held.store(true, std::memory_order_release);
             leased = false;
+            job->callback = *registered;
 
             auto run_delivery = [job, owner = std::move(owner)]() mutable {
                 auto release = boost::scope::make_scope_exit([&]() noexcept {
@@ -563,8 +565,11 @@ Registry::_SubmitObserverEvents(ObserverEvents events) noexcept {
                 (void)0;
             }
         } catch (...) {
-            if (job)
+            if (job) {
                 job->ReleaseLease();
+                job->callback = nullptr;
+                job->reg.reset();
+            }
             if (leased)
                 _ReleaseObserver(token);
             try {

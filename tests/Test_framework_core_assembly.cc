@@ -4388,23 +4388,38 @@ namespace {
 class SlowPauseRequiredService final : public fw::CoService<CounterComponent> {
 public:
     static constexpr std::string_view kServiceName = "slow_pause_req";
-    inline static std::shared_ptr<bbt::co::sync::CoSignal> s_pause_entered;
-    inline static std::shared_ptr<bbt::co::sync::CoSignal> s_pause_release;
+    struct PauseGate {
+        bbt::co::sync::CoSignal entered;
+        bbt::co::sync::CoSignal release;
+    };
+
+    static void SetPauseGate(std::shared_ptr<PauseGate> gate) {
+        std::lock_guard<std::mutex> lk(s_pause_mtx);
+        s_pause_gate = std::move(gate);
+    }
 
     explicit SlowPauseRequiredService(fw::detail::ConstructKey key) : CoService(key) {}
 
 protected:
     ~SlowPauseRequiredService() noexcept override = default;
     bbt_co_async result<void> OnPause() override {
-        if (s_pause_entered)
-            s_pause_entered->Notify();
-        if (s_pause_release) {
+        std::shared_ptr<PauseGate> gate;
+        {
+            std::lock_guard<std::mutex> lk(s_pause_mtx);
+            gate = s_pause_gate;
+        }
+        if (gate) {
+            gate->entered.Notify();
             bbt::co::WaitOptions opts;
             opts.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-            (void)bbt_co_await s_pause_release->Wait(opts);
+            (void)bbt_co_await gate->release.Wait(opts);
         }
         return result<void>::ok();
     }
+
+private:
+    inline static std::mutex s_pause_mtx;
+    inline static std::shared_ptr<PauseGate> s_pause_gate;
     friend class fw::detail::Registry;
 };
 
@@ -4499,16 +4514,13 @@ CO_TEST_CASE(role_validation_unified_across_rebind_pausing_and_static_publish) {
     auto slow_svc = AssemblyValue(bbt_co_await app->CoCreateService(req_type, "slow_pause_req", fw::ServiceOptions{}));
     BOOST_REQUIRE(bbt_co_await app->CoBindRole(slow_svc, "store", c2));
     BOOST_REQUIRE(bbt_co_await app->CoStartObject(slow_svc));
-    SlowPauseRequiredService::s_pause_entered = std::make_shared<bbt::co::sync::CoSignal>();
-    SlowPauseRequiredService::s_pause_release = std::make_shared<bbt::co::sync::CoSignal>();
-    auto pause_release = SlowPauseRequiredService::s_pause_release;
+    auto pause_gate = std::make_shared<SlowPauseRequiredService::PauseGate>();
+    SlowPauseRequiredService::SetPauseGate(pause_gate);
     auto pause_done = std::make_shared<bbt::co::sync::CoSignal>();
     auto pause_outcome = std::make_shared<result<void>>(result<void>::ok());
-    auto cleanup_pause_gate = boost::scope::make_scope_exit([pause_release]() noexcept {
-        if (pause_release)
-            pause_release->Notify();
-        SlowPauseRequiredService::s_pause_entered.reset();
-        SlowPauseRequiredService::s_pause_release.reset();
+    auto cleanup_pause_gate = boost::scope::make_scope_exit([pause_gate]() noexcept {
+        pause_gate->release.Notify();
+        SlowPauseRequiredService::SetPauseGate({});
     });
     bbtco [app, slow_svc, pause_done, pause_outcome]() {
         *pause_outcome = bbt_co_await app->CoPauseObject(slow_svc);
@@ -4516,16 +4528,15 @@ CO_TEST_CASE(role_validation_unified_across_rebind_pausing_and_static_publish) {
     };
     bbt::co::WaitOptions wait_opts;
     wait_opts.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    BOOST_REQUIRE(bbt_co_await SlowPauseRequiredService::s_pause_entered->Wait(wait_opts) == bbt::co::WaitStatus::Completed);
+    BOOST_REQUIRE(bbt_co_await pause_gate->entered.Wait(wait_opts) == bbt::co::WaitStatus::Completed);
     BOOST_CHECK(AssemblyValue(slow_svc.Info()).state == fw::ObjectState::Pausing);
     auto unbind_while_pausing = bbt_co_await app->CoUnbindRole(slow_svc, "store");
     BOOST_CHECK(!unbind_while_pausing && unbind_while_pausing.error().code == ErrorCode::InvalidArgument);
-    pause_release->Notify();
+    pause_gate->release.Notify();
     BOOST_REQUIRE(bbt_co_await pause_done->Wait(wait_opts) == bbt::co::WaitStatus::Completed);
     BOOST_REQUIRE(*pause_outcome);
     cleanup_pause_gate.set_active(false);
-    SlowPauseRequiredService::s_pause_entered.reset();
-    SlowPauseRequiredService::s_pause_release.reset();
+    SlowPauseRequiredService::SetPauseGate({});
 
     /* 3. 已注册服务类型的静态 RoleMethod 若引用未声明角色，安装期必须与动态发布一致拒绝。 */
     fw::ServiceTypeSpec empty_spec;

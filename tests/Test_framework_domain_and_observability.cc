@@ -655,6 +655,36 @@ bbt_co_async void VerifySlowObserver() {
     reg->SetObserverSubmitterForTest({});
     CHECK(bbt_co_await f.app->CoResumeObject(f.service, Deadline()));
 
+    /**
+     * 验证派发期业务闭包复制抛异常时先清闭包再归还租约，不泄漏在途计数且可立即排空。
+     */
+    struct ThrowOnDispatchCopy {
+        std::shared_ptr<std::atomic<bool>> arm;
+        std::shared_ptr<int> marker;
+        ThrowOnDispatchCopy(std::shared_ptr<std::atomic<bool>> a, std::shared_ptr<int> m)
+            : arm(std::move(a)), marker(std::move(m)) {}
+        ThrowOnDispatchCopy(const ThrowOnDispatchCopy& other) : arm(other.arm), marker(other.marker) {
+            if (arm && arm->load(std::memory_order_acquire))
+                throw std::runtime_error("injected-observer-copy-failure");
+        }
+        ThrowOnDispatchCopy(ThrowOnDispatchCopy&&) noexcept = default;
+        void operator()(const fw::ObjectStateEvent&) const { (void)*marker; }
+    };
+    auto copy_fail_arm = std::make_shared<std::atomic<bool>>(false);
+    auto copy_fail_marker = std::make_shared<int>(7);
+    std::weak_ptr<int> copy_fail_weak = copy_fail_marker;
+    auto copy_fail_obs = Value(bbt_co_await f.app->CoObserve(
+        f.app->Handle(), f.service,
+        fw::ObjectObserver(ThrowOnDispatchCopy(copy_fail_arm, std::move(copy_fail_marker)))));
+    copy_fail_arm->store(true, std::memory_order_release);
+    const auto dropped_before_copy_fail = f.app->GetRegistryStats().observer_events_dropped_total;
+    CHECK(bbt_co_await f.app->CoPauseObject(f.service, Deadline()));
+    CHECK(f.app->GetRegistryStats().observer_callbacks_inflight == 0);
+    CHECK(f.app->GetRegistryStats().observer_events_dropped_total > dropped_before_copy_fail);
+    CHECK(bbt_co_await copy_fail_obs.CoRevoke(Clock::now() + 2s));
+    CHECK(copy_fail_weak.expired());
+    CHECK(bbt_co_await f.app->CoResumeObject(f.service, Deadline()));
+
     /* 验证自身状态转换（CoPauseObject）也不被目标上的慢观察者无限阻塞。 */
     Gate pause_observer;
     auto slow_pause = Value(bbt_co_await f.app->CoObserve(f.app->Handle(), f.service, [&](const fw::ObjectStateEvent&) {
