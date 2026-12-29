@@ -780,10 +780,10 @@ BOOST_AUTO_TEST_CASE(combined_cache_mongo_business) {
         wait.deadline = Clock::now() + std::chrono::seconds(10);
         BOOST_REQUIRE(bbt_co_await box.app->CoWaitShutdownRequest(wait));
         BOOST_REQUIRE(bbt_co_await box.app->CoStop());
+        BOOST_CHECK(!box.cache->Get().IsClosed());
+        BOOST_CHECK(!box.docs->Get().IsClosed());
     }));
     BOOST_CHECK(box.app->State() == fw::AppState::StopIncomplete);
-    BOOST_CHECK(!box.cache->Get().IsClosed());
-    BOOST_CHECK(!box.docs->Get().IsClosed());
     /**
      * owner 保留窗口的真实命令仍通。
      */
@@ -1010,8 +1010,10 @@ BOOST_AUTO_TEST_CASE(combined_shutdown_drains_inflight) {
      * 即 owner 保留证据），Service 条目仍登记（句柄有效），真实命令
      * 仍通——owner/资源版本保留。
      */
-    BOOST_CHECK(!box.cache->Get().IsClosed());
-    BOOST_CHECK(!box.docs->Get().IsClosed());
+    BOOST_REQUIRE(RunInManagedCoroutine([&] {
+        BOOST_CHECK(!box.cache->Get().IsClosed());
+        BOOST_CHECK(!box.docs->Get().IsClosed());
+    }));
     BOOST_CHECK(svc_handle.IsValid());
     {
         auto alive = RunInCoroutine([&box] {

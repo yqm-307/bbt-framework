@@ -913,9 +913,9 @@ BOOST_AUTO_TEST_CASE(live_redis_resource_lifecycle) {
         BOOST_REQUIRE(bbt_co_await app->CoStop(
             fw::LifecycleOptions{}.SetDeadline(
                 Clock::now() + std::chrono::seconds(2))));
+        BOOST_CHECK(!cli->Get().IsClosed());
     }));
     BOOST_CHECK(app->State() == fw::AppState::StopIncomplete);
-    BOOST_CHECK(!cli->Get().IsClosed());
     /**
      * owner 保留窗口的真实命令仍通（资源未收口的正面证据）。
      */
@@ -1077,7 +1077,12 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
     BOOST_REQUIRE(g);
     BOOST_CHECK_EQUAL(std::get<1>(g.value()), "HIT");
 
-    auto confirmed = res->Get().DefaultCollection();
+    std::optional<fw::result<std::shared_ptr<inf::mongo::Collection>>> confirmed_opt;
+    BOOST_REQUIRE(RunInManagedCoroutine([&] {
+        confirmed_opt.emplace(res->Get().DefaultCollection());
+    }));
+    BOOST_REQUIRE(confirmed_opt.has_value());
+    auto confirmed = std::move(*confirmed_opt);
     BOOST_REQUIRE(confirmed);
 
     /**
@@ -1209,14 +1214,11 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
      * 句柄不再可用。兄弟句柄为测试持有的 shared_ptr，资源销毁后仍安全。
      */
     std::shared_ptr<inf::mongo::Collection> coll;
-    {
+    BOOST_REQUIRE(RunInManagedCoroutine([&] {
         auto sib = res->Get().Collection(db_name, "docs_sibling_probe");
-        /**
-         * owner Running 时可建
-         */
         BOOST_REQUIRE(sib);
         coll = std::move(sib).value();
-    }
+    }));
 
     /**
      * 关闭收尾：借用未归还时 CoStop 落 StopIncomplete（owner/资源版本
@@ -1233,10 +1235,10 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
         BOOST_REQUIRE(bbt_co_await app->CoStop(
             fw::LifecycleOptions{}.SetDeadline(
                 Clock::now() + std::chrono::seconds(2))));
+        BOOST_CHECK(!res->Get().IsClosed());
+        BOOST_CHECK(!res->Get().IsReclaimed());
     }));
     BOOST_CHECK(app->State() == fw::AppState::StopIncomplete);
-    BOOST_CHECK(!res->Get().IsClosed());
-    BOOST_CHECK(!res->Get().IsReclaimed());
     res.reset();
     peek_h.reset();
     BOOST_REQUIRE(RunInManagedCoroutine([&] {
