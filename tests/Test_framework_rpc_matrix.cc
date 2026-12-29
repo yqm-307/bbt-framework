@@ -72,6 +72,8 @@
 #include <bbt/framework/Object.hpp>
 #include <bbt/framework/RequestContext.hpp>
 #include <bbt/framework/Result.hpp>
+#include <bbt/framework/internal/RequestScope.hpp>
+#include <bbt/coroutine/detail/Processer.hpp>
 
 /**
  * ProtoCodec<GetValueRequest/Response> 特化（schema 真源 = .proto descriptor）。
@@ -705,9 +707,258 @@ int CodeOf(fw::ErrorCode c) {
     return static_cast<int>(c);
 }
 
+using MatrixRequest = bbt::example::v1::GetValueRequest;
+using MatrixReply = bbt::example::v1::GetValueResponse;
+
+class BoundaryPolicy final : public fw::RpcPolicy {
+public:
+    fw::result<fw::RpcPolicyDecision> Preflight(const fw::RpcCallView& view) override {
+        fw::RpcPolicyDecision decision;
+        for (const auto& [key, mode] : view.request.Metadata()) {
+            if (key != "route.mode")
+                continue;
+            if (mode == "deny") {
+                decision.kind = fw::RpcPolicyDecision::Kind::Reject;
+                decision.reject_error = fw::MakeError(fw::ErrorCode::UnsupportedRoute, "matrix egress policy");
+                decision.reject_error.domain = "auth";
+                decision.reject_error.domain_code = "PERMISSION_DENIED";
+            } else if (mode == "expire") {
+                decision.tightened_deadline = Clock::now() - std::chrono::milliseconds(1);
+            }
+        }
+        return fw::result<fw::RpcPolicyDecision>::ok(std::move(decision));
+    }
+};
+
+class BoundaryComponent final : public fw::CoComponent {
+public:
+    struct Options {};
+
+    BoundaryComponent(fw::detail::ConstructKey key, Options) : CoComponent(key) {}
+
+    bbt_co_async fw::result<MatrixReply> Fetch(const fw::ServiceCaller& caller,
+                                               const MatrixRequest& request,
+                                               const fw::CallOptions& opts) {
+        return bbt_co_await (caller.Call<MatrixRequest, MatrixReply>(NetMatrixSvc::kServiceName, "Fast", request, {}, opts));
+    }
+
+protected:
+    ~BoundaryComponent() noexcept override = default;
+    friend class fw::detail::Registry;
+};
+
+class BoundaryCaller final : public fw::CoService<BoundaryComponent> {
+public:
+    static constexpr std::string_view kServiceName = "matrix.boundary-source";
+
+    explicit BoundaryCaller(fw::detail::ConstructKey key) : CoService(key) {}
+
+    bbt_co_async fw::result<MatrixReply> Send(std::string_view method, fw::CallTarget target,
+                                              std::chrono::milliseconds budget, std::string mode = {}) {
+        MatrixRequest req;
+        req.set_key("matrix-key");
+        fw::CallOptions opts;
+        opts.target = std::move(target);
+        opts.deadline = Clock::now() + budget;
+        fw::RouteFields fields;
+        fields.values.emplace_back("mode", std::move(mode));
+        return bbt_co_await (call<MatrixRequest, MatrixReply>(NetMatrixSvc::kServiceName, method, req, fields, opts));
+    }
+
+    bbt_co_async fw::result<MatrixReply> SendThroughComponent(fw::CallTarget target) {
+        auto handle = GetComponent<BoundaryComponent>("caller-component");
+        if (!handle)
+            return fw::result<MatrixReply>::err(handle.error());
+        auto component = handle.value().Borrow();
+        if (!component)
+            return fw::result<MatrixReply>::err(component.error());
+        MatrixRequest req;
+        req.set_key("matrix-key");
+        fw::CallOptions opts;
+        opts.target = std::move(target);
+        opts.deadline = Clock::now() + std::chrono::seconds(2);
+        return bbt_co_await component.value().Get().Fetch(CreateServiceCaller(), req, opts);
+    }
+
+protected:
+    ~BoundaryCaller() noexcept override = default;
+    friend class fw::detail::Registry;
+};
+
 }
 
 BOOST_AUTO_TEST_SUITE(framework_matrix_network)
+
+BOOST_AUTO_TEST_CASE(explicit_local_and_remote_share_public_call_boundary) {
+    using namespace std::chrono_literals;
+    using Code = fw::ErrorCode;
+    g_probe = std::make_shared<ProbeState>(1);
+    auto remote_host = RunServer(AppOpts(2s), 1);
+    auto remote_app = remote_host->app_ready.get_future().get();
+    RunJoinOnExit join_guard{&remote_app, remote_host.get()};
+    BOOST_REQUIRE(remote_host->started.get_future().get());
+    const auto endpoint = WaitEndpoint(*remote_app);
+    BOOST_REQUIRE(!endpoint.empty());
+    framework_test::TestEngineFixture client_engine;
+    auto task = std::make_shared<std::packaged_task<void()>>([&, remote_app, endpoint] {
+        const std::string name(NetMatrixSvc::kServiceName);
+        auto routes = std::make_shared<fw::DynamicRouteTable>();
+        BOOST_REQUIRE(routes->Replace(name, 1, {endpoint}));
+        auto local_app = fw::MakeCoAppWithHostGateForTest(
+            fw::AppOptions{}.SetAppLimits({64, 64, 64}).SetDynamicRoutes(routes).SetNetworkLimits({64, 64, 16384, 65536, 3s}).SetLocalIdentity("matrix-boundary-client").SetRpcPolicy(std::make_shared<BoundaryPolicy>()),
+            "matrix-boundary-client", client_engine.Gate());
+        BOOST_REQUIRE(bbt_co_await local_app->CoInstallService<NetMatrixSvc>(ConcurrentOpts(1)));
+        BOOST_REQUIRE(bbt_co_await local_app->CoInstallComponent<BoundaryComponent>("caller-component", {}));
+        BOOST_REQUIRE(bbt_co_await local_app->CoInstallService<BoundaryCaller>(
+            ConcurrentOpts(1).BindComponent<BoundaryComponent>("caller-component")));
+        BOOST_REQUIRE(bbt_co_await local_app->CoStart());
+        BOOST_CHECK(local_app->BoundEndpoint().empty());
+        const auto handle = local_app->FindService(BoundaryCaller::kServiceName);
+        BOOST_REQUIRE(handle);
+        const auto owner = [&] {
+            auto registry = fw::RegistryForTest(*local_app);
+            std::lock_guard lock(registry->Mutex());
+            auto* entry = registry->FindEntryLocked(handle.value().Id());
+            BOOST_REQUIRE(entry);
+            return std::static_pointer_cast<BoundaryCaller>(entry->object);
+        }();
+
+        auto context = std::make_shared<fw::RequestContext>();
+        context->request_id = "matrix-public-boundary";
+        context->deadline = Clock::now() + 12s;
+        fw::RequestScope request_scope(context);
+        const auto reject = [](const auto& result, Code code) {
+            BOOST_REQUIRE(!result);
+            BOOST_CHECK_MESSAGE(result.error().code == code, result.error().message);
+        };
+        const auto check_value = [](const auto& result) {
+            BOOST_REQUIRE_MESSAGE(static_cast<bool>(result), (result ? std::string{} : result.error().message));
+            BOOST_CHECK(result.value().found());
+            BOOST_CHECK_EQUAL(result.value().value(), "fast:matrix-key");
+        };
+        const auto local = fw::CallTarget::Local();
+        const auto remote = fw::CallTarget::Remote(endpoint);
+        for (const auto& target : {local, remote}) {
+            auto app = target.kind == fw::CallTargetKind::Local ? local_app : remote_app;
+            auto other = app == local_app ? remote_app : local_app;
+            const auto initial = app->GetDispatcherStats();
+            const auto other_started = other->GetDispatcherStats().started_total;
+            check_value(bbt_co_await owner->Send("Fast", target, 2s));
+            check_value(bbt_co_await owner->SendThroughComponent(target));
+            BOOST_CHECK_EQUAL(app->GetDispatcherStats().started_total, initial.started_total + 2);
+            BOOST_CHECK_EQUAL(other->GetDispatcherStats().started_total, other_started);
+
+            const auto denied = bbt_co_await owner->Send("Fast", target, 2s, "deny");
+            reject(denied, Code::UnsupportedRoute);
+            BOOST_CHECK_EQUAL(denied.error().domain, "auth");
+            BOOST_CHECK_EQUAL(denied.error().domain_code, "PERMISSION_DENIED");
+            reject(bbt_co_await owner->Send("Fast", target, 2s, "expire"), Code::TimedOut);
+            auto cancelled = std::make_shared<std::promise<fw::result<MatrixReply>>>();
+            auto cancellation = cancelled->get_future();
+            bool submitted = false;
+            g_scheduler->RegistCoroutineTask([owner, target, cancelled, context] {
+                fw::RequestScope scope(context);
+                co::detail::Processer::TryGetLocalProcesser()->GetCurrentCoroutine()->RequestCancel();
+                cancelled->set_value(bbt_co_await owner->Send("Fast", target, std::chrono::seconds(2)));
+            }, submitted);
+            BOOST_REQUIRE(submitted);
+            const auto cancel_by = Clock::now() + 2s;
+            while (cancellation.wait_for(0ms) != std::future_status::ready && Clock::now() < cancel_by)
+                bbtco_sleep(1);
+            BOOST_REQUIRE(cancellation.wait_for(0ms) == std::future_status::ready);
+            reject(cancellation.get(), Code::Cancelled);
+            BOOST_CHECK_EQUAL(app->GetDispatcherStats().started_total, initial.started_total + 2);
+
+            auto holding = std::make_shared<std::promise<fw::result<MatrixReply>>>();
+            auto held = holding->get_future();
+            g_scheduler->RegistCoroutineTask([owner, target, holding, context] {
+                fw::RequestScope scope(context);
+                holding->set_value(bbt_co_await owner->Send("Hold", target, std::chrono::milliseconds(750)));
+            }, submitted);
+            BOOST_REQUIRE(submitted);
+            const auto joined_by = Clock::now() + 2s;
+            while (!app->GetDispatcherStats().executing && Clock::now() < joined_by)
+                bbtco_sleep(1);
+            BOOST_REQUIRE_EQUAL(app->GetDispatcherStats().executing, 1U);
+            reject(bbt_co_await owner->Send("Fast", target, 2s), Code::Overloaded);
+
+            /**
+             * Concurrent Local invokes inline. Release the handler only after its budget expires.
+             */
+            if (target.kind == fw::CallTargetKind::Local) {
+                const auto expired_by = Clock::now() + 750ms;
+                while (Clock::now() < expired_by)
+                    bbtco_sleep(1);
+                g_probe->CompleteAll();
+            }
+            while (held.wait_for(0ms) != std::future_status::ready && Clock::now() < joined_by)
+                bbtco_sleep(1);
+            BOOST_REQUIRE(held.wait_for(0ms) == std::future_status::ready);
+            const auto result = held.get();
+            if (target.kind == fw::CallTargetKind::Local) {
+                reject(result, Code::TimedOut);
+            } else {
+                reject(result, Code::OutcomeUnknown);
+                BOOST_CHECK(result.error().request_phase == inf::RequestPhase::RequestCommitted);
+                BOOST_CHECK_EQUAL(app->GetDispatcherStats().executing, 1U);
+                g_probe->CompleteAll();
+            }
+            const auto drained_by = Clock::now() + 2s;
+            while (Clock::now() < drained_by) {
+                const auto now = app->GetDispatcherStats();
+                if (!now.executing && now.completed_total + now.error_total == initial.completed_total + initial.error_total + 3)
+                    break;
+                bbtco_sleep(1);
+            }
+            const auto drained = app->GetDispatcherStats();
+            BOOST_CHECK_EQUAL(drained.executing, 0U);
+            BOOST_CHECK_EQUAL(drained.started_total, initial.started_total + 3);
+            BOOST_CHECK_EQUAL(drained.admitted_total, initial.admitted_total + 3);
+            BOOST_CHECK_EQUAL(drained.completed_total + drained.error_total,
+                              initial.completed_total + initial.error_total + 3);
+            if (target.kind == fw::CallTargetKind::Local)
+                BOOST_CHECK_EQUAL(drained.timed_out_total, initial.timed_out_total + 1);
+            BOOST_CHECK_EQUAL(drained.rejected_overloaded_total, initial.rejected_overloaded_total + 1);
+
+            auto destination = app->FindService(name);
+            BOOST_REQUIRE(destination);
+            BOOST_REQUIRE(bbt_co_await app->CoPauseObject(destination.value()));
+            reject(bbt_co_await owner->Send("Fast", target, 2s), Code::Closed);
+            BOOST_REQUIRE(bbt_co_await app->CoResumeObject(destination.value()));
+        }
+
+        const auto same_name_hits = local_app->GetDispatcherStats().started_total;
+        const auto remote_hits = remote_app->GetDispatcherStats().started_total;
+        routes->MarkUnavailable(name);
+        reject(bbt_co_await owner->Send("Fast", fw::CallTarget::Route(), 2s), Code::RuntimeUnavailable);
+        BOOST_CHECK_EQUAL(local_app->GetDispatcherStats().started_total, same_name_hits);
+        BOOST_CHECK_EQUAL(remote_app->GetDispatcherStats().started_total, remote_hits);
+        check_value(bbt_co_await owner->Send("Fast", local, 2s));
+        for (const auto& target : {local, remote}) {
+            auto app = target.kind == fw::CallTargetKind::Local ? local_app : remote_app;
+            auto destination = app->FindService(name);
+            BOOST_REQUIRE(destination);
+            BOOST_REQUIRE(bbt_co_await app->CoStopObject(destination.value()));
+            auto stopped = bbt_co_await owner->Send("Fast", target, 2s);
+            BOOST_REQUIRE(!stopped);
+            BOOST_CHECK(stopped.error().code == Code::Closed || stopped.error().code == Code::NotFound);
+            BOOST_REQUIRE(bbt_co_await app->CoUninstall(destination.value()));
+            reject(bbt_co_await owner->Send("Fast", target, 2s), Code::NotFound);
+        }
+        BOOST_REQUIRE(bbt_co_await local_app->CoStop());
+    });
+    auto finished = task->get_future();
+    bool submitted = false;
+    g_scheduler->RegistCoroutineTask([task] { (*task)(); }, submitted);
+    BOOST_REQUIRE(submitted);
+    if (finished.wait_for(20s) != std::future_status::ready)
+        std::terminate();
+    finished.get();
+    remote_app->RequestShutdown();
+    join_guard.JoinNow();
+    BOOST_CHECK_EQUAL(remote_host->rc, kExitOk);
+    g_probe.reset();
+}
 
 /**
  * T1（A）：3 条真实 network 请求在各 per-rid gate 挂起，逐个逆序放行；上下文

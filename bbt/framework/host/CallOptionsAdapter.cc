@@ -2,7 +2,19 @@
 
 #include <algorithm>
 
+#include <bbt/coroutine/detail/Processer.hpp>
+
 namespace bbt::framework {
+
+/**
+ * 锁定的 coroutine 版本不提供当前取消令牌接口。直接读取协程级 RequestCancel 的状态，
+ * 不创建 waiter、不挂起；把版本相关的运行时查询隔离在此处。
+ */
+bool IsRpcCoroutineCancelled() noexcept {
+    const auto worker = bbt::co::detail::Processer::TryGetLocalProcesser();
+    const auto* coroutine = worker ? worker->GetCurrentCoroutine() : nullptr;
+    return coroutine && coroutine->IsCancelRequested();
+}
 
 result<bbt::co::Deadline> ResolveCallDeadline(
     const RequestContext* parent,
@@ -25,4 +37,4 @@ result<bbt::co::Deadline> ResolveCallDeadline(
     return result<Deadline>::ok(effective);
 }
 
-} // namespace bbt::framework
+}

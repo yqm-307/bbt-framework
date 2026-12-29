@@ -6,10 +6,21 @@
  */
 
 #include <cstddef>
+#include <string>
 #include <tuple>
 #include <type_traits>
 
 namespace bbt::framework {
+
+/**
+ * @brief 已发布方法的独立值快照；服务自身方法的 role 为空。
+ */
+struct PublishedMethodInfo {
+    std::string method_name;
+    std::string request_schema;
+    std::string response_schema;
+    std::string role;
+};
 
 namespace detail {
 
@@ -31,12 +42,18 @@ struct ProtoMethodDecl {
     const char* name;
 };
 
+template <auto Ptr, class Req = void, class Resp = void>
+struct RoleMethodDecl {
+    const char* role;
+    const char* name;
+};
+
 template <class... D>
 struct MethodList {
     std::tuple<D...> methods;
 };
 
-} // namespace detail
+}
 
 /**
  * 声明构造（constexpr）：CoService<T> 经 kRpcMethods 消费。
@@ -64,6 +81,19 @@ template <auto Ptr, class Req, class Resp>
 constexpr detail::ProtoMethodDecl<Ptr, Req, Resp>
 ProtoMethod(const char* name);
 
+/**
+ * @brief 在服务的 kRpcMethods 中发布绑定角色的位置编解码方法。
+ * 方法只通过服务地址可达；调用时借用该角色的当前组件实例。
+ */
+template <auto Ptr>
+constexpr detail::RoleMethodDecl<Ptr> RoleMethod(const char* role, const char* method_name);
+
+/**
+ * @brief 发布绑定角色的方法，schema 从 Req 和 Resp 的 protobuf descriptor 推导。
+ */
+template <auto Ptr, class Req, class Resp>
+constexpr detail::RoleMethodDecl<Ptr, Req, Resp> RoleProtoMethod(const char* role, const char* method_name);
+
 template <class... D>
 constexpr detail::MethodList<D...> RpcMethods(D... decls);
 
@@ -78,6 +108,6 @@ struct has_rpc_methods<T,
 template <class T>
 inline constexpr bool has_rpc_methods_v = has_rpc_methods<T>::value;
 
-} // namespace bbt::framework
+}
 
 #include <bbt/framework/__TRpcMethods.hpp>

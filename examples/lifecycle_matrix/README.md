@@ -9,7 +9,7 @@
   注册关闭序列观测组件（`CloseJournal`）；业务 schema / typed codec **完整复用
   getvalue**（`getvalue_proto` + `ProtoCodec` 特化），本示例不另造第二套
   schema/协议/codec；
-- 驱动器：复用唯一 V2 codec（`tests/rpc_v2_wire.py`）走真实 `SessionFrame` 会话
+- 驱动器：复用唯一 V2 codec（`tests/rpc_wire.py`）走真实 `SessionFrame` 会话
   （Hello/HelloAck + u32be）。
 
 ```

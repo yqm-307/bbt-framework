@@ -15,6 +15,7 @@
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 
 #include <bbt/framework/internal/OrderedIngress.hpp>
+#include <bbt/framework/internal/CallOptionsAdapter.hpp>
 
 #include <bbt/framework/internal/ErrorDomainRule.hpp>
 #include <bbt/framework/internal/Registry.hpp>
@@ -241,6 +242,13 @@ bool InboundDispatcher::AddService(const std::string& service, ServiceBinding bi
     return m_services.emplace(service, std::move(entry)).second;
 }
 
+void InboundDispatcher::UpdateServiceMethods(const std::string& service_addr, std::shared_ptr<const RpcMethodTable> table) {
+    std::unique_lock lock(m_services_mtx);
+    const auto entry = m_services.find(service_addr);
+    if (entry != m_services.end())
+        entry->second->methods = std::move(table);
+}
+
 void InboundDispatcher::RemoveService(const std::string& service) {
     std::shared_ptr<PerService> removed;
     {
@@ -264,7 +272,7 @@ void InboundDispatcher::RemoveService(const std::string& service) {
 
 result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
     const bbt::infra::rpc::Request& request, const std::function<void()>& on_dispatched,
-    [[maybe_unused]] std::uint64_t local_attempt_id) {
+    [[maybe_unused]] std::uint64_t local_attempt_id, bool local) {
     using bbt::co::WaitOptions;
     using bbt::co::WaitStatus;
     using bbt::infra::rpc::Response;
@@ -279,6 +287,8 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
         }
     };
     auto dispatch_guard = boost::scope::make_scope_exit(ready);
+    if (IsRpcCoroutineCancelled())
+        return result<Response>::err(MakeError(ErrorCode::Cancelled, "inbound request cancelled before dispatch"));
     const auto& incoming = request.Context();
     const auto reject_envelope = [&](std::string message) {
         m_totals->invalid_envelope_total.fetch_add(1, std::memory_order_relaxed);
@@ -357,6 +367,7 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
      * 经该记录使用安装描述与邮箱表。
      */
     std::shared_ptr<PerService> svc;
+    std::shared_ptr<const RpcMethodTable> methods;
     {
         std::shared_lock<std::shared_mutex> lk(m_services_mtx);
         auto svc_it = m_services.find(request.Service());
@@ -366,6 +377,7 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                                                    "inbound dispatch: unregistered service '" + request.Service() + "'"));
         }
         svc = svc_it->second;
+        methods = svc->methods;
     }
     const auto count = [&](std::atomic_uint64_t RequestCounters::* counter) noexcept {
         _CountRequest(*m_totals, svc.get(), counter);
@@ -376,7 +388,7 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
         count(&RequestCounters::rejected_closed_total);
         return result<Response>::err(MakeError(ErrorCode::Closed, "inbound dispatch: service is not accepting requests"));
     }
-    const RpcMethod* method = description.table->find(request.Method());
+    const RpcMethod* method = methods->find(request.Method());
     if (method == nullptr) {
         count(&RequestCounters::rejected_invalid_total);
         return result<Response>::err(MakeError(ErrorCode::NotFound,
@@ -443,7 +455,9 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
      */
     auto ctx = std::make_shared<RequestContext>();
     ctx->request_id = request.RequestId().empty() ? request.MessageId() : request.RequestId();
-    ctx->deadline = incoming.deadline - kReplyDeliveryReserve;
+    ctx->deadline = incoming.deadline;
+    if (!local && ctx->deadline > bbt::co::Deadline::min() + kReplyDeliveryReserve)
+        ctx->deadline -= kReplyDeliveryReserve;
     ctx->peer_principal = incoming.peer_principal;
     ctx->trace_id = std::move(trace_id);
 
@@ -839,6 +853,10 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
         RequestScope scope(ctx);
 #endif
         ready();
+        if (IsRpcCoroutineCancelled())
+            return finish_error(MakeError(ErrorCode::Cancelled, "inbound request cancelled before handler entry"));
+        if (ctx->deadline <= std::chrono::steady_clock::now())
+            return finish_error(MakeError(ErrorCode::TimedOut, "inbound request budget expired before handler entry"));
         auto r = [&] {
             ExecGuard executing(*m_totals, *svc);
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
@@ -847,6 +865,10 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
 #endif
             return method->invoke(*instance, request.Payload());
         }();
+        if (local && IsRpcCoroutineCancelled())
+            return finish_error(MakeError(ErrorCode::Cancelled, "local request cancelled during handler execution"));
+        if (local && ctx->deadline <= std::chrono::steady_clock::now())
+            return finish_error(MakeError(ErrorCode::TimedOut, "local handler exceeded request budget"));
         if (!r) {
             if (auto valid = ValidateErrorAtBoundary(r.error()); !valid)
                 return finish_error(std::move(valid.error()));

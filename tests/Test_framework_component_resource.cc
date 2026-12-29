@@ -130,7 +130,6 @@ static void resource_close_releases_published_client_body(const framework_test::
     check_inventory(bound.apps);
     check_inventory(bound.services);
     check_inventory(bound.components);
-    check_inventory(bound.actors);
     BOOST_CHECK_EQUAL(bound.services.running, 1U);
     BOOST_CHECK_EQUAL(bound.components.running, 1U);
     BOOST_CHECK_EQUAL(bound.active_bindings, 1U);

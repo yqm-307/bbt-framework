@@ -182,8 +182,7 @@ constexpr std::chrono::milliseconds kWait{5000};
 BOOST_AUTO_TEST_SUITE(framework_f2a)
 
 /**
- * Options::Validate 合法/非法矩阵：执行策略（ServiceOptions）与
- * Actor 类型额度（ActorOptions）分别校验；错误信息指明违规字段。
+ * ServiceOptions::Validate 校验执行方式和额度；错误信息指明违规字段。
  */
 BOOST_AUTO_TEST_CASE(validate_service_options_rules) {
     const auto actor_base = fw::ServiceOptions{}
@@ -208,12 +207,6 @@ BOOST_AUTO_TEST_CASE(validate_service_options_rules) {
                        .SetSerialQueueCapacity(64)
                        .SetOrderedIngress(fw::OrderedIngressOptions{true, 4, 32, 4096});
     BOOST_CHECK(ordered.Validate());
-
-    const auto actor_opts = fw::ActorOptions{}
-                                .SetMaxActors(8)
-                                .SetMailboxCapacity(16)
-                                .SetAggregateQueueCapacity(64);
-    BOOST_CHECK(actor_opts.Validate());
 
     auto expect_invalid = [](auto r, const char* field) {
         BOOST_REQUIRE(!r);
@@ -290,24 +283,6 @@ BOOST_AUTO_TEST_CASE(validate_service_options_rules) {
         auto o = actor_base;
         o.SetOrderedIngress(fw::OrderedIngressOptions{false, 0, 0, 1});
         expect_invalid(o.Validate(), "ordered_ingress");
-    }
-    /**
-     * Actor 类型额度三项均为有限正值。
-     */
-    {
-        auto o = actor_opts;
-        o.SetMaxActors(0);
-        expect_invalid(o.Validate(), "max_actors");
-    }
-    {
-        auto o = actor_opts;
-        o.SetMailboxCapacity(0);
-        expect_invalid(o.Validate(), "mailbox_capacity");
-    }
-    {
-        auto o = actor_opts;
-        o.SetAggregateQueueCapacity(0);
-        expect_invalid(o.Validate(), "aggregate_queue_capacity");
     }
 }
 
@@ -561,15 +536,6 @@ BOOST_AUTO_TEST_CASE(mailbox_close_stops_admission) {
     BOOST_REQUIRE(done.WaitFor(kWait));
 }
 
-/**
- * 旧 ActorRegistry::GetOrCreate 工厂面（同 key 至多一次、max_actors 上限、
- * 激活失败不留半实例）在唯一 API 中已删除：CoInstallActor 只登记类型，
- * Actor 实例动态创建经后续 CoCreateActor 切片。被删能力在当前公开面上
- * 不存在可断言的实现——按「不把未实现能力改成成功」，原
- * registry_at_most_once_and_max_actors / registry_failed_activation_leaves_no_partial
- * 两个用例随旧面删除，不迁移为空断言；类型登记/查找语义由
- * framework.core_assembly 的 actor_type_registration 覆盖。
- */
 BOOST_AUTO_TEST_SUITE_END()
 
 }

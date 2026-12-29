@@ -38,6 +38,12 @@
 #include <bbt/infra/rpc/Request.hpp>
 #include <bbt/infra/rpc/Response.hpp>
 
+#define FRAMEWORK_HEADER(name) <bbt/framework/name.hpp>
+#if __has_include(FRAMEWORK_HEADER(Actor)) || __has_include(FRAMEWORK_HEADER(__TActor))
+#error Removed object model headers must not be includable
+#endif
+#undef FRAMEWORK_HEADER
+
 namespace fw = bbt::framework;
 namespace inf = bbt::infra;
 namespace fs = std::filesystem;
@@ -52,6 +58,24 @@ template <typename T> struct HasCoUnbindObject<T, std::void_t<decltype(std::decl
                                                       std::declval<const fw::ObjectHandle&>(), std::declval<const fw::ObjectHandle&>()))>> : std::true_type {};
 static_assert(!HasCoBindObject<fw::CoApp>::value);
 static_assert(!HasCoUnbindObject<fw::CoApp>::value);
+
+#define REMOVED_NAME(prefix, suffix) prefix##suffix
+#define CHECK_REMOVED_MEMBER(Type, Label, Member)                            \
+    template <class T, class = void>                                         \
+    struct Has##Label : std::false_type {};                                  \
+    template <class T>                                                       \
+    struct Has##Label<T, std::void_t<decltype(Member)>> : std::true_type {}; \
+    static_assert(!Has##Label<Type>::value)
+
+CHECK_REMOVED_MEMBER(fw::ObjectHandle, HandleAddress, &T::REMOVED_NAME(GetMail, Box));
+CHECK_REMOVED_MEMBER(fw::CoApp, EntityLookup, &T::REMOVED_NAME(Find, Actor));
+CHECK_REMOVED_MEMBER(fw::CoApp, EntityInstall, &T::template REMOVED_NAME(CoInstall, Actor) < int >);
+CHECK_REMOVED_MEMBER(fw::CoApp, EntityRegister, &T::template REMOVED_NAME(CoRegister, ActorType) < int >);
+CHECK_REMOVED_MEMBER(fw::CoApp, EntityUninstall, &T::template REMOVED_NAME(CoUninstall, Actor) < int >);
+CHECK_REMOVED_MEMBER(fw::AppObjectAddress, EntityAddress, T::Actor(std::string{}, std::string{}));
+CHECK_REMOVED_MEMBER(fw::AppObjectAddress, EntityAddressWithApp, T::Actor(std::string{}, std::string{}, std::string{}));
+#undef CHECK_REMOVED_MEMBER
+#undef REMOVED_NAME
 
 template <class T, class = void> struct HasSetLimits4 : std::false_type {};
 template <class T>
@@ -81,6 +105,34 @@ constexpr const char* kRemovedHostSymbols[] = {
     "RunEngine",
     "CoBindObject",
     "CoUnbindObject",
+    "Actor"
+    ".hpp",
+    "Mail"
+    "Box",
+    "CoInstall"
+    "Actor",
+    "CoRegister"
+    "ActorType",
+    "CoUninstall"
+    "Actor",
+    "Find"
+    "Actor",
+    "Actor"
+    "Id",
+    "Actor"
+    "Info",
+    "Actor"
+    "Options",
+    "OnActor"
+    "Created",
+    "OnActor"
+    "Destroyed",
+    "ComponentScope::"
+    "Actor",
+    "ObjectKind::"
+    "Actor",
+    "AppTrafficClass::"
+    "Actor",
 };
 
 struct Forbidden {
@@ -229,6 +281,7 @@ BOOST_AUTO_TEST_CASE(legacy_tokens_absent_from_product_sources) {
     auto files = CollectFiles();
     BOOST_REQUIRE_MESSAGE(!files.empty(),
                           "no framework sources collected under " << kSourceRoot);
+    files.push_back(fs::path(kSourceRoot) / "CMakeLists.txt");
     files.push_back(fs::path(kSourceRoot) / "tests/CMakeLists.txt");
     for (const auto& file : files) {
         const std::string text = ReadAll(file);

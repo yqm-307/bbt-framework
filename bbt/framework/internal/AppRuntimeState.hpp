@@ -34,6 +34,7 @@
 #include <bbt/coroutine/syntax/Async.hpp>
 
 #include <bbt/framework/DynamicRouteTable.hpp>
+#include <bbt/framework/CallOptions.hpp>
 #include <bbt/framework/Result.hpp>
 #include <bbt/framework/RpcPolicy.hpp>
 #include <bbt/framework/internal/CoAppSeam.hpp>
@@ -56,13 +57,14 @@ struct AppRuntimeState {
     std::shared_ptr<RpcPolicy> rpc_policy;
     std::shared_ptr<RpcEgress> default_egress;
     RpcSendAppFn seam_send;
+    std::string local_identity;
 
     /**
      * run 期受管对象（mtx 保护）。Publish 填入；Release 全部放弃。
      * 服务对象本体由 Registry 强持有；分发链路只在 Publish 与 Release
      * 之间经 dispatcher 表项访问它们（排空先于 Release，见 CoApp 收口序）。
      */
-    std::mutex mtx;
+    mutable std::mutex mtx;
     std::shared_ptr<InboundDispatcher> dispatcher;
 
     /**
@@ -77,12 +79,14 @@ struct AppRuntimeState {
      */
     bbt_co_async result<bbt::infra::rpc::Response> Send(
         const bbt::infra::rpc::Request& env,
-        const bbt::infra::CallOptions& options) const;
+        const bbt::infra::CallOptions& options,
+        const CallTarget& target = {}) const;
 
     /**
      * 绑定完成：填入分发表并开放接纳（Publish 与 Release 互斥配对）。
      */
     void Publish(std::shared_ptr<InboundDispatcher> d);
+    std::shared_ptr<InboundDispatcher> GetDispatcher() const;
 
     /**
      * 收束：拒新分发并放弃全部受管对象引用；在途分发靠本地强引用与
@@ -97,7 +101,7 @@ struct AppRuntimeState {
     result<bbt::infra::rpc::Response> Dispatch(
         const bbt::infra::rpc::Request& request,
         const std::function<void()>& on_dispatched = {},
-        std::uint64_t local_attempt_id = 0);
+        std::uint64_t local_attempt_id = 0, bool local = false) const;
 
     /**
      * 运行期移除单个服务分发表项（卸载路径；在途执行由对象收口经

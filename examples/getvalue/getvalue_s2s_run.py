@@ -11,7 +11,7 @@
 
 本驱动器只用 Python 标准库手写业务 proto3 编解码（不依赖 google.protobuf），
 既做输入又做字节级断言；会话/分帧/握手/错误信封复用唯一 V2 codec
-(tests/rpc_v2_wire.py)，不复制第二套 wire 实现。
+(tests/rpc_wire.py)，不复制第二套 wire 实现。
 
 断言（结构化结果均带 auth_state=unauthenticated_loopback）：
   - s2s-known / s2s-miss / s2s-empty：出站 typed 调用成功 / miss / 业务错误透传
@@ -51,7 +51,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _TESTS_DIR = os.path.normpath(os.path.join(_HERE, "..", "..", "tests"))
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
-import rpc_v2_wire as v2  # noqa: E402
+import rpc_wire as v2  # noqa: E402
 
 AUTH_STATE = "unauthenticated_loopback"
 

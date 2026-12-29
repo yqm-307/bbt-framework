@@ -1,9 +1,7 @@
-#pragma once
-
 /**
  * 入站适配器（机器面，internal/）：把 infra 的入站调用事实
  * （rpc::Request + Request::Context()）落成受管请求上下文并分发到
- * 已托管 Service/Actor 实例。
+ * 已托管的服务实例。
  *
  * 字段来源纪律（不得伪造）：
  * - deadline/peer_principal 只取 infra 已换算/已验证的
@@ -24,6 +22,7 @@
  * 一个 CoWaiter 等待业务结果（登记成功后再入队；等待期间让出 worker，
  * 执行资格仍由邮箱持有，不重入）。
  */
+#pragma once
 
 #include <atomic>
 #include <cstddef>
@@ -94,8 +93,8 @@ public:
     /**
      * @brief 安装簿与各次发布共享；有序入口随安装存活，保留流授权与序号状态。
      *
-     * 安装期一次写入：options/table 来自 CoInstallService，
-     * ordered_ingress 由首次网络装配在 m_net_mtx 下挂上，此后只读。
+     * options 安装后只读。table 由安装簿持有并在 m_net_mtx 下替换；分发只读自己的快照。
+     * ordered_ingress 在本实例首次发布时设置，此后只读。
      */
     struct ServiceDescription {
         ServiceOptions options;
@@ -152,6 +151,7 @@ public:
      */
     void RemoveService(const std::string& service);
     bool AddService(const std::string& service, ServiceBinding binding);
+    void UpdateServiceMethods(const std::string& service_addr, std::shared_ptr<const RpcMethodTable> table);
 
     /**
      * 在受管协程内调用（infra 派发的 handler 上下文）。完成 envelope
@@ -166,7 +166,7 @@ public:
     result<bbt::infra::rpc::Response> Dispatch(
         const bbt::infra::rpc::Request& request,
         const std::function<void()>& on_dispatched = {},
-        std::uint64_t local_attempt_id = 0);
+        std::uint64_t local_attempt_id = 0, bool local = false);
 
 private:
     /**
@@ -174,7 +174,8 @@ private:
      * 绑定与运行状态，因此重新发布或摘表都不会提前销毁它们。
      */
     struct PerService {
-        explicit PerService(ServiceBinding service) : binding(std::move(service)) {}
+        explicit PerService(ServiceBinding service)
+            : binding(std::move(service)), methods(binding.description->table) {}
 
         /**
          * 只为成功占到接纳位的请求更新在途峰值。
@@ -182,6 +183,9 @@ private:
         bool TryAdmit(std::size_t limit) noexcept;
 
         const ServiceBinding binding;
+
+        /* m_services_mtx 保护当前快照的替换和读取。 */
+        std::shared_ptr<const RpcMethodTable> methods;
         std::atomic_size_t inflight{0};
         std::atomic_size_t peak_inflight{0};
         RequestCounters counts;

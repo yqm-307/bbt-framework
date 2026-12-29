@@ -1,10 +1,8 @@
-#pragma once
-
 /**
  * @file Registry.hpp
  * @brief framework 受管对象注册表的内部机器面契约。
  *
- * 单一 Registry 实体统一簿记 Service/Actor/Component；每条目强持有对象，
+ * 单一 Registry 实体统一簿记 Service/Component；每条目强持有对象，
  * 并记录 generation、状态与 binding。观察者注册和在途 lease 单独保存在
  * Registry 的 observer 表中。业务不可构造、不可 delete 受管对象，唯一
  * 创建/销毁路径是 Registry 的类型化入口（ConstructKey + protected/private
@@ -16,6 +14,7 @@
  * 调用，锁内不等待业务。同一对象一次只允许一个进行中的控制面操作
  * （op_in_progress 互斥），并发 Install/Start/Stop/Uninstall/Unbind 冲突返回 Busy。
  */
+#pragma once
 
 #include <atomic>
 #include <chrono>
@@ -57,7 +56,6 @@ namespace bbt::framework {
 
 class CoServiceBase;
 class CoComponent;
-class CoActor;
 class CoApp;
 class RpcMethodTable;
 
@@ -120,18 +118,16 @@ public:
     ObjectId id;
     std::uint64_t generation = 0;
     ObjectKind kind = ObjectKind::Service;
-    /**
-     * Service：service name；Actor：actor type；Component：静态类型名
-     */
+
+    /* Service 和 Component 的类型名。 */
     std::string type_name;
-    /**
-     * 逻辑名（service/component name；actor key）
-     */
+
+    /* 服务或组件的实例名。 */
     std::string name;
+    std::string service_address;
     ComponentScope scope = ComponentScope::App;
-    /**
-     * Service/Actor scope 组件的宿主 id
-     */
+
+    /* Service scope 组件的宿主 id。 */
     ObjectId owner_id;
     ObjectState state = ObjectState::Created;
     std::optional<ObjectError> last_error;
@@ -156,6 +152,9 @@ public:
 
     /* 入站执行租约是 hooks_in_flight 的子集，共用收口门。 */
     std::size_t exec_leases = 0;
+
+    /* 每次启动独立；已摘表的旧发布不能借用重启后的服务。 */
+    std::uint64_t dispatch_epoch = 0;
 
     /**
      * 生命周期 hook、绑定通知和入站执行共用在途计数。
@@ -244,7 +243,7 @@ struct BindingLease {
 };
 
 /**
- * @brief 受管对象注册表：Service/Actor/Component 的唯一创建、销毁与借用台账。
+ * @brief 受管对象注册表：Service/Component 的唯一创建、销毁与借用台账。
  *
  * 业务不能构造也不能 delete 受管对象——唯一入口是这里的类型化方法（配合
  * `ConstructKey`、protected/private 析构与 Registry 友元）。
@@ -331,8 +330,7 @@ public:
     /**
      * ---- 条目生命周期（子类模板调用）----
      * 锁内登记新条目（id/generation 由 Registry 分配）。object 必须先构造
-     * 完成（含类型化 deleter）；entry 初始状态 Installing（Actor 由调用方
-     * 自行覆写语义）。
+     * 完成（含类型化 deleter）；entry 初始状态为 Installing。
      */
     result<RegistryEntry*> CreateEntryLocked(
         ObjectKind kind, std::string type_name, std::string name,
@@ -347,16 +345,14 @@ public:
 
     RegistryEntry* FindEntryLocked(std::string_view id);
     const RegistryEntry* FindEntryLocked(std::string_view id) const;
+
     /**
-     * Service/Actor：按 (kind, type_name, name) 查；Component 按
-     * (scope, owner_id, type, name) 查。
+     * 按 (scope, owner_id, type, name) 查找组件。
      */
     RegistryEntry* FindComponentLocked(ComponentScope scope,
                                        const ObjectId& owner_id,
                                        const std::type_info& type,
                                        std::string_view name);
-    RegistryEntry* FindActorLocked(const std::string& type,
-                                   const std::string& key);
     RegistryEntry* FindServiceLocked(std::string_view name);
     result<RegistryEntry*> FindUntypedComponentLocked(ComponentScope scope,
                                                       const ObjectId& owner_id,
@@ -417,16 +413,10 @@ public:
     bool OwnsHandle(const ObjectHandle& h) const noexcept;
     result<ObjectInfo> Info(const ObjectHandle& h) const;
     bool HandleValid(const ObjectHandle& h) const noexcept;
-    result<MailBox> MailBoxOf(const ObjectHandle& h) const;
-    /**
-     * Service/Actor 地址：Service → AppObjectAddress::Service(name)；
-     * Actor → AppObjectAddress::Actor(type, key)。Component/App → InvalidArgument。
-     */
-    static result<AppObjectAddress> AddressOf(const RegistryEntry& e);
 
     /**
      * ---- 组件 binding / borrow ----
-     * subject_id 为绑定发起方（Service/Actor/其他组件的 id；App scope 由
+     * subject_id 为绑定发起方（服务或其他组件的 id；App scope 由
      * CoApp 直接绑定给 service 时 subject 为 service id）。subject_entry
      * 在同一临界区提供 subject gate 判定——已封口或销毁
      * 的 subject 不得再接纳新 binding（销毁只擦除 retiring 边，新增
@@ -499,8 +489,8 @@ public:
      * 收口等待（对象销毁路径经「等前序 hook 归零」自动覆盖在途分发）。
      * 条目不存在或 gate 已封（销毁中）→ false，调用方按 Closed 拒绝。
      */
-    bool AcquireDispatchLease(const ObjectId& id);
-    bool CanDispatch(const ObjectId& id);
+    bool AcquireDispatchLease(const ObjectId& id, std::uint64_t epoch);
+    bool CanDispatch(const ObjectId& id, std::uint64_t epoch);
 
     /**
      * 归还成功取得的分发租约，同时释放共用的在途责任。
@@ -680,16 +670,17 @@ private:
     RegistryStats m_cumulative_stats;
 
     friend struct BindingLease;
+    result<std::pair<std::shared_ptr<void>, CoComponent*>> AcquireBindingBorrowLocked(RegistryEntry& entry, Binding& binding);
+    friend result<std::pair<std::shared_ptr<void>, CoComponent*>> BorrowBoundComponent(
+        const ObjectHandle&, const std::type_info&, std::string_view);
     friend result<std::pair<std::shared_ptr<void>, CoComponent*>> BorrowImpl(
         const ObjectHandle&, std::uint64_t);
 };
 
 /**
- * 契约命名面：三个 Registry 是同一注册表的类型化视图别名（业务
- * `friend class fw::detail::ServiceRegistry` 即 friend 本 Registry）。
+ * 服务和组件使用同一注册表。
  */
 using ServiceRegistry = Registry;
-using ActorRegistry = Registry;
 using ComponentRegistry = Registry;
 
 }

@@ -3,17 +3,12 @@
  * @brief 服务共用的生命周期回调和出站 RPC 接口。业务从 CoService 派生。
  */
 
-#include <atomic>
 #include <cstdint>
-#include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <typeinfo>
 #include <vector>
-
-#include <bbt/infra/rpc/Options.hpp>
-#include <bbt/infra/rpc/Request.hpp>
-#include <bbt/infra/rpc/Response.hpp>
 
 #include <bbt/coroutine/coroutine.hpp>
 
@@ -22,6 +17,7 @@
 #include <bbt/framework/Object.hpp>
 #include <bbt/framework/Result.hpp>
 #include <bbt/framework/Route.hpp>
+#include <bbt/framework/ServiceCaller.hpp>
 #include <bbt/framework/internal/ObjectBase.hpp>
 
 namespace bbt::framework {
@@ -53,6 +49,11 @@ public:
      */
     ObjectInfo Info() const;
 
+    /**
+     * @brief 发放可显式传给组件的出站能力；能力随该服务的接线状态生效。
+     */
+    ServiceCaller CreateServiceCaller() const { return ServiceCaller{Handle()}; }
+
 protected:
     using detail::ObjectBase::SpawnTask;
 
@@ -64,10 +65,9 @@ protected:
 
     /**
      * @brief 按服务名和方法名发送请求，等待回复。custom 只传路由字段。
-     * 在受管请求的协程内使用 bbt_co_await；等待时可挂起，不会另起任务。
-     * 在普通线程调用时，此函数在处理请求前抛出 std::logic_error。
+     * 在受管协程内使用 bbt_co_await；缺少父请求预算时须显式提供有限期限。
      *
-     * @return 服务没有发送通道时返回 RuntimeUnavailable；没有当前受管请求时返回 InvalidContext。
+     * @return 服务没有发送通道时返回 RuntimeUnavailable；域外调用返回 InvalidContext。
      * 期限、路由、发送和回复错误按实际原因返回。
      */
     bbt_co_async result<CoRpcResp> call(
@@ -144,14 +144,7 @@ protected:
      * 异常由框架捕获并记入 LifecycleFailures。
      */
     virtual void OnUninstall() {}
-    /**
-     * @brief 预留的 Actor 创建通知；框架目前不会自动调用。
-     */
-    virtual void OnActorCreated(const ActorInfo&) {}
-    /**
-     * @brief 预留的 Actor 销毁通知；框架目前不会自动调用。
-     */
-    virtual void OnActorDestroyed(const ActorInfo&) {}
+
     /**
      * @brief 预留的监控回调；框架目前不会自动调用。
      */
@@ -175,41 +168,16 @@ protected:
     virtual bool _AllowsComponent(const std::type_info& t) const noexcept = 0;
 
 private:
-    /**
-     * 宿主提供的发送函数负责查路由并发送请求。等待回复时可挂起当前协程。
-     */
-    using RpcSendFn = std::function<result<bbt::infra::rpc::Response>(
-        const bbt::infra::rpc::Request&,
-        const bbt::infra::CallOptions&)>;
+    void _BindNetwork(const std::shared_ptr<AppRuntimeState>& runtime) { m_egress = runtime; }
 
-    void _BindNetwork(RpcSendFn send) { m_send = std::move(send); }
-
-    /**
-     * 两种 call 重载共用此处的期限检查、有序票据绑定、发送和回复校验。
-     */
-    bbt_co_async result<std::vector<std::uint8_t>> _CallSend(
-        std::string_view service_name,
-        std::string_view method_name,
-        std::string_view request_schema,
-        std::string_view response_schema,
-        std::vector<std::uint8_t> payload,
-        const RouteFields& custom,
-        const CallOptions& options);
-
-    std::string _NextRequestId() const;
-
-    RpcSendFn m_send;
-
-    /**
-     * 进程内单调的调用序号：request_id 的非票据来源（有序调用用票据
-     * request_id）。inline 静态成员全体实例化共享，保证跨模板唯一。
-     */
-    inline static std::atomic<std::uint64_t> s_call_seq{0};
+    /* Registry 锁内读写；单次调用取强引用后释放锁。 */
+    std::weak_ptr<AppRuntimeState> m_egress;
 
     friend class detail::Registry;
     friend class CoApp;
+    friend class ServiceCaller;
 };
 
-} // namespace bbt::framework
+}
 
 #include <bbt/framework/internal/__TServiceBase.hpp>

@@ -107,11 +107,4 @@ ServiceOptions& ServiceOptions::BindComponent(std::string role, std::string targ
     return *this;
 }
 
-template <class C>
-ActorOptions& ActorOptions::BindComponent(std::string name) {
-    m_component_bindings.push_back(
-        detail::ComponentBindingDecl{&typeid(C), name, std::move(name)});
-    return *this;
-}
-
 }

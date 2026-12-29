@@ -5,8 +5,7 @@
  * - Install/Uninstall 生命周期：Installing→Installed→Running→Destroyed、
  * OnInstall 失败 → InstallFailed、Uninstall 有 active binding → Overloaded、
  * Unbind 封旧 handle generation。
- * - Service/Actor handle 失效与地址语义：Uninstall 后 IsValid=false、
- * GetMailBox 返回正确 AppObjectAddress、generation 失配 Info() 报错。
+ * - Service 逻辑地址校验、Uninstall 后 handle 失效、generation 失配 Info() 报错。
  * - 动态绑定寿命契约：默认解绑不等在途 Borrow、四参数解绑排空与超时
  * 续等、关闭等显式 Borrow 而不等普通 shared_ptr、原子换绑与失败保留
  * 旧关系、同实例 ABA 的 IsBound 代次判定、换绑 hook 锁外可见性。
@@ -450,26 +449,6 @@ std::atomic<int> UserComponent::s_borrow_ok{0};
 std::atomic<int> UserComponent::s_unbind_events{0};
 
 /**
- * ---- 测试用 Actor ----
- */
-class WorkerActor final : public fw::CoActor {
-public:
-    static constexpr std::string_view kActorType = "worker";
-    explicit WorkerActor(fw::detail::ConstructKey k) : fw::CoActor(k) {}
-    int create_count = 0;
-    int destroy_count = 0;
-
-protected:
-    ~WorkerActor() noexcept override = default;
-    result<void> OnCreate() override {
-        ++create_count;
-        return result<void>::ok();
-    }
-    void OnDestroy() override { ++destroy_count; }
-    friend class fw::detail::Registry;
-};
-
-/**
  * 同一异常序列分别走组件与服务的真实安装、调度和卸载入口。
  * 不调用内部 hook 执行器，防止测试绕过成员指针的类型化接线。
  */
@@ -578,8 +557,6 @@ static_assert(!std::is_default_constructible_v<CounterComponent>);
 static_assert(!std::is_destructible_v<CounterComponent>);
 static_assert(!std::is_default_constructible_v<EchoService>);
 static_assert(!std::is_destructible_v<EchoService>);
-static_assert(!std::is_default_constructible_v<WorkerActor>);
-static_assert(!std::is_destructible_v<WorkerActor>);
 
 }
 
@@ -590,7 +567,8 @@ static_assert(!std::is_destructible_v<WorkerActor>);
  */
 template <class F>
 bool RunInManagedCoroutine(F&& fn,
-                           std::chrono::milliseconds budget = std::chrono::milliseconds{5000}) {
+                           std::chrono::milliseconds budget = std::chrono::milliseconds{5000},
+                           std::size_t stack_size = 0) {
     if (bbt::co::IsInCoroutineContext()) {
         fn();
         return true;
@@ -610,16 +588,18 @@ bool RunInManagedCoroutine(F&& fn,
     auto slot = std::make_shared<Slot>();
     auto f = std::forward<F>(fn);
     bool submitted = false;
-    g_scheduler->RegistCoroutineTask(
-        [slot, f = std::move(f)]() mutable {
-            try {
-                f();
-            } catch (...) { slot->error = std::current_exception(); }
-            std::lock_guard<std::mutex> lk(slot->mtx);
-            slot->done = true;
-            slot->cv.notify_all();
-        },
-        submitted);
+    auto task = [slot, f = std::move(f)]() mutable {
+        try {
+            f();
+        } catch (...) { slot->error = std::current_exception(); }
+        std::lock_guard<std::mutex> lk(slot->mtx);
+        slot->done = true;
+        slot->cv.notify_all();
+    };
+    if (stack_size)
+        g_scheduler->RegistCoroutineTask(stack_size, std::move(task), submitted);
+    else
+        g_scheduler->RegistCoroutineTask(std::move(task), submitted);
     if (!submitted)
         throw std::runtime_error("test coroutine submission rejected");
     std::unique_lock<std::mutex> lk(slot->mtx);
@@ -883,6 +863,92 @@ CO_TEST_CASE(component_install_while_running) {
                 fw::ObjectState::Running);
 }
 
+/**
+ * A business reply distinguishes completion from admission alone.
+ */
+template <bool Keyed> class AddressProbe final : public fw::CoService<> {
+public:
+    static constexpr std::string_view kServiceName = Keyed ? "keyed-address" : "concurrent-address";
+
+    explicit AddressProbe(fw::detail::ConstructKey key) : CoService(key) {}
+
+    fw::CoRpcResp Deliver(fw::CoRpcReq request) {
+        auto key = request.Parse<std::string>();
+        if (!key)
+            return fw::CoRpcResp::Error(key.error());
+        return fw::CoRpcResp::From(std::string(kServiceName) + ":" + key.value());
+    }
+
+    fw::ServiceCaller Caller() const { return CreateServiceCaller(); }
+
+    static constexpr auto kRpcMethods = [] {
+        if constexpr (Keyed)
+            return fw::RpcMethods(fw::ActorMethodAt<&AddressProbe::Deliver, std::string>("deliver"));
+        else
+            return fw::RpcMethods(fw::Method<&AddressProbe::Deliver>("deliver"));
+    }();
+
+protected:
+    ~AddressProbe() noexcept override = default;
+    friend class fw::detail::Registry;
+};
+
+static void VerifyServiceAddressDispatch() {
+    auto app = fw::CoApp::Create(MakeAppOptions());
+    const auto ordinary = fw::ServiceOptions{}.SetMaxInflight(4);
+    auto keyed = ordinary;
+    keyed.SetExecution(fw::ExecutionPolicy::ActorSerial).SetMaxSerialKeys(4).SetSerialQueueCapacity(4);
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService<AddressProbe<false>>("sender", ordinary));
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService<AddressProbe<false>>(ordinary));
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService<AddressProbe<true>>(keyed));
+    BOOST_REQUIRE(bbt_co_await app->CoStart());
+
+    auto sender = app->FindService("sender");
+    BOOST_REQUIRE(sender);
+    auto registry = fw::RegistryForTest(*app);
+    const auto caller = [&] {
+        std::lock_guard lock(registry->Mutex());
+        auto* entry = registry->FindEntryLocked(sender.value().Id());
+        BOOST_REQUIRE(entry);
+        return static_cast<AddressProbe<false>*>(entry->object.get())->Caller();
+    }();
+    auto request = fw::CoRpcReq::From(std::string{"account-1"});
+    BOOST_REQUIRE(request);
+    const auto send = [&](const fw::AppObjectAddress& target) {
+        fw::CallOptions options;
+        options.target = fw::CallTarget::Local();
+        options.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        return bbt_co_await caller.Call(target.ServiceName(), "deliver", request.value(), {}, options);
+    };
+    for (auto name : {AddressProbe<false>::kServiceName, AddressProbe<true>::kServiceName}) {
+        const auto address = fw::AppObjectAddress::Service(std::string(name));
+        BOOST_REQUIRE(address.Validate());
+        auto reply = send(address);
+        BOOST_REQUIRE_MESSAGE(static_cast<bool>(reply), (reply ? std::string{} : reply.error().message));
+        auto value = fw::CoRpcReq(reply.value().payload()).Parse<std::string>();
+        BOOST_REQUIRE(value);
+        BOOST_CHECK_EQUAL(value.value(), std::string(name) + ":account-1");
+
+        auto target = app->FindService(address.ServiceName());
+        BOOST_REQUIRE(target);
+        BOOST_REQUIRE(bbt_co_await app->CoUninstall(target.value()));
+        auto removed = send(address);
+        BOOST_REQUIRE(!removed);
+        BOOST_CHECK(removed.error().code == ErrorCode::NotFound || removed.error().code == ErrorCode::Closed);
+    }
+    auto unknown = send(fw::AppObjectAddress::Service("unknown-address"));
+    BOOST_REQUIRE(!unknown);
+    BOOST_CHECK(unknown.error().code == ErrorCode::NotFound);
+    BOOST_REQUIRE(bbt_co_await app->CoStop());
+}
+
+/**
+ * Local dispatch runs the RPC codec/handler inline on this lifecycle test coroutine.
+ */
+BOOST_AUTO_TEST_CASE(service_address_dispatch_returns_completion_or_rejection) {
+    BOOST_REQUIRE(RunInManagedCoroutine(VerifyServiceAddressDispatch, std::chrono::seconds(5), 256 * 1024));
+}
+
 CO_TEST_CASE(service_lifecycle_hooks) {
     auto app = fw::CoApp::Create(MakeAppOptions());
     BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoService>());
@@ -896,15 +962,26 @@ CO_TEST_CASE(service_lifecycle_hooks) {
     BOOST_CHECK(h.value().Info().value().state ==
                 fw::ObjectState::Running);
 
-    auto mb = h.value().GetMailBox();
-    BOOST_REQUIRE(mb);
-    BOOST_CHECK(mb.value().Address().ObjectKind() ==
-                fw::AppObjectAddress::Kind::Service);
-    BOOST_CHECK(mb.value().Address().Type() == "echo");
+    const auto local_address = fw::AppObjectAddress::Service("echo");
+    BOOST_REQUIRE(local_address.Validate());
+    BOOST_CHECK_EQUAL(local_address.ServiceName(), "echo");
+    BOOST_CHECK(local_address.App().empty());
+
+    const auto address = fw::AppObjectAddress::Service("echo", "target-app");
+    BOOST_REQUIRE(address.Validate());
+    BOOST_CHECK_EQUAL(address.ServiceName(), "echo");
+    BOOST_CHECK_EQUAL(address.App(), "target-app");
+    const auto invalid = fw::AppObjectAddress::Service("", "target-app").Validate();
+    BOOST_REQUIRE(!invalid);
+    BOOST_CHECK(invalid.error().code == ErrorCode::InvalidArgument);
 
     BOOST_REQUIRE(bbt_co_await app->CoUninstallService<EchoService>());
     BOOST_CHECK(!h.value().IsValid());
     BOOST_CHECK(!h.value().Info());
+    const auto removed = app->FindService(address.ServiceName());
+    BOOST_REQUIRE(!removed);
+    BOOST_CHECK(removed.error().code == ErrorCode::NotFound);
+    BOOST_CHECK(address.Validate());
     {
         auto reinstall = bbt_co_await app->CoInstallService<EchoService>(
             fw::ServiceOptions{}.SetMaxInflight(1));
@@ -967,27 +1044,6 @@ CO_TEST_CASE(service_constructor_throw_does_not_change_entity_stats) {
     BOOST_CHECK_EQUAL(after.created_total, before.created_total);
     BOOST_CHECK_EQUAL(after.destroyed_total, before.destroyed_total);
     BOOST_CHECK_EQUAL(after.alive, before.alive);
-}
-
-CO_TEST_CASE(actor_type_registration) {
-    auto app = fw::CoApp::Create(MakeAppOptions());
-    BOOST_REQUIRE(bbt_co_await app->CoInstallActor<WorkerActor>(
-        fw::ActorOptions{}
-            .SetMaxActors(4)
-            .SetMailboxCapacity(8)
-            .SetAggregateQueueCapacity(64)));
-
-    auto dup = bbt_co_await app->CoInstallActor<WorkerActor>(
-        fw::ActorOptions{}
-            .SetMaxActors(4)
-            .SetMailboxCapacity(8)
-            .SetAggregateQueueCapacity(64));
-    BOOST_CHECK(!dup && dup.error().code == ErrorCode::InvalidArgument);
-
-    auto missing = app->FindActor(fw::ActorId{"worker", "k1"});
-    BOOST_CHECK(!missing && missing.error().code == ErrorCode::NotFound);
-
-    BOOST_REQUIRE(bbt_co_await app->CoUninstallActor<WorkerActor>());
 }
 
 CO_TEST_CASE(bind_component_and_borrow) {
@@ -2138,10 +2194,8 @@ BOOST_AUTO_TEST_CASE(non_co_rejected_before_registry_or_hook_side_effects) {
     BOOST_CHECK(!installed && installed.error().code == ErrorCode::InvalidContext);
     (void)app->CoInstallComponent<CounterComponent>(
         "other", CounterComponent::Options{});
-    (void)app->CoInstallActor<WorkerActor>();
     (void)app->CoUninstallService<EchoService>();
     (void)app->CoUninstallComponent<CounterComponent>("counter");
-    (void)app->CoUninstallActor<WorkerActor>();
     (void)app->CoBindComponent<CounterComponent>(service, "counter");
     (void)app->CoUnbindComponent<CounterComponent>(service, "counter");
     const auto observed = app->CoObserve(service, component,
@@ -3175,52 +3229,6 @@ CO_TEST_CASE(bind_rejected_when_subject_closing) {
     }
     BOOST_CHECK(!dangling);
     ClosingService::s_gate.reset();
-}
-
-/**
- * P2-1：CoStop 正确移除 Actor type registration entry 并发布一致状态——
- * type 登记条目（object 为空）同样走 FinishDestroyLocked：移除出
- * Registry 并发布 Destroyed 事件。
- */
-CO_TEST_CASE(costop_removes_actor_type_entry) {
-    auto app = fw::CoApp::Create(MakeAppOptions());
-    BOOST_REQUIRE(bbt_co_await app->CoInstallActor<WorkerActor>(
-        fw::ActorOptions{}.SetMaxActors(4).SetMailboxCapacity(8).SetAggregateQueueCapacity(64)));
-    auto actor_h = app->FindActor(fw::ActorId{"worker", ""});
-    BOOST_REQUIRE(actor_h);
-
-    std::vector<fw::ObjectState> seen;
-    auto token = bbt_co_await app->CoObserve(
-        app->Handle(), actor_h.value(),
-        [&seen](const fw::ObjectStateEvent& ev) {
-            seen.push_back(ev.state);
-        });
-    BOOST_REQUIRE(token);
-
-    BOOST_REQUIRE(bbt_co_await app->CoStop());
-    BOOST_CHECK(app->State() == fw::AppState::Stopped);
-
-    /*
-     * type entry 已收口：Registry 中不再保留该 actor 登记条目。
-     */
-    auto reg = fw::RegistryForTest(*app);
-    {
-        std::lock_guard<std::mutex> lk(reg->Mutex());
-        bool found = false;
-        for (const auto& id :
-             reg->ListIdsByKindLocked(fw::ObjectKind::Actor)) {
-            const auto* e = reg->FindEntryLocked(id);
-            if (e && e->type_name == "worker")
-                found = true;
-        }
-        BOOST_CHECK(!found);
-    }
-
-    /**
-     * Destroyed 事件已发布（SetStateLocked 在 FinishDestroyLocked 内）。
-     */
-    BOOST_CHECK(std::find(seen.begin(), seen.end(),
-                          fw::ObjectState::Destroyed) != seen.end());
 }
 
 /**

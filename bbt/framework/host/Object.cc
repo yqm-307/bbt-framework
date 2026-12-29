@@ -45,19 +45,6 @@ result<void> ServiceOptions::Validate() const {
     return result<void>::ok();
 }
 
-result<void> ActorOptions::Validate() const {
-    if (m_max_actors == 0)
-        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                           "ActorOptions: max_actors must be a finite positive value"));
-    if (m_mailbox_capacity == 0)
-        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                           "ActorOptions: mailbox_capacity must be a finite positive value"));
-    if (m_aggregate_queue_capacity == 0)
-        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                           "ActorOptions: aggregate_queue_capacity must be a finite positive value"));
-    return result<void>::ok();
-}
-
 /**
  * ---- ObjectHandle ----
  */
@@ -75,14 +62,6 @@ result<ObjectInfo> ObjectHandle::Info() const {
         return result<ObjectInfo>::err(MakeError(ErrorCode::Closed,
                                                  "ObjectHandle: registry closed"));
     return reg->Info(*this);
-}
-
-result<MailBox> ObjectHandle::GetMailBox() const {
-    auto reg = m_reg.lock();
-    if (!reg)
-        return result<MailBox>::err(MakeError(ErrorCode::Closed,
-                                              "ObjectHandle: registry closed"));
-    return reg->MailBoxOf(*this);
 }
 
 /**
@@ -128,19 +107,10 @@ bool ObserverToken::IsActive() const noexcept {
  */
 
 result<void> AppObjectAddress::Validate() const {
-    switch (m_kind) {
-    case Kind::Service:
-        if (m_type.empty())
-            return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                               "AppObjectAddress: service name empty"));
-        break;
-    case Kind::Actor:
-        if (m_type.empty() || m_key.empty())
-            return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                               "AppObjectAddress: actor type/key empty"));
-        break;
-    }
+    if (m_service_name.empty())
+        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
+                                           "AppObjectAddress: service name empty"));
     return result<void>::ok();
 }
 
-} // namespace bbt::framework
+}

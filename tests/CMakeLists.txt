@@ -43,9 +43,8 @@ add_test(NAME framework.rpc_surface COMMAND Test_framework_rpc_surface)
 set_tests_properties(framework.rpc_surface PROPERTIES
     TIMEOUT 15 LABELS "smoke;unit")
 
-# 执行策略校验矩阵、ActorSerial 缺 key 提取器启动失败、Actor 邮箱
-# 保序/非重入/容量/异常续跑/Close、跨 Actor 并发、ActorRegistry 至多
-# 一次与上限。真实协程调度 + 屏障构造并发窗口；与端口无关。
+# 执行策略校验、按键串行的保序/非重入/容量/异常续跑/关闭及跨键并发。
+# 真实协程调度 + 屏障构造并发窗口；与端口无关。
 add_executable(Test_framework_actor_mailbox Test_framework_actor_mailbox.cc)
 target_link_libraries(Test_framework_actor_mailbox PRIVATE bbt::framework)
 target_compile_options(Test_framework_actor_mailbox PRIVATE -Wall -Wextra)
@@ -322,7 +321,7 @@ else()
 endif()
 
 # V2 SessionFrame 的跨语言互通验证：C++ 服务端消费 bbt::infra_rpc_net +
-# bbt::infra_http_net；Python 客户端经 tests/rpc_v2_wire.py（唯一 codec）
+# bbt::infra_http_net；Python 客户端经 tests/rpc_wire.py（唯一 codec）
 # 走真实 TCP + u32be 分帧 + Hello/HelloAck 收发 SessionFrame。
 # fail-closed：本测试是 wire 契约验收的强制项。infra 未注册
 # bbt_infra_rpc_net 目标（例如接入时漏给 BBT_PROTOBUF_PREFIX）时必须在
@@ -360,7 +359,7 @@ target_link_libraries(rpc_xlang_server PRIVATE
     bbt::framework bbt::infra_rpc_net bbt::infra_http_net Boost::boost Threads::Threads)
 target_compile_options(rpc_xlang_server PRIVATE -Wall -Wextra)
 
-# Python 客户端零依赖（tests/rpc_v2_wire.py 手写 proto3 wire format），仅需
+# Python 客户端零依赖（tests/rpc_wire.py 手写 proto3 wire format），仅需
 # 解释器本体；该手写解码同时验证了 wire 字段的字节级布局，不依赖同一
 # protobuf 库。
 add_test(

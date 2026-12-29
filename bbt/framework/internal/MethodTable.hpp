@@ -12,6 +12,7 @@
 #include <string_view>
 #include <tuple>
 #include <type_traits>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -21,6 +22,7 @@
 
 #include <bbt/framework/ExecutionPolicy.hpp>
 #include <bbt/framework/CoRpc.hpp>
+#include <bbt/framework/Component.hpp>
 #include <bbt/framework/Result.hpp>
 #include <bbt/framework/RpcMethods.hpp>
 #include <bbt/framework/internal/ServiceBase.hpp>
@@ -42,10 +44,12 @@ struct RpcMethod {
     std::string response_schema;
     Invoker invoke;
     KeyExtractor extract_key;
+    std::string role;
+    const std::type_info* component_type = nullptr;
 };
 
 /**
- * 同类服务共享的静态方法描述；所有实例使用同一份，不随实例可变状态改变。
+ * 单个服务实例的方法快照。发布后只读，变更时复制。
  */
 class RpcMethodTable {
 public:
@@ -57,12 +61,15 @@ public:
      * 构建期追加：空名/重名 → std::invalid_argument（启动期暴露）。
      */
     void Add(RpcMethod m);
+    bool Remove(std::string_view name);
 
 private:
     std::vector<RpcMethod> m_methods;
 };
 
-/// 展开声明清单。空名和重名在构建期抛 std::invalid_argument。
+/**
+ * 展开声明清单。空名和重名在构建期抛 std::invalid_argument。
+ */
 template <class... D>
 RpcMethodTable BuildMethodTable(const detail::MethodList<D...>& list);
 
@@ -77,6 +84,6 @@ RpcMethodTable BuildMethodTable();
 result<void> ValidateActorKeying(const RpcMethodTable& table,
                                  ExecutionPolicy execution);
 
-} // namespace bbt::framework
+}
 
 #include <bbt/framework/internal/__TMethodTable.hpp>

@@ -12,7 +12,7 @@ namespace bbt::framework {
 /**
  * @brief 进程内按实体类别累计的构造、实际析构与存量。
  *
- * 完整构造并成功登记后才计入；停止或摘除不等于析构。Actor 类型登记不计为实例。
+ * 完整构造并成功登记后才计入；停止或摘除不等于析构。
  */
 struct EntityLifecycleStats {
     std::uint64_t created_total{0};
@@ -55,8 +55,6 @@ struct RegistryStats {
     KindInventory services;
     KindInventory components;
 
-    /* 含 Actor 类型登记条目。 */
-    KindInventory actors;
     std::size_t active_bindings{0};
     std::size_t retiring_bindings{0};
     std::size_t active_borrows{0};

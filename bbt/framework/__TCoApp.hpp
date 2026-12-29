@@ -2,6 +2,16 @@
 
 namespace bbt::framework {
 
+template <auto MemberPtr>
+result<void> CoApp::PublishComponentMethod(const ObjectHandle& service, std::string_view role, std::string method_name) {
+    return _PublishComponentMethod(service, detail::MakeRoleMethod<MemberPtr>(role, std::move(method_name)));
+}
+
+template <auto MemberPtr, class Req, class Resp>
+result<void> CoApp::PublishComponentProtoMethod(const ObjectHandle& service, std::string_view role, std::string method_name) {
+    return _PublishComponentMethod(service, detail::MakeRoleMethod<MemberPtr, Req, Resp>(role, std::move(method_name)));
+}
+
 namespace detail {
 
 template <class T, class = void>
@@ -176,53 +186,6 @@ bbt_co_async result<void> CoApp::CoUninstallService(const LifecycleOptions& life
     if (!handle)
         return result<void>::err(std::move(handle.error()));
     return CoUninstall(handle.value(), life);
-}
-
-template <class A>
-bbt_co_async result<void> CoApp::CoRegisterActorType(ActorOptions options) {
-    if (auto ctx = _CheckCoContext(); !ctx)
-        return result<void>::err(std::move(ctx.error()));
-    static_assert(std::is_base_of_v<CoActor, A>,
-                  "CoRegisterActorType: A must derive from CoActor");
-    static_assert(!std::is_default_constructible_v<A>,
-                  "CoRegisterActorType: A constructor must accept only ConstructKey");
-    static_assert(!std::is_destructible_v<A>,
-                  "CoRegisterActorType: A destructor must be protected or private");
-    if (auto r = options.Validate(); !r)
-        return r;
-
-    std::string type = CoActorStaticName<A>::Get();
-    if (type.empty())
-        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                           "CoInstallActor: A must declare a non-empty kActorType"));
-
-    /**
-     * 在有访问权的 Registry 中实例化构造与删除，保留原有编译期约束。
-     */
-    [[maybe_unused]] constexpr auto make =
-        static_cast<A* (*)(detail::ConstructKey)>(&detail::Registry::NewManaged<A>);
-    [[maybe_unused]] constexpr auto destroy = &detail::Registry::DeleteManaged<A>;
-    using ActorBase = decltype(static_cast<CoActor*>(std::declval<A*>()));
-    static_assert(std::is_same_v<decltype(static_cast<A*>(std::declval<ActorBase>())), A*>);
-    return _RegisterActorType(typeid(A), std::move(type));
-}
-
-template <class A>
-bbt_co_async result<void> CoApp::CoInstallActor(ActorOptions options) {
-    return CoRegisterActorType<A>(std::move(options));
-}
-
-template <class A>
-bbt_co_async result<void> CoApp::CoUninstallActor(const LifecycleOptions& life) {
-    if (auto ctx = _CheckCoContext(); !ctx)
-        return result<void>::err(std::move(ctx.error()));
-    static_assert(std::is_base_of_v<CoActor, A>,
-                  "CoUninstallActor: A must derive from CoActor");
-    std::string type = CoActorStaticName<A>::Get();
-    if (type.empty())
-        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                           "CoUninstallActor: A must declare kActorType"));
-    return _UninstallActorTypeImpl(type, life);
 }
 
 template <class C>

@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -72,6 +73,7 @@ protected:
 
 template <int Reply> class ProbeService final : public fw::CoService<HotDependency> {
 public:
+    static inline std::optional<fw::ServiceCaller> hot_caller;
     static constexpr std::string_view kServiceName = Reply == 17 ? "probe.first" : "probe.second";
     explicit ProbeService(fw::detail::ConstructKey key) : fw::CoService<HotDependency>(key) {}
     fw::CoRpcResp Ping(fw::CoRpcReq) { return fw::CoRpcResp::From(std::int32_t{Reply}); }
@@ -94,6 +96,13 @@ public:
 
 protected:
     ~ProbeService() noexcept override = default;
+
+    fw::result<void> OnInstall() override {
+        if constexpr (Reply == 41)
+            hot_caller = this->CreateServiceCaller();
+        return fw::result<void>::ok();
+    }
+
     fw::result<void> OnStart() override {
         if constexpr (Reply == -1)
             return fw::result<void>::err(fw::MakeError(fw::ErrorCode::InternalError, "injected hot service start failure"));
@@ -101,6 +110,28 @@ protected:
     }
 
 private:
+    friend class fw::detail::Registry;
+};
+
+/**
+ * Return the execution count, so repeating a reply proves replay rather than re-execution.
+ */
+class ExistingOrderedService final : public fw::CoService<> {
+public:
+    static constexpr std::string_view kServiceName = "probe.ordered";
+
+    explicit ExistingOrderedService(fw::detail::ConstructKey key) : CoService(key) {}
+
+    fw::CoRpcResp Count(fw::CoRpcReq) { return fw::CoRpcResp::From(++m_hits); }
+
+    static constexpr auto kRpcMethods = fw::RpcMethods(
+        fw::ActorMethodAt<&ExistingOrderedService::Count, std::int32_t>("count"));
+
+protected:
+    ~ExistingOrderedService() noexcept override = default;
+
+private:
+    std::atomic<std::int32_t> m_hits{0};
     friend class fw::detail::Registry;
 };
 
@@ -131,6 +162,30 @@ bbt_co_async int RunHotServices(const std::shared_ptr<fw::CoApp>& app) {
     if (!state_is(good, fw::ObjectState::Installed) || !state_is(bad, fw::ObjectState::Installed) ||
         !state_is(dep, fw::ObjectState::Installed))
         return Fail("hot objects must remain Installed before explicit start");
+
+    fw::OrderedGrant grant;
+    grant.service = "probe.peer";
+    grant.actor_key = "7";
+    grant.producer_id = "hot-producer";
+    grant.producer_epoch = "hot-origin";
+    grant.receiver_epoch = "hot-destination";
+    auto session = fw::OrderedSession::Open(grant);
+    if (!session || !ProbeService<41>::hot_caller)
+        return Fail("create hot service caller and ordered session");
+    auto stamp = session.value()->prepare();
+    auto request = fw::CoRpcReq::From(std::int32_t{7});
+    if (!request || !stamp || stamp.value().sequence() != 1)
+        return Fail("prepare first hot-service ticket");
+    fw::CallOptions send_options;
+    send_options.deadline = std::chrono::steady_clock::now() + 2s;
+    auto pending = bbt_co_await ProbeService<41>::hot_caller->Call("probe.peer", "ping", request.value(), {}, send_options);
+    if (pending || pending.error().code != fw::ErrorCode::RuntimeUnavailable)
+        return Fail("Installed service allowed plain egress or returned the wrong error");
+    send_options.ordered = stamp.value();
+    auto pending_ordered = bbt_co_await ProbeService<41>::hot_caller->Call("probe.peer", "ping", request.value(), {}, send_options);
+    if (pending_ordered || pending_ordered.error().code != fw::ErrorCode::RuntimeUnavailable || session.value()->IsTicketSent(stamp.value()))
+        return Fail("Installed service must reject ordered egress before binding the ticket");
+
     std::puts("hot-installed");
     if (!(bbt_co_await ReadCommand('a')))
         return Fail("missing hot activation command");
@@ -150,11 +205,23 @@ bbt_co_async int RunHotServices(const std::shared_ptr<fw::CoApp>& app) {
         return Fail("missing start failure for exact hot object and generation");
     if (!(bbt_co_await app->CoStartObject(good.value())) || !state_is(good, fw::ObjectState::Running))
         return Fail("independent hot service failed to start");
+    send_options.deadline = std::chrono::steady_clock::now() + 2s;
+    auto sent = bbt_co_await ProbeService<41>::hot_caller->Call("probe.peer", "ping", request.value(), {}, send_options);
+    if (!sent || !session.value()->IsTicketSent(stamp.value()))
+        return Fail(sent ? "ticket remained unbound after successful send" : sent.error().message.c_str());
+    auto value = fw::CoRpcReq(sent.value().payload()).Parse<std::int32_t>();
+    if (!value || value.value() != 29)
+        return Fail("hot ordered call did not return the peer result");
+    std::printf("ordered-ticket-sent=%s\n", stamp.value().request_id().c_str());
     std::puts("hot-started failed-phase=start");
     if (!(bbt_co_await ReadCommand('x')) || !(bbt_co_await app->CoUninstall(bad.value())) ||
         app->FindService("probe.failed"))
         return Fail("failed hot service must be explicitly uninstallable");
     std::puts("failed-uninstalled");
+    if (!(bbt_co_await ReadCommand('z')) || !(bbt_co_await app->CoStopObject(good.value())) ||
+        !(bbt_co_await app->CoUninstall(good.value())) || app->FindService("probe.hot"))
+        return Fail("stop and uninstall only the hot service");
+    std::puts("hot-uninstalled");
     return 0;
 }
 
@@ -247,6 +314,20 @@ bbt_co_async int ProbeMain(int argc, char** argv) {
     if (!(bbt_co_await app->CoInstallService<ProbeService<17>>(service)) ||
         !(bbt_co_await app->CoInstallService<ProbeService<29>>(service)))
         return Fail("install probe services");
+    if (mode == "services") {
+        auto ordered = service;
+        ordered.SetExecution(fw::ExecutionPolicy::ActorSerial).SetMaxSerialKeys(4).SetSerialQueueCapacity(4).SetOrderedIngress({true, 4, 8, 8192});
+        if (!(bbt_co_await app->CoInstallService<ExistingOrderedService>(ordered)))
+            return Fail("install existing ordered service");
+        fw::OrderedGrant grant;
+        grant.service = "probe.ordered";
+        grant.actor_key = "7";
+        grant.producer_id = "existing-producer";
+        grant.producer_epoch = "existing-origin";
+        grant.receiver_epoch = "existing-destination";
+        if (auto allowed = app->grant_ordered_stream(std::move(grant)); !allowed)
+            return Fail(allowed.error().message.c_str());
+    }
     auto started = bbt_co_await app->CoStart();
     if (mode == "conflict") {
         if (started)

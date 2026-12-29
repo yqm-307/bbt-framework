@@ -71,7 +71,7 @@ BIN=build-deps/project-build/examples/two_service/two_service
 ```
 
 `examples.two_service`（ctest）会 spawn 两个自有进程、等 port 文件就绪、用
-`tests/rpc_v2_wire.py` 真实发起 V2 Call、读共享 journal 断言、最后按序关
+`tests/rpc_wire.py` 真实发起 V2 Call、读共享 journal 断言、最后按序关
 stdin 并核对两个进程的退出码；异常路径也回收自有进程。
 
 ## 覆盖（真实运行断言）

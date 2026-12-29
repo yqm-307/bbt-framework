@@ -7,7 +7,7 @@ schema / 服务实现接口。它由三部分构成：
 2. C++ framework 服务端：公开 `CoApp`/`CoService` + **真实 infra V2 会话**
    （`SessionFrame` + u32be + Hello/HelloAck；不用测试缝/Binder 伪造结果）；
 3. Python **标准库**客户端：手写 proto3 业务编解码 + 复用
-   `tests/rpc_v2_wire.py`（唯一 V2 会话 codec），零依赖（无
+   `tests/rpc_wire.py`（唯一 V2 会话 codec），零依赖（无
    `google.protobuf` runtime）。
 
 > `auth_state=unauthenticated_loopback`：本路径只证明业务/传输行为，**不证明

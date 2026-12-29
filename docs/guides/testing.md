@@ -26,6 +26,7 @@
 - `framework.component_resource` 保留不依赖后端的 Redis 组件寿命用例。若 `/usr/bin/redis-server` 可执行，同一入口还会启动独占的本地 Redis，验证两服务经独立借用读写同一客户端，以及卸载 Redis 后同一 App 仍能接纳新的 V2 RPC 连接。缺少该二进制时，日志明确标记真实 Redis 部分未执行；组件寿命用例通过不代表 AC4 通过。
 - `framework.mongo_resource` 仅在 `bbt::infra_mongo` 目标存在时注册。它等待真实驱动向进程内静默 TCP 对端发起握手，并观测实际在途操作，再验证短期限封口、未回收和续等原实例。此测试不需要 `mongod`，不替代真实 Mongo 命令往返。使用非系统 Mongo 驱动前缀时，须确保动态加载器能找到所配置的 C/C++ 驱动库（包括 C++ 驱动的间接依赖）。
 - `framework.shutdown` 的真实排空和 `examples.*` 的跨进程协作标为 `integration`，由 full 或命中的 focused 选择。
+- `tests/rpc_wire.py` 是跨语言 RPC 测试和示例共用的编解码模块。运行 `python3 tests/rpc_wire.py` 可独立自检；端到端互通由 `framework.rpc_xlang` 和相应示例验证。
 - `live` 条件注册：`framework.resource_live_{redis,mongo,combined}` 仅在 `bbt::infra_redis_net` /
   `bbt::infra_mongo` 目标在场时注册；`BBT_REQUIRE_RESOURCE_LIVE_TESTS=ON` 时缺模块即 configure 失败。
   环境缺后端时进程以 77 退出配合 `SKIP_RETURN_CODE` 标 Skipped，不伪装通过。
@@ -84,7 +85,7 @@ live 这类主动 SKIP 在选集阶段（`-LE live`）就排除，不靠事后�
 
 普通 CI 收敛为 smoke 后，以下高风险行为的 smoke/focused 覆盖不下降：
 公共 API 面（`framework.rpc_surface`/`rpc_codec`）、生命周期与关闭门
-（`framework.coapp_lifecycle`/`close_gate`）、并发与邮箱语义
+（`framework.coapp_lifecycle`/`close_gate`）、按键串行的并发、容量与关闭
 （`framework.actor_mailbox`）、真实 loopback 接线（`framework.inbound_http`/
 `ordered_ingress_rpc`/`rpc_xlang`/`rpc_matrix`）、资源装配与关闭收束
 （`framework.resource_lifecycle`）。`framework.shutdown` 的长时排空语义

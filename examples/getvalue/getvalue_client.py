@@ -4,7 +4,7 @@
 不依赖 google.protobuf：按 proto3 wire format 手写业务 .proto
 (examples/getvalue/proto/bbt/example/v1/get_value.proto) 的业务 payload
 编解码，会话/分帧/握手/错误信封一律复用唯一 V2 codec
-(tests/rpc_v2_wire.py)——不复制第二套 wire 实现。
+(tests/rpc_wire.py)——不复制第二套 wire 实现。
 
 真实 V2 会话：TCP + u32be 分帧 + Hello/HelloAck 握手 + SessionFrame
 profile 2，直接向 C++ getvalue_server 发起 Call。手写业务编解码本身即
@@ -28,7 +28,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _TESTS_DIR = os.path.normpath(os.path.join(_HERE, "..", "..", "tests"))
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
-import rpc_v2_wire as v2  # noqa: E402
+import rpc_wire as v2  # noqa: E402
 
 # 与 proto package bbt.example.v1 一致（唯一真源 = .proto 的 descriptor full_name）。
 SERVICE = "bbt.example.v1.GetValueService"

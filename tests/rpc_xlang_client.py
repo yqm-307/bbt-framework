@@ -2,7 +2,7 @@
 """V2 SessionFrame wire profile 的 Python 客户端（零依赖）。
 
 不依赖 google.protobuf：编解码、u32be 分帧与 Hello/HelloAck 握手全部来自
-同目录 tests/rpc_v2_wire.py（唯一手写 codec，跨语言测试与示例共用）。
+同目录 tests/rpc_wire.py（唯一手写 codec，跨语言测试与示例共用）。
 客户端向 C++ rpc_xlang_server 发起真实 TCP loopback 调用——双方只在字节流
 层面共享同一 schema，手写 wire 本身就是互通证据。
 
@@ -28,7 +28,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import rpc_v2_wire as wire  # noqa: E402
+import rpc_wire as wire  # noqa: E402
 
 SERVER_IDENTITY = "cpp-xlang-server"
 CLIENT_IDENTITY = "py-xlang-client"

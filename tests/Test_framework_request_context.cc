@@ -244,6 +244,13 @@ ProbeApp InstallProbeApp(fw::RpcSendAppFn send) {
     ProbeApp out;
     fw::AppOptions opts;
     opts.SetAppLimits({64, 64, 64, 64})
+        .SetNetworkLimits(bbt::infra::NetworkLimits{
+            64,
+            64,
+            8192,
+            65536,
+            std::chrono::milliseconds{30000}})
+        .SetLocalIdentity(std::string{"egress-probe-test"})
         .AddRoute(std::string{kEchoTarget}, "127.0.0.1:9");
     out.app = fw::MakeCoAppForTest(
         std::move(opts),
@@ -253,6 +260,9 @@ ProbeApp InstallProbeApp(fw::RpcSendAppFn send) {
     auto installed = bbt_co_await out.app->CoInstallService<EgressProbeSvc>(
         fw::ServiceOptions{}.SetMaxInflight(4));
     if (!installed)
+        return out;
+    auto started = bbt_co_await out.app->CoStart();
+    if (!started)
         return out;
     out.svc = ManagedService<EgressProbeSvc>(*out.app, out.owner);
     return out;

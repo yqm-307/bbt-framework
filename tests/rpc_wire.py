@@ -844,7 +844,7 @@ def error_of(frame):
 
 
 def _selfcheck():
-    """零依赖自检：python3 rpc_v2_wire.py 直接运行，断言关键 wire 事实。
+    """零依赖自检：python3 rpc_wire.py 直接运行，断言关键 wire 事实。
 
     负 int32 backend_code 是跨语言必须一致的编码面——proto3 int32 的负值
     以 64 位 two's-complement varint 上线（与 C++ 一致的字节级真源）。
@@ -866,7 +866,7 @@ def _selfcheck():
         raise AssertionError("out-of-range int32 not rejected")
     except WireError:
         pass
-    print("rpc_v2_wire selfcheck ok")
+    print("rpc_wire selfcheck ok")
 
 
 if __name__ == "__main__":

@@ -19,9 +19,19 @@ ProtoMethod(const char* name) {
     return detail::ProtoMethodDecl<Ptr, Req, Resp>{name};
 }
 
+template <auto Ptr>
+constexpr detail::RoleMethodDecl<Ptr> RoleMethod(const char* role, const char* method_name) {
+    return {role, method_name};
+}
+
+template <auto Ptr, class Req, class Resp>
+constexpr detail::RoleMethodDecl<Ptr, Req, Resp> RoleProtoMethod(const char* role, const char* method_name) {
+    return {role, method_name};
+}
+
 template <class... D>
 constexpr detail::MethodList<D...> RpcMethods(D... decls) {
     return detail::MethodList<D...>{std::tuple<D...>(decls...)};
 }
 
-} // namespace bbt::framework
+}

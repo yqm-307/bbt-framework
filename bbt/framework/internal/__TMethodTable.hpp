@@ -26,6 +26,12 @@ struct rpc_traits<CoRpcResp (Service::*)(const CoRpcReq&)> {
     static constexpr bool kCoRpc = true;
 };
 
+template <class T>
+struct rpc_traits<CoRpcResp (T::*)(CoRpcReq) const> : rpc_traits<CoRpcResp (T::*)(CoRpcReq)> {};
+
+template <class T>
+struct rpc_traits<CoRpcResp (T::*)(const CoRpcReq&) const> : rpc_traits<CoRpcResp (T::*)(const CoRpcReq&)> {};
+
 namespace detail {
 
 /**
@@ -88,6 +94,43 @@ RpcMethod::Invoker MakeCoRpcInvoker(MemberPtr handler) {
     };
 }
 
+template <auto Ptr>
+RpcMethod::Invoker MakeComponentCoRpcInvoker(std::string role) {
+    using Comp = typename rpc_traits<decltype(Ptr)>::service_type;
+    static_assert(std::is_base_of_v<CoComponent, Comp>, "RoleMethod: handler must belong to a CoComponent");
+    return [role = std::move(role)](CoServiceBase& service, const std::vector<std::uint8_t>& payload)
+               -> result<std::vector<std::uint8_t>> {
+        using Reply = result<std::vector<std::uint8_t>>;
+        try {
+            auto lease = BorrowBoundComponent(service.Handle(), typeid(Comp), role);
+            if (!lease)
+                return Reply::err(std::move(lease.error()));
+            auto borrow = MakeComponentBorrow<Comp>(std::move(lease.value().first),
+                                                    static_cast<Comp*>(lease.value().second));
+            if (!borrow)
+                return Reply::err(std::move(borrow.error()));
+            auto response = (borrow.value().Get().*Ptr)(CoRpcReq{payload});
+            if (!response.ok())
+                return Reply::err(response.error());
+            return Reply::ok(response.payload());
+        } catch (...) {
+            return Reply::err(MakeError(ErrorCode::InternalError, "component rpc handler threw"));
+        }
+    };
+}
+
+template <auto Ptr, class Req = void, class Resp = void>
+RpcMethod MakeRoleMethod(std::string_view role, std::string name) {
+    using Comp = typename rpc_traits<decltype(Ptr)>::service_type;
+    std::string_view request_schema = kCoRpcPositionalSchema;
+    std::string_view response_schema = kCoRpcPositionalSchema;
+    if constexpr (!std::is_void_v<Req>) {
+        request_schema = Req::descriptor()->full_name();
+        response_schema = Resp::descriptor()->full_name();
+    }
+    return {std::move(name), std::string(request_schema), std::string(response_schema), MakeComponentCoRpcInvoker<Ptr>(std::string(role)), {}, std::string(role), &typeid(Comp)};
+}
+
 template <class Key, std::size_t Index>
 RpcMethod::KeyExtractor MakePositionalKeyExtractor() {
     return [](const std::vector<std::uint8_t>& payload)
@@ -112,8 +155,7 @@ template <class MemberPtr>
 RpcMethod MakeRpcMethod(const char* name, MemberPtr handler,
                         std::string_view request_schema, std::string_view response_schema,
                         RpcMethod::KeyExtractor extract_key = {}) {
-    return {name, std::string(request_schema), std::string(response_schema),
-            MakeCoRpcInvoker(handler), std::move(extract_key)};
+    return {name, std::string(request_schema), std::string(response_schema), MakeCoRpcInvoker(handler), std::move(extract_key), {}, nullptr};
 }
 
 template <auto Ptr>
@@ -140,7 +182,12 @@ RpcMethod BuildMethod(const ProtoMethodDecl<Ptr, Req, Resp>& decl) {
     return MakeRpcMethod(decl.name, Ptr, request_schema, response_schema);
 }
 
-} // namespace detail
+template <auto Ptr, class Req, class Resp>
+RpcMethod BuildMethod(const RoleMethodDecl<Ptr, Req, Resp>& decl) {
+    return MakeRoleMethod<Ptr, Req, Resp>(decl.role ? decl.role : "", decl.name ? decl.name : "");
+}
+
+}
 
 /**
  * 声明清单 → 方法表；重名/空名在构建期抛 std::invalid_argument。
@@ -164,4 +211,4 @@ RpcMethodTable BuildMethodTable() {
         return RpcMethodTable{};
 }
 
-} // namespace bbt::framework
+}

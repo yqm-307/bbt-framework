@@ -39,7 +39,7 @@ namespace bbt::framework {
 namespace {
 
 std::mutex g_entity_stats_mtx;
-EntityLifecycleStats g_entity_stats[4];
+EntityLifecycleStats g_entity_stats[3];
 
 EntityLifecycleStats* EntityStatsBucket(ObjectKind kind) noexcept {
     switch (kind) {
@@ -49,8 +49,6 @@ EntityLifecycleStats* EntityStatsBucket(ObjectKind kind) noexcept {
         return &g_entity_stats[1];
     case ObjectKind::Component:
         return &g_entity_stats[2];
-    case ObjectKind::Actor:
-        return &g_entity_stats[3];
     }
     return nullptr;
 }
@@ -206,6 +204,7 @@ CoApp::CoApp(AppOptions options, std::string name, std::shared_ptr<detail::HostG
     m_runtime->default_egress = std::make_shared<RpcEgress>(m_default_host);
     m_runtime->rpc_policy = m_options.RpcPolicyPtr();
     m_runtime->dynamic_routes = m_options.DynamicRoutes();
+    m_runtime->local_identity = m_options.LocalIdentity();
     for (const auto& r : m_options.StaticRoutes())
         /**
          * 重复名保先见，CoStart 校验拒绝
@@ -237,6 +236,7 @@ CoApp::CoApp(AppOptions options, struct CoAppSeam seam)
     m_runtime->seam_send = std::move(seam.rpc_send);
     m_runtime->rpc_policy = m_options.RpcPolicyPtr();
     m_runtime->dynamic_routes = m_options.DynamicRoutes();
+    m_runtime->local_identity = m_options.LocalIdentity();
     for (const auto& r : m_options.StaticRoutes())
         m_runtime->routes.emplace(r.service_name, r.address);
 }
@@ -318,15 +318,6 @@ result<ObjectHandle> CoApp::FindObject(const ObjectId& id) const {
     if (!entry)
         return result<ObjectHandle>::err(MakeError(ErrorCode::NotFound, "object ID is stale or not in this App: " + id));
     return result<ObjectHandle>::ok(m_registry->MakeHandleLocked(*entry));
-}
-
-result<ObjectHandle> CoApp::FindActor(const ActorId& id) const {
-    std::unique_lock<std::mutex> lk(m_registry->Mutex());
-    auto* e = m_registry->FindActorLocked(id.first, id.second);
-    if (!e)
-        return result<ObjectHandle>::err(MakeError(ErrorCode::NotFound,
-                                                   "FindActor: not found"));
-    return result<ObjectHandle>::ok(m_registry->MakeHandleLocked(*e));
 }
 
 result<ObjectHandle> CoApp::_FindComponentImpl(
@@ -670,8 +661,11 @@ result<ObjectKind> CoApp::_BeginObjectTransition(const ObjectHandle& handle, Obj
     const auto expected = start ? ObjectState::Installed : pause ? ObjectState::Running
                                                                  : ObjectState::Paused;
     const bool retry = start && entry->state == ObjectState::Failed && entry->last_error && entry->last_error->phase == "start";
-    if (entry->gate_closed || (entry->state != expected && !retry))
+    const bool restart = start && kind == ObjectKind::Service && entry->state == ObjectState::Stopped;
+    if (!restart && (entry->gate_closed || (entry->state != expected && !retry)))
         return result<ObjectKind>::err(MakeError(ErrorCode::Closed, std::string(phase) + ": invalid instance state: " + handle.Id()));
+    if (retry && m_registry->HookInFlightLocked(*entry))
+        return result<ObjectKind>::err(MakeError(ErrorCode::Overloaded, "start: previous hook has not exited"));
     if (!m_registry->BeginOpLocked(*entry))
         return result<ObjectKind>::err(MakeError(ErrorCode::Overloaded, "instance operation in progress: " + handle.Id()));
     acquired = true;
@@ -683,6 +677,15 @@ result<ObjectKind> CoApp::_BeginObjectTransition(const ObjectHandle& handle, Obj
         }
     }
     if (start || pause) {
+        if (start && kind == ObjectKind::Service) {
+            if (restart) {
+                entry->gate_closed = false;
+                entry->stop_hook_done = false;
+                entry->stop_signal.reset();
+            }
+            ++entry->dispatch_epoch;
+            static_cast<CoServiceBase*>(entry->object.get())->_BindNetwork(m_runtime);
+        }
         auto events = m_registry->SetStateLocked(*entry, start ? ObjectState::Starting : ObjectState::Pausing);
         lk.unlock();
         m_registry->DispatchEvents(std::move(events));
@@ -693,14 +696,17 @@ result<ObjectKind> CoApp::_BeginObjectTransition(const ObjectHandle& handle, Obj
 result<void> CoApp::_FinishObjectTransition(const ObjectHandle& handle, ObjectTransition transition,
                                             const char* phase, ObjectKind kind, result<void> outcome) {
     const auto& id = handle.Id();
-    if (outcome && transition == ObjectTransition::Start && kind == ObjectKind::Service && m_network_published) {
-        std::shared_ptr<InboundDispatcher> dispatcher;
-        {
-            std::lock_guard lock(m_runtime->mtx);
-            dispatcher = m_runtime->dispatcher;
+    if (transition == ObjectTransition::Start && kind == ObjectKind::Service) {
+        if (outcome) {
+            std::lock_guard lock(m_net_mtx);
+            if (auto dispatcher = m_runtime->GetDispatcher())
+                outcome = _PublishService(id, *dispatcher);
         }
-        if (dispatcher)
-            outcome = _PublishService(id, *dispatcher);
+        if (!outcome) {
+            std::lock_guard lock(m_registry->Mutex());
+            auto* entry = m_registry->FindEntryLocked(id);
+            static_cast<CoServiceBase*>(entry->object.get())->_BindNetwork({});
+        }
     }
     if (!outcome) {
         _RecordLifecycleFailure(id, handle.Generation(), phase, phase, outcome.error());
@@ -789,13 +795,7 @@ bbt_co_async result<void> CoApp::CoStart(const LifecycleOptions& life) {
     const auto deadline = m_registry->ResolveDeadline(life);
     StartProgress startup;
 
-    /**
-     * 组件启动前拒绝非法监听、限额、身份或静态路由，
-     * 记一条 LifecycleFailure 供公开观测口读取，组件 OnStart 一律不执行。
-     * 网络相位（分发表发布/宿主 Create/Start）仍在服务启动之后。
-     */
-    if (m_network_host != nullptr &&
-        (m_default_host == nullptr || m_options.ListenUri().has_value())) {
+    if (m_network_host != nullptr && _NeedsNetwork()) {
         if (auto r = _ValidateNetworkConfig(); !r) {
             _RecordLifecycleFailure(m_self.Id(), 0, "start", "validate", r.error());
             _RollbackStart(startup.started, deadline);
@@ -804,18 +804,20 @@ bbt_co_async result<void> CoApp::CoStart(const LifecycleOptions& life) {
     }
 
     m_state.store(AppState::Starting);
-    if (auto activation = _TransitionBatch(deadline, ObjectTransition::Start, &startup); !activation) {
+    auto activation = _TransitionBatch(deadline, ObjectTransition::Start, &startup);
+    if (auto r = _PublishDispatch(); !r) {
+        _RollbackStart(startup.started, deadline);
+        return r;
+    }
+    if (!activation) {
         m_state.store(AppState::Running);
         return activation;
     }
 
     /**
-     * 网络相位：配置校验 → 分发表发布 → 宿主 Create/Start（开始接纳）。
-     * 资源/服务就绪后再接纳（装配顺序约束）。任一步失败同样按启动失败
-     * 回退（宿主 Close + 已启动对象按当前依赖收口）。
+     * 分发表与网络相位分离；无监听也能调用已就绪的实例。
      */
-    if (m_network_host != nullptr &&
-        (m_default_host == nullptr || m_options.ListenUri().has_value() || m_network_needed.load())) {
+    if (m_network_host != nullptr && _NeedsNetwork()) {
         if (auto r = _ValidateNetworkConfig(); !r) {
             _RollbackStart(startup.started, deadline);
             return r;
@@ -972,15 +974,10 @@ result<void> CoApp::_StopImpl(const LifecycleOptions& life) {
                 m_state.store(AppState::StopIncomplete);
                 return result<void>::ok();
             }
-
-            /**
-             * 排空已证实：撤销接纳（Publish/Release 配对），此后业务对象
-             * 收口不再有新入站在途。
-             */
-            m_runtime->Release();
         }
     }
 
+    m_runtime->Release();
     _StopAll(deadline);
     network_closed = network_closed || (bbt_co_await _CloseNetwork(deadline, reason));
     const bool incomplete = !network_closed || !m_registry->PendingCleanup().empty();
@@ -1104,11 +1101,9 @@ void CoApp::_RollbackStart(const std::vector<ObjectId>& started,
             std::lock_guard<std::mutex> lk(m_registry->Mutex());
             m_state.store(AppState::Stopping);
         }
+        m_runtime->Release();
         const bool network_closed = bbt_co_await _CloseNetwork(deadline, MakeError(ErrorCode::Closed, "framework start rolled back"));
-        if (m_network_published) {
-            m_runtime->Release();
-            m_network_published = false;
-        }
+        m_network_published = false;
         if (started.empty()) {
             m_state.store(network_closed ? AppState::Stopped : AppState::StopIncomplete);
             return;
@@ -1173,11 +1168,10 @@ void CoApp::_RollbackStart(const std::vector<ObjectId>& started,
  */
 void CoApp::_StopAll(bbt::co::Deadline deadline) {
     detail::Registry::ComponentDependencies deps;
-    std::vector<ObjectId> svcs, actors, scoped, app_scope;
+    std::vector<ObjectId> svcs, scoped, app_scope;
     {
         std::lock_guard<std::mutex> lk(m_registry->Mutex());
         svcs = m_registry->ListIdsByKindLocked(ObjectKind::Service);
-        actors = m_registry->ListIdsByKindLocked(ObjectKind::Actor);
         deps = m_registry->ComponentDependenciesLocked();
         const auto order = m_registry->ComponentStartOrderLocked(deps);
         for (auto it = order.rbegin(); it != order.rend(); ++it) {
@@ -1197,8 +1191,6 @@ void CoApp::_StopAll(bbt::co::Deadline deadline) {
         if (_DestroyService(id, deadline))
             services_to_finish.push_back(&id);
     }
-    for (const auto& id : actors)
-        _DestroyActor(id, deadline);
     ComponentClosePass pass(deps);
     (void)pass.Run(scoped, [&](const ObjectId& id) {
         if (!ServiceOwnerReady(*m_registry, id, services_to_finish))
@@ -1306,8 +1298,6 @@ void CoApp::_NotifyBindingChanged(ObjectKind kind, void* subj,
             static_cast<CoServiceBase*>(subj)->OnBindingChanged(be);
         else if (kind == ObjectKind::Component)
             static_cast<CoComponent*>(subj)->OnBindingChanged(be);
-        else if (kind == ObjectKind::Actor)
-            static_cast<CoActor*>(subj)->OnBindingChanged(be);
     } catch (...) {
         LifecycleFailure f;
         f.object_id = be.subject_id;
@@ -1367,28 +1357,34 @@ result<void> CoApp::_DestroyService(const ObjectId& id,
         if (acquired)
             ReleaseInterruptedClose(*m_registry, id, incomplete);
     });
-    std::string service_name;
     bool uninstall_hook_done;
     {
+        std::unique_lock publication_lock(m_net_mtx);
         std::unique_lock<std::mutex> lk(m_registry->Mutex());
         auto r = m_registry->BeginDestroyLocked(id);
         if (!r)
             return result<void>::err(std::move(r.error()));
         acquired = true;
         auto* e = r.value();
-        service_name = e->name;
+        const auto service_address = e->service_address;
         uninstall_hook_done = e->uninstall_hook_done;
         e->destroy_phase = operation;
         m_registry->RetireSubjectBindingsLocked(id);
         m_registry->RevokeObserversOfLocked(id);
         auto ev = m_registry->SetStateLocked(*e, uninstall ? ObjectState::Uninstalling : ObjectState::Stopping);
         lk.unlock();
-        m_runtime->RemoveDispatch(service_name);
+        m_runtime->RemoveDispatch(service_address);
+        publication_lock.unlock();
         m_registry->DispatchEvents(std::move(ev));
     }
 
     if (auto r = _DrainObject(id, deadline, operation, incomplete); !r)
         return r;
+    {
+        std::lock_guard lock(m_registry->Mutex());
+        auto* entry = m_registry->FindEntryLocked(id);
+        static_cast<CoServiceBase*>(entry->object.get())->_BindNetwork({});
+    }
     if (auto r = _EnsureHookSettled(id, &CoServiceBase::OnStop, operation, deadline, abort); !r)
         return r;
     if (!retain && !uninstall_hook_done) {
@@ -1405,7 +1401,6 @@ result<void> CoApp::_DestroyService(const ObjectId& id,
 
 result<void> CoApp::_FinishService(const ObjectId& id, const char* operation,
                                    ObjectState incomplete_state) {
-    std::string service_name;
     {
         std::unique_lock<std::mutex> lk(m_registry->Mutex());
         for (const auto& component : m_registry->ListIdsByKindLocked(ObjectKind::Component)) {
@@ -1417,35 +1412,13 @@ result<void> CoApp::_FinishService(const ObjectId& id, const char* operation,
                 return result<void>::err(std::move(err));
             }
         }
-        service_name = m_registry->FindEntryLocked(id)->name;
     }
     {
         std::lock_guard<std::mutex> lk(m_net_mtx);
-        m_service_descriptions.erase(service_name);
+        m_service_descriptions.erase(id);
     }
     _FinishObject(id);
     return result<void>::ok();
-}
-
-void CoApp::_DestroyActor(const ObjectId& id, bbt::co::Deadline deadline) {
-    {
-        std::lock_guard<std::mutex> lk(m_registry->Mutex());
-        auto* entry = m_registry->FindEntryLocked(id);
-        if (!entry || !m_registry->BeginOpLocked(*entry))
-            return;
-        entry->gate_closed = true;
-        m_registry->RetireSubjectBindingsLocked(id);
-    }
-    if (auto r = m_registry->DrainSubjectBorrows(id, deadline); !r) {
-        _AbortDestroy(id, "destroy", "borrow_drain", r.error(), ObjectState::StopIncomplete);
-        return;
-    }
-    if (auto r = WaitHooksSettledCo(m_registry, id, deadline); !r) {
-        _AbortDestroy(id, "destroy", "hook_in_flight", r.error(), ObjectState::StopIncomplete);
-        return;
-    }
-    _RunActorDestroy(id);
-    _FinishObject(id);
 }
 
 result<void> CoApp::_DestroyComponent(const ObjectId& id,
@@ -1669,58 +1642,6 @@ void CoApp::_RunVoidHook(
     }
 }
 
-void CoApp::_RunActorDestroy(const ObjectId& id) noexcept {
-    CoActor* a = nullptr;
-    std::shared_ptr<void> owner;
-    {
-        std::unique_lock<std::mutex> lk(m_registry->Mutex());
-        auto* e = m_registry->FindEntryLocked(id);
-        if (!e)
-            return;
-        a = static_cast<CoActor*>(e->object.get());
-        owner = e->object;
-    }
-    /**
-     * Actor type 登记条目无实例：无 OnDestroy 可跑，
-     */
-    if (!a)
-        return;
-    /**
-                       * 条目收口由 _DestroyActor 完成。
-                       */
-    try {
-        a->OnDestroy();
-    } catch (...) {
-        LifecycleFailure f;
-        f.object_id = id;
-        f.operation = "destroy";
-        f.phase = "destroy";
-        f.code = ErrorCode::InternalError;
-        f.at = std::chrono::system_clock::now();
-        f.message = "OnDestroy threw";
-        std::unique_lock<std::mutex> lk(m_registry->Mutex());
-        m_registry->RecordFailure(std::move(f));
-    }
-}
-
-result<void> CoApp::_RunActorCreate(const ObjectId& id) {
-    CoActor* a = nullptr;
-    std::shared_ptr<void> owner;
-    {
-        std::unique_lock<std::mutex> lk(m_registry->Mutex());
-        auto* e = m_registry->FindEntryLocked(id);
-        if (!e)
-            return result<void>::err(MakeError(ErrorCode::NotFound,
-                                               "OnCreate: actor entry gone"));
-        a = static_cast<CoActor*>(e->object.get());
-        owner = e->object;
-    }
-    if (!a)
-        return result<void>::err(MakeError(ErrorCode::NotFound,
-                                           "OnCreate: actor type has no instance"));
-    return RunHookCaught([&] { return a->OnCreate(); });
-}
-
 result<void> CoApp::_ValidateOwnerLocked(const ComponentOptions& placement,
                                          ObjectId* out_owner_id) const {
     out_owner_id->clear();
@@ -1731,21 +1652,21 @@ result<void> CoApp::_ValidateOwnerLocked(const ComponentOptions& placement,
                                                "ComponentOptions: App scope does not allow an explicit owner"));
         return result<void>::ok();
     }
+    if (scope != ComponentScope::Service)
+        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
+                                           "ComponentOptions: unknown scope"));
     if (!placement.Owner().has_value())
         return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                           "ComponentOptions: Service/Actor scope requires an explicit owner"));
+                                           "ComponentOptions: Service scope requires an explicit owner"));
 
     const ObjectHandle& owner = placement.Owner().value();
     auto resolved = m_registry->ResolveHandleLocked(owner);
     if (!resolved)
         return result<void>::err(std::move(resolved.error()));
     const auto* e = resolved.value();
-    if (scope == ComponentScope::Service && e->kind != ObjectKind::Service)
+    if (e->kind != ObjectKind::Service)
         return result<void>::err(MakeError(ErrorCode::InvalidArgument,
                                            "ComponentOptions: Service scope owner must be a Service"));
-    if (scope == ComponentScope::Actor && e->kind != ObjectKind::Actor)
-        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                           "ComponentOptions: Actor scope owner must be an Actor"));
     *out_owner_id = owner.Id();
     return result<void>::ok();
 }
@@ -1946,6 +1867,8 @@ result<ObjectHandle> CoApp::_InstallServiceImpl(
     if (auto r = ValidateActorKeying(*table, options.Execution()); !r)
         return Installed::err(std::move(r.error()));
 
+    if (options.ServiceAddress().empty())
+        options.SetServiceAddress(service_name);
     std::shared_ptr<std::atomic<bool>> armed;
     std::shared_ptr<CoServiceBase> obj;
     try {
@@ -1975,11 +1898,26 @@ result<ObjectHandle> CoApp::_InstallServiceImpl(
         }
     });
     {
+        std::unique_lock publication_lock(m_net_mtx);
         std::unique_lock<std::mutex> lk(m_registry->Mutex());
         if (IsStopState(m_state.load()))
             return Installed::err(MakeError(ErrorCode::Closed, "InstallService: app is stopping or stopped"));
         if (m_registry->FindServiceLocked(service_name))
             return Installed::err(MakeError(ErrorCode::InvalidArgument, "InstallService: duplicate service '" + service_name + "'"));
+        for (const auto& existing : m_service_descriptions)
+            if (existing.second->options.ServiceAddress() == service_options.ServiceAddress())
+                return Installed::err(MakeError(ErrorCode::InvalidArgument, "InstallService: duplicate service address '" + service_options.ServiceAddress() + "'"));
+        for (const auto& method : description->table->methods()) {
+            if (!method.component_type)
+                continue;
+            const auto& deps = type.info.dependencies;
+            const auto dep = std::find_if(deps.begin(), deps.end(), [&](const auto& d) { return d.role == method.role; });
+            if (auto r = _ValidateRoleTypeLocked(*obj, dep == deps.end() ? nullptr : &*dep, method.role, *method.component_type); !r)
+                return Installed::err(std::move(r.error()));
+            for (const auto& binding : service_options.ComponentBindings())
+                if (binding.role == method.role && *binding.component_type != *method.component_type)
+                    return Installed::err(MakeError(ErrorCode::InvalidArgument, "InstallService: component binding has the wrong type for RPC role '" + method.role + "'"));
+        }
         auto r = m_registry->CreateEntryLocked(
             ObjectKind::Service, type.info.type_key.empty() ? type.cpp_type->name() : type.info.type_key, service_name,
             ComponentScope::App, {}, *type.cpp_type, obj);
@@ -1988,11 +1926,14 @@ result<ObjectHandle> CoApp::_InstallServiceImpl(
         CommitEntity(ObjectKind::Service, *armed);
         auto* e = r.value();
         id = e->id;
+        e->service_address = service_options.ServiceAddress();
         m_registry->BeginOpLocked(*e);
+        m_service_descriptions.emplace(id, description);
         svc_handle = m_registry->MakeHandleLocked(*e);
         obj->_Bind(svc_handle);
         auto ev = m_registry->SetStateLocked(*e, ObjectState::Installing);
         lk.unlock();
+        publication_lock.unlock();
         m_registry->DispatchEvents(std::move(ev));
     }
 
@@ -2014,14 +1955,6 @@ result<ObjectHandle> CoApp::_InstallServiceImpl(
         return Installed::err(std::move(r.error()));
     }
 
-    /**
-     * 描述与出站均装配完成后才发布 Installed；启动只开放本实例的入站。
-     */
-    obj->_BindNetwork(_MakeEgress());
-    {
-        std::lock_guard lk(m_net_mtx);
-        m_service_descriptions.emplace(service_name, std::move(description));
-    }
     m_registry->SetStateAndDispatch(id, ObjectState::Installed);
     return Installed::ok(std::move(svc_handle));
 }
@@ -2110,80 +2043,6 @@ result<void> CoApp::_CloseService(const ObjectId& id, bbt::co::Deadline deadline
         _FinishStop(id);
     release.set_active(false);
     return finish_result;
-}
-
-result<void> CoApp::_RegisterActorType(const std::type_info& atype, std::string actor_type) {
-    if (m_state.load() == AppState::Stopped)
-        return result<void>::err(MakeError(ErrorCode::Closed,
-                                           "InstallActor: app stopped"));
-
-    std::unique_lock<std::mutex> lk(m_registry->Mutex());
-    if (m_registry->FindByTypeNameLocked(ObjectKind::Actor, actor_type))
-        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                           "InstallActor: duplicate actor type '" + actor_type + "'"));
-
-    auto r = m_registry->CreateEntryLocked(
-        ObjectKind::Actor, actor_type, "", ComponentScope::App, {},
-        atype, std::shared_ptr<void>{});
-    if (!r)
-        return result<void>::err(std::move(r.error()));
-    auto* e = r.value();
-    auto ev = m_registry->SetStateLocked(*e, ObjectState::Installed);
-    lk.unlock();
-    m_registry->DispatchEvents(std::move(ev));
-    return result<void>::ok();
-}
-
-result<void> CoApp::_UninstallActorTypeImpl(std::string_view actor_type,
-                                            const LifecycleOptions& life) {
-    (void)life;
-    ObjectId id;
-    {
-        std::unique_lock<std::mutex> lk(m_registry->Mutex());
-        auto* e = m_registry->FindByTypeNameLocked(ObjectKind::Actor,
-                                                   actor_type);
-        if (!e)
-            return result<void>::err(MakeError(ErrorCode::NotFound,
-                                               "UninstallActor: type not registered"));
-        for (const auto& xid :
-             m_registry->ListIdsByKindLocked(ObjectKind::Actor)) {
-            if (xid == e->id)
-                continue;
-            auto* x = m_registry->FindEntryLocked(xid);
-            if (x && x->type_name == actor_type && !x->name.empty())
-                return result<void>::err(MakeError(ErrorCode::Overloaded,
-                                                   "UninstallActor: live actor instances remain"));
-        }
-        auto r = m_registry->BeginDestroyLocked(e->id);
-        if (!r)
-            return result<void>::err(std::move(r.error()));
-        id = e->id;
-        auto ev = m_registry->SetStateLocked(*e, ObjectState::Uninstalling);
-        lk.unlock();
-        m_registry->DispatchEvents(std::move(ev));
-    }
-
-    /**
-     * 类型登记条目不撤销其签发的 observer token：actor 类型收口不触及
-     * 观察簿记（实例注销由各 _DestroyActor 各自负责），只抹除登记并释放
-     * owner。
-     */
-    std::shared_ptr<void> obj;
-    detail::ObserverEvents events;
-    {
-        std::unique_lock<std::mutex> lk(m_registry->Mutex());
-        auto* e = m_registry->FindEntryLocked(id);
-        if (e) {
-            e->destroy_phase.clear();
-            m_registry->EndOpLocked(*e);
-            auto [o, ev] = m_registry->FinishDestroyLocked(*e);
-            obj = std::move(o);
-            events = std::move(ev);
-        }
-    }
-    m_registry->DispatchEvents(std::move(events));
-    obj.reset();
-    return result<void>::ok();
 }
 
 namespace {
@@ -2475,6 +2334,171 @@ bbt_co_async bool CoApp::_CloseNetwork(bbt::co::Deadline deadline, Error reason)
         handle.Id(), handle.Generation(), "stop", "wait_protocol_owners", closed.error().code,
         std::chrono::system_clock::now(), closed.error().message});
     return false;
+}
+
+result<detail::RegistryEntry*> CoApp::_ResolvePublicationServiceLocked(
+    const ObjectHandle& service) const {
+    auto resolved = m_registry->ResolveHandleLocked(service);
+    if (!resolved)
+        return result<detail::RegistryEntry*>::err(std::move(resolved.error()));
+    auto* entry = resolved.value();
+    if (entry->kind != ObjectKind::Service || !entry->object)
+        return result<detail::RegistryEntry*>::err(MakeError(
+            ErrorCode::InvalidArgument, "publish: handle must reference a Service"));
+    if (entry->gate_closed ||
+        entry->state == ObjectState::InstallFailed ||
+        entry->state == ObjectState::Stopping ||
+        entry->state == ObjectState::Stopped ||
+        entry->state == ObjectState::StopIncomplete ||
+        entry->state == ObjectState::Uninstalling ||
+        entry->state == ObjectState::UninstallIncomplete ||
+        entry->state == ObjectState::Destroyed)
+        return result<detail::RegistryEntry*>::err(MakeError(
+            ErrorCode::Closed, "publish: service is closed or stopping"));
+    return result<detail::RegistryEntry*>::ok(entry);
+}
+
+result<void> CoApp::_ValidateRoleTypeLocked(
+    const CoServiceBase& service, const DependencySpec* dep,
+    std::string_view role, const std::type_info& type) const {
+    if (role.empty())
+        return result<void>::err(MakeError(
+            ErrorCode::InvalidArgument, "publish: role name must not be empty"));
+    if (!service._AllowsComponent(type))
+        return result<void>::err(MakeError(
+            ErrorCode::InvalidArgument,
+            "publish: service does not declare component capability for role '" +
+                std::string(role) + "'"));
+    if (dep != nullptr) {
+        if (dep->cpp_type && *dep->cpp_type != type)
+            return result<void>::err(MakeError(
+                ErrorCode::InvalidArgument,
+                "publish: component type mismatch for declared role '" +
+                    std::string(role) + "'"));
+        if (!dep->type_key.empty()) {
+            const auto registered = m_registry->FindCppTypeLocked(type);
+            if (!registered || registered->info.type_key != dep->type_key)
+                return result<void>::err(MakeError(
+                    ErrorCode::InvalidArgument,
+                    "publish: component type_key mismatch for declared role '" +
+                        std::string(role) + "'"));
+        }
+    }
+    return result<void>::ok();
+}
+
+void CoApp::_ReplaceServiceMethodsLocked(
+    const detail::RegistryEntry& service,
+    std::shared_ptr<const RpcMethodTable> table) {
+    m_service_descriptions.at(service.id)->table = table;
+    if (auto dispatcher = m_runtime->GetDispatcher())
+        dispatcher->UpdateServiceMethods(service.service_address, std::move(table));
+}
+
+result<void> CoApp::_PublishComponentMethod(const ObjectHandle& service, RpcMethod method) {
+    if (auto ctx = _CheckCoContext(); !ctx)
+        return ctx;
+    if (method.name.empty())
+        return result<void>::err(MakeError(
+            ErrorCode::InvalidArgument, "PublishComponentMethod: method name must not be empty"));
+    if (method.role.empty() || !method.component_type)
+        return result<void>::err(MakeError(
+            ErrorCode::InvalidArgument, "PublishComponentMethod: role and component type are required"));
+
+    std::lock_guard<std::mutex> publication_lock(m_net_mtx);
+    std::lock_guard<std::mutex> lk(m_registry->Mutex());
+    auto resolved = _ResolvePublicationServiceLocked(service);
+    if (!resolved)
+        return result<void>::err(std::move(resolved.error()));
+    auto* entry = resolved.value();
+    auto desc_it = m_service_descriptions.find(entry->id);
+    if (desc_it == m_service_descriptions.end())
+        return result<void>::err(MakeError(
+            ErrorCode::NotFound, "PublishComponentMethod: service description not found"));
+    auto& desc = *desc_it->second;
+    if (desc.options.MaxInflight() == 0)
+        return result<void>::err(MakeError(
+            ErrorCode::InvalidArgument,
+            "PublishComponentMethod: published RPC methods require max_inflight > 0"));
+    if (desc.options.Execution() == ExecutionPolicy::ActorSerial && !method.extract_key)
+        return result<void>::err(MakeError(
+            ErrorCode::InvalidArgument,
+            "PublishComponentMethod: ActorSerial method requires key extractor: '" + method.name + "'"));
+    if (desc.table->find(method.name) != nullptr)
+        return result<void>::err(MakeError(
+            ErrorCode::InvalidArgument,
+            "PublishComponentMethod: duplicate method name '" + method.name + "'"));
+
+    const auto* dep = m_registry->FindDependencyLocked(*entry, method.role);
+    if (entry->registered_type && !dep)
+        return result<void>::err(MakeError(
+            ErrorCode::InvalidArgument,
+            "PublishComponentMethod: undeclared role '" + method.role + "'"));
+    const auto* svc = static_cast<const CoServiceBase*>(entry->object.get());
+    if (auto valid = _ValidateRoleTypeLocked(*svc, dep, method.role, *method.component_type); !valid)
+        return valid;
+    auto [bound_target, bound_edge] = m_registry->FindBindingLocked(entry->id, nullptr, method.role);
+    (void)bound_edge;
+    if (bound_target && bound_target->object_type && *bound_target->object_type != *method.component_type)
+        return result<void>::err(MakeError(
+            ErrorCode::InvalidArgument,
+            "PublishComponentMethod: bound component has wrong type for role '" + method.role + "'"));
+
+    auto next = std::make_shared<RpcMethodTable>(*desc.table);
+    next->Add(std::move(method));
+    _ReplaceServiceMethodsLocked(*entry, std::move(next));
+    return result<void>::ok();
+}
+
+result<void> CoApp::UnpublishMethod(const ObjectHandle& service, std::string_view method_name) {
+    if (auto ctx = _CheckCoContext(); !ctx)
+        return ctx;
+    if (method_name.empty())
+        return result<void>::err(MakeError(
+            ErrorCode::InvalidArgument, "UnpublishMethod: method name must not be empty"));
+
+    std::lock_guard<std::mutex> publication_lock(m_net_mtx);
+    std::lock_guard<std::mutex> lk(m_registry->Mutex());
+    auto resolved = _ResolvePublicationServiceLocked(service);
+    if (!resolved)
+        return result<void>::err(std::move(resolved.error()));
+    auto* entry = resolved.value();
+    auto desc_it = m_service_descriptions.find(entry->id);
+    if (desc_it == m_service_descriptions.end())
+        return result<void>::err(MakeError(
+            ErrorCode::NotFound, "UnpublishMethod: service description not found"));
+
+    auto next = std::make_shared<RpcMethodTable>(*desc_it->second->table);
+    if (!next->Remove(method_name))
+        return result<void>::err(MakeError(
+            ErrorCode::NotFound,
+            "UnpublishMethod: method not published: '" + std::string(method_name) + "'"));
+    _ReplaceServiceMethodsLocked(*entry, std::move(next));
+    return result<void>::ok();
+}
+
+result<std::vector<PublishedMethodInfo>> CoApp::PublishedMethods(const ObjectHandle& service) const {
+    using Snapshot = result<std::vector<PublishedMethodInfo>>;
+    std::lock_guard<std::mutex> publication_lock(m_net_mtx);
+    std::lock_guard<std::mutex> lk(m_registry->Mutex());
+    auto resolved = m_registry->ResolveHandleLocked(service);
+    if (!resolved)
+        return Snapshot::err(std::move(resolved.error()));
+    const auto* entry = resolved.value();
+    if (entry->kind != ObjectKind::Service)
+        return Snapshot::err(MakeError(
+            ErrorCode::InvalidArgument, "PublishedMethods: handle must reference a Service"));
+    auto desc_it = m_service_descriptions.find(entry->id);
+    if (desc_it == m_service_descriptions.end())
+        return Snapshot::err(MakeError(
+            ErrorCode::NotFound, "PublishedMethods: service description not found"));
+    std::vector<PublishedMethodInfo> methods;
+    const auto& current = desc_it->second->table->methods();
+    methods.reserve(current.size());
+    for (const auto& method : current)
+        methods.push_back(PublishedMethodInfo{
+            method.name, method.request_schema, method.response_schema, method.role});
+    return Snapshot::ok(std::move(methods));
 }
 
 std::shared_ptr<detail::Registry> RegistryForTest(const CoApp& app) {

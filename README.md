@@ -7,20 +7,11 @@
 
 - **公共面唯一**：业务只使用 `bbt::framework`。聚合头 `bbt/framework/Framework.hpp`，宿主头
   `bbt/framework/CoApp.hpp`。机器面头在 `bbt/framework/internal/`，业务不直接包含。
-- **已实现**：受管对象装配与卸载（`CoInstallService`、`CoInstallComponent`、`CoUninstallService`、
-  `CoUninstallComponent`）、Actor 类型登记（`CoRegisterActorType`）、声明式与运行期绑定
-  （`ServiceOptions::BindComponent`、`CoBindComponent`、`CoUnbindComponent`）、主体内的 `GetComponent`、
-  `CoObserve` 事件、`CoStart` / `CoStop`、`RequestShutdown` / `CoWaitShutdownRequest`、
-  `State` / `PendingCleanup` / `LifecycleFailures` 观察面、V2 RPC 入站（`InstallRpcAdmission`）与
-  出站（`RpcEgress`）、静态路由（`AppOptions::AddRoute`）与 `DynamicRouteTable`。
-- **未实现**：
-  - 非拥有关系边 `CoBindObject` / `CoUnbindObject` 恒返回 `UnsupportedRoute`（`bbt/framework/host/CoApp.cc`）。
-  - Actor 实例创建与销毁（`CoCreateActor` / `CoDestroyActor`）与 Actor 消息分发未接线；
-    `CoRegisterActorType` 只登记类型。服务用 `ExecutionPolicy::SerialByKey` 按 key 串行执行 RPC。
-    `CoInstallActor` 和 `ExecutionPolicy::ActorSerial` 保留兼容。
-  - `MonitorService`、`HttpComponent`、`AppInspector`、`AppSession`、`Resolver`、`CoJoin` 在源码中不存在；
-    框架契约中出现的这些名字是目标设计，不是现有 API。
-- 目标设计与当前实现的差异见 [框架契约](docs/architecture/framework-contract.md) §1 与 §12。
+- **装配与寿命**：服务与组件由 `CoApp` 管理，显式绑定依赖；运行中安装的实例用 `CoStartObject` 激活。
+  `GetComponent` 和 `Borrow` 提供受控访问，`CoObserve`、`PendingCleanup` 与 `LifecycleFailures` 提供状态和关闭证据。
+- **发布与调用**：服务使用通用逻辑地址，可以显式发布及撤销绑定角色的方法。`CallTarget::Local`、
+  `CallTarget::Remote`、`CallTarget::Route` 选择调用目标；`ServiceCaller` 可显式交给组件，沿用相同的调用边界。
+  服务可用 `ExecutionPolicy::SerialByKey` 按请求键串行执行，执行键不是服务地址。
 
 ## 最短用法
 
@@ -142,7 +133,7 @@ bash scripts/ci/run_test_profile.sh --build-dir build --profile smoke
 
 - RPC 只经 infra V2 会话（`SessionFrame` + u32be 分帧 + Hello/HelloAck），不存在 HTTP header 或旧 wire 降级路径。
 - 入站与出站装配、执行槽、关闭顺序：[网络宿主与 RPC V2 消费](docs/guides/http-host.md)；
-  RPC 映射见 [框架契约 §7.1](docs/architecture/framework-contract.md)。
+  RPC 边界见[框架契约的网络宿主与协议职责](docs/architecture/framework-contract.md#7-网络宿主与协议职责)。
 - 身份：`AppOptions::SetLocalIdentity` 必填（配置监听时），与 peer 互异。当前明文 trusted-network 下
   `peer_principal` 恒为空，示例结果带 `auth_state=unauthenticated_loopback`，不证明授权完成。
 
@@ -154,7 +145,7 @@ bash scripts/ci/run_test_profile.sh --build-dir build --profile smoke
 
 - 公共规范、角色提示词与工具从 `third-party/bbtools-pub/README.md` 进入。framework 的源码与 API 约定见[本仓开发细则](docs/conventions.md)，lint、复杂度与推送门禁的用法见[开发指南](docs/guides/development.md)。
 - 架构基调（设计真源）：[distributed-framework-baseline.md](docs/architecture/distributed-framework-baseline.md)。
-- 框架契约（目标设计 + 已实现边界）：[framework-contract.md](docs/architecture/framework-contract.md)。
+- 框架现行契约：[framework-contract.md](docs/architecture/framework-contract.md)。
 - 验收矩阵（测试设计，非实测结果）：[distributed-framework-validation-matrix.md](docs/architecture/distributed-framework-validation-matrix.md)。
 - 开发流程与本地验证：[development.md](docs/guides/development.md)。
 - 测试规范：[testing.md](docs/guides/testing.md)；CI 说明：[ci.md](docs/guides/ci.md)。

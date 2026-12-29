@@ -4,7 +4,7 @@
  * 消费 bbt::infra_rpc_net（唯一 V2 公共面）与 bbt::framework 的真实宿主
  * InfraHttpHost：同一 net::Engine 上跑 CoRpcClient owner 与 CoRpcServer，
  * 入站经 host.InstallRpcHandler 的业务入口接纳，回复经 ReplyCompletion。
- * 非 C++ 客户端（tests/rpc_xlang_client.py，共用 tests/rpc_v2_wire.py）
+ * 非 C++ 客户端（tests/rpc_xlang_client.py，共用 tests/rpc_wire.py）
  * 走真实 TCP loopback + SessionFrame（u32be 分帧 + Hello/HelloAck）。
  *
  * argv 分流：

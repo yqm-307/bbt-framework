@@ -6,7 +6,7 @@
 
 流程：spawn 服务端（stdin 管道保持）、等 port_file、跑 python 客户端、
 断言退出码与输出、关闭服务端 stdin 让其按序 teardown，最后清理临时文件。
-客户端只消费 tests/rpc_v2_wire.py 的 V2 编解码与握手；本驱动器不解析 wire。
+客户端只消费 tests/rpc_wire.py 的 V2 编解码与握手；本驱动器不解析 wire。
 """
 
 import argparse

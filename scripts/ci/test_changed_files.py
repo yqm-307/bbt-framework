@@ -196,7 +196,7 @@ class FocusedMapTests(unittest.TestCase):
             ("tests/Test_framework_public_surface_clean.cc", "public_surface_clean"),
             ("tests/test_host_runtime.py", "host_runtime"),
             ("tests/host_runtime_probe.cc", "host_runtime"),
-            ("tests/rpc_v2_wire.py", "host_runtime"),
+            ("tests/rpc_wire.py", "host_runtime"),
             ("bbt/framework/HostRuntime.hpp", "host_runtime"),
             ("bbt/framework/host/HostRuntime.cc", "host_runtime"),
             ("bbt/framework/internal/HostGate.hpp", "host_runtime"),
@@ -228,7 +228,7 @@ class FocusedMapTests(unittest.TestCase):
         resource_cases = {
             "component_resource": ("tests/Test_framework_component_resource.cc",
                                    "tests/redis_component_probe.cc", "tests/test_redis_component.py",
-                                   "tests/rpc_v2_wire.py", "bbt/framework/RedisNetResource.cc",
+                                   "tests/rpc_wire.py", "bbt/framework/RedisNetResource.cc",
                                    "bbt/framework/RedisNetResource.hpp"),
             "mongo_resource": ("tests/Test_framework_mongo_resource.cc",
                                "bbt/framework/MongoDbResource.cc", "bbt/framework/MongoDbResource.hpp"),
@@ -240,6 +240,12 @@ class FocusedMapTests(unittest.TestCase):
                     self.assertEqual(changed_files.focused_names([path]) & resource_names,
                                      {f"framework.{name}"})
         self.assertLessEqual(resource_names, changed_files.focused_names(["tests/CMakeLists.txt"]))
+
+    def test_shared_rpc_wire_selects_registered_example_drivers(self):
+        expected = {"framework.rpc_xlang", "framework.host_runtime", "framework.component_resource",
+                    "examples.getvalue.xlang", "examples.getvalue.s2s", "examples.two_service",
+                    "examples.rpc_policy", "examples.lifecycle_matrix"}
+        self.assertLessEqual(expected, changed_files.focused_names(["tests/rpc_wire.py"]))
 
     def test_regex_matches_exact_test_names(self):
         # 生成的正则必须精确锚定 ctest 名：re.fullmatch 通过、不匹配相似名。

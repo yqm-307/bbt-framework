@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import time
 
-import rpc_v2_wire as wire
+import rpc_wire as wire
 
 REDIS = Path("/usr/bin/redis-server")
 PROFILES = Path(__file__).resolve().parents[1] / "scripts/ci/run_test_profile.sh"

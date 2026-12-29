@@ -18,6 +18,16 @@ void RpcMethodTable::Add(RpcMethod m) {
     m_methods.push_back(std::move(m));
 }
 
+bool RpcMethodTable::Remove(std::string_view name) {
+    for (auto it = m_methods.begin(); it != m_methods.end(); ++it) {
+        if (it->name == name) {
+            m_methods.erase(it);
+            return true;
+        }
+    }
+    return false;
+}
+
 result<void> ValidateActorKeying(const RpcMethodTable& table,
                                  ExecutionPolicy execution) {
     if (execution != ExecutionPolicy::ActorSerial)
@@ -31,4 +41,4 @@ result<void> ValidateActorKeying(const RpcMethodTable& table,
     return result<void>::ok();
 }
 
-} // namespace bbt::framework
+}

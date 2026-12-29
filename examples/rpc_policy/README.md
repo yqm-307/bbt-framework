@@ -31,7 +31,7 @@ self-connection，框架约束进程内至多一个活跃 CoApp）：caller 进�
 `internal/`、不用 `CoAppSeam`/`MakeCoAppForTest`/发送注入。
 
 每场景独立 caller 进程（一策略），由它派生一个 callee 子进程；
-`rpc_policy_run.py` 经 `tests/rpc_v2_wire.py` 驱动并断言：
+`rpc_policy_run.py` 经 `tests/rpc_wire.py` 驱动并断言：
 
 | 场景 | 断言 |
 |---|---|

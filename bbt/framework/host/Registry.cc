@@ -65,8 +65,6 @@ const char* Registry::KindPrefix(ObjectKind kind) noexcept {
         return "app";
     case ObjectKind::Service:
         return "service";
-    case ObjectKind::Actor:
-        return "actor";
     case ObjectKind::Component:
         return "component";
     }
@@ -301,17 +299,6 @@ result<RegistryEntry*> Registry::ResolveHandleLocked(const ObjectHandle& handle)
     return result<RegistryEntry*>::ok(e);
 }
 
-RegistryEntry* Registry::FindActorLocked(const std::string& type,
-                                         const std::string& key) {
-    for (auto& e : m_entries) {
-        if (e.kind != ObjectKind::Actor)
-            continue;
-        if (e.type_name == type && e.name == key)
-            return &e;
-    }
-    return nullptr;
-}
-
 RegistryEntry* Registry::FindByTypeNameLocked(ObjectKind kind,
                                               std::string_view type_name) {
     RegistryEntry* match = nullptr;
@@ -399,17 +386,6 @@ Registry::SetStateLocked(RegistryEntry& e, ObjectState s,
     ev.revision = e.revision;
     ev.observed_at = std::chrono::system_clock::now();
     ev.error = e.last_error;
-    if (e.kind == ObjectKind::Actor) {
-        ActorInfo ai;
-        static_cast<ObjectInfo&>(ai) = ObjectInfo{
-            e.id, e.generation, e.kind, e.type_name, e.name, e.scope,
-            e.owner_id, e.state, e.last_error, ev.observed_at};
-        ai.actor_id = ActorId{e.type_name, e.name};
-        auto addr = AddressOf(e);
-        if (addr)
-            ai.mailbox = MailBox(addr.value());
-        ev.actor = std::move(ai);
-    }
 
     ObserverEvents out;
     for (const auto& [tid, rec] : m_observers) {
@@ -665,36 +641,6 @@ bool Registry::HandleValid(const ObjectHandle& h) const noexcept {
     return e != nullptr && e->generation == h.m_generation &&
            e->state != ObjectState::Destroyed &&
            e->state != ObjectState::Invalidated;
-}
-
-result<AppObjectAddress> Registry::AddressOf(const RegistryEntry& e) {
-    switch (e.kind) {
-    case ObjectKind::Service:
-        return result<AppObjectAddress>::ok(
-            AppObjectAddress::Service(e.name));
-    case ObjectKind::Actor:
-        return result<AppObjectAddress>::ok(
-            AppObjectAddress::Actor(e.type_name, e.name));
-    default:
-        return result<AppObjectAddress>::err(MakeError(
-            ErrorCode::InvalidArgument,
-            "GetMailBox: only Service and Actor objects have addresses"));
-    }
-}
-
-result<MailBox> Registry::MailBoxOf(const ObjectHandle& h) const {
-    std::lock_guard<std::mutex> lk(m_mtx);
-    const RegistryEntry* e = FindEntryLocked(h.m_id);
-    if (!e)
-        return result<MailBox>::err(MakeError(ErrorCode::NotFound,
-                                              "GetMailBox: object destroyed"));
-    if (e->generation != h.m_generation)
-        return result<MailBox>::err(MakeError(ErrorCode::InvalidArgument,
-                                              "GetMailBox: generation stale"));
-    auto addr = AddressOf(*e);
-    if (!addr)
-        return result<MailBox>::err(std::move(addr.error()));
-    return result<MailBox>::ok(MailBox(addr.value()));
 }
 
 std::pair<RegistryEntry*, Binding*> Registry::FindBindingLocked(
@@ -996,16 +942,16 @@ void Registry::_NoteExecutionSettled(const ObjectId& id, bool stop_completed,
         w->Notify();
 }
 
-bool Registry::CanDispatch(const ObjectId& id) {
+bool Registry::CanDispatch(const ObjectId& id, std::uint64_t epoch) {
     std::lock_guard lock(m_mtx);
     const auto* e = FindEntryLocked(id);
-    return e && !e->gate_closed && e->state == ObjectState::Running;
+    return e && e->dispatch_epoch == epoch && !e->gate_closed && e->state == ObjectState::Running;
 }
 
-bool Registry::AcquireDispatchLease(const ObjectId& id) {
+bool Registry::AcquireDispatchLease(const ObjectId& id, std::uint64_t epoch) {
     std::lock_guard<std::mutex> lk(m_mtx);
     auto* e = FindEntryLocked(id);
-    if (!e || e->gate_closed || e->state != ObjectState::Running) {
+    if (!e || e->dispatch_epoch != epoch || e->gate_closed || e->state != ObjectState::Running) {
         ++m_cumulative_stats.exec_leases_rejected_total;
         return false;
     }
@@ -1229,9 +1175,6 @@ RegistryStats Registry::Stats() const noexcept {
         case ObjectKind::Component:
             inventory = &stats.components;
             break;
-        case ObjectKind::Actor:
-            inventory = &stats.actors;
-            break;
         }
         if (inventory) {
             ++inventory->total;
@@ -1356,6 +1299,38 @@ result<std::pair<std::shared_ptr<void>, CoComponent*>> BorrowImpl(
     if (!edge || edge->retiring)
         return reject(ErrorCode::Closed, "Borrow: binding invalidated");
 
+    return reg->AcquireBindingBorrowLocked(*e, *edge);
+}
+
+result<std::pair<std::shared_ptr<void>, CoComponent*>> BorrowBoundComponent(
+    const ObjectHandle& subject, const std::type_info& type, std::string_view role) {
+    using BorrowResult = result<std::pair<std::shared_ptr<void>, CoComponent*>>;
+    auto reg = Registry::FromObjectHandle(subject);
+    if (!reg)
+        return BorrowResult::err(MakeError(ErrorCode::Closed, "Borrow: registry closed"));
+    std::lock_guard lock(reg->Mutex());
+    auto resolved = reg->ResolveHandleLocked(subject);
+    if (!resolved)
+        return BorrowResult::err(std::move(resolved.error()));
+    if (resolved.value()->gate_closed)
+        return BorrowResult::err(MakeError(ErrorCode::Closed, "Borrow: service gate closed"));
+    auto [target, binding] = reg->FindBindingLocked(subject.Id(), nullptr, role);
+    if (!target)
+        return BorrowResult::err(MakeError(ErrorCode::NotFound, "Borrow: component role is not bound"));
+    if (*target->object_type != type)
+        return BorrowResult::err(MakeError(ErrorCode::InvalidArgument, "Borrow: bound component has the wrong type"));
+    return reg->AcquireBindingBorrowLocked(*target, *binding);
+}
+
+result<std::pair<std::shared_ptr<void>, CoComponent*>> Registry::AcquireBindingBorrowLocked(
+    RegistryEntry& entry, Binding& binding) {
+    using BorrowResult = result<std::pair<std::shared_ptr<void>, CoComponent*>>;
+    const auto reject = [&](ErrorCode code, const char* message) {
+        ++m_cumulative_stats.borrows_rejected_total;
+        return BorrowResult::err(MakeError(code, message));
+    };
+    auto* e = &entry;
+    auto* edge = &binding;
     if (e->gate_closed)
         return reject(ErrorCode::Closed, "Borrow: component gate closed");
 
@@ -1363,7 +1338,7 @@ result<std::pair<std::shared_ptr<void>, CoComponent*>> BorrowImpl(
      * 装配窗口由 subject 状态推导：subject 正处于 Installing（OnInstall
      * 执行中）时允许借 Installed 依赖做纯内存装配。
      */
-    const RegistryEntry* subj = reg->FindEntryLocked(edge->subject_id);
+    const RegistryEntry* subj = FindEntryLocked(edge->subject_id);
     const bool installing_borrow =
         subj != nullptr && subj->state == ObjectState::Installing;
 
@@ -1394,16 +1369,16 @@ result<std::pair<std::shared_ptr<void>, CoComponent*>> BorrowImpl(
     lease->owner = e->object;
     lease->component_id = e->id;
     lease->subject_id = edge->subject_id;
-    lease->binding_generation = binding_generation;
+    lease->binding_generation = edge->generation;
     ++e->component_borrows;
     ++edge->borrows;
-    ++reg->m_cumulative_stats.borrows_acquired_total;
-    lease->reg_w = reg->weak_from_this();
+    ++m_cumulative_stats.borrows_acquired_total;
+    lease->reg_w = weak_from_this();
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
     if (const auto diag_gen = diag::ActiveGeneration(); diag_gen != 0)
         lease->diag_token = diag::RecordRelationBegin(
             diag_gen, RelationKind::ComponentBorrow, RelationPhase::Active, e->id, e->generation,
-            edge->subject_id, subj ? subj->generation : 0, binding_generation, 0,
+            edge->subject_id, subj ? subj->generation : 0, edge->generation, 0,
             0, bbt::co::GetLocalCoroutineId(), {}, {}, 0, e->scope == ComponentScope::App);
 #endif
     return BorrowResult::ok(

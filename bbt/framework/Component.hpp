@@ -1,7 +1,7 @@
-#pragma once
 /**
- * @brief 业务组件的基类。CoApp 管理组件的生命周期，服务、Actor 和其他组件通过借用使用它。
+ * @brief 业务组件的基类。CoApp 管理组件的生命周期，服务和其他组件通过借用使用它。
  */
+#pragma once
 
 #include <string>
 #include <string_view>

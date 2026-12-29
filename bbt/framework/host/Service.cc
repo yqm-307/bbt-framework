@@ -4,7 +4,6 @@
 
 #include <mutex>
 
-#include <bbt/framework/Actor.hpp>
 #include <bbt/framework/Component.hpp>
 #include <bbt/framework/CoService.hpp>
 #include <bbt/framework/internal/Registry.hpp>
@@ -16,9 +15,8 @@ ObjectInfo detail::ObjectBase::_ObjectInfo() const {
     auto r = m_handle.Info();
     if (r)
         return r.value();
-    /**
-     * 对象已销毁/失效：返回带原 id/generation 的最小快照。
-     */
+
+    /* 对象已销毁或失效，保留原 id 和 generation。 */
     ObjectInfo info;
     info.id = m_handle.Id();
     info.generation = m_handle.Generation();
@@ -67,20 +65,4 @@ ObjectInfo CoServiceBase::Info() const {
     return _ObjectInfo();
 }
 
-ActorInfo CoActor::Info() const {
-    ActorInfo out;
-    auto r = _ObjectHandle().Info();
-    if (r) {
-        static_cast<ObjectInfo&>(out) = r.value();
-    } else {
-        out.id = _ObjectHandle().Id();
-        out.generation = _ObjectHandle().Generation();
-        out.state = ObjectState::Invalidated;
-        out.observed_at = std::chrono::system_clock::now();
-    }
-    out.actor_id = m_actor_id;
-    out.mailbox = m_mailbox;
-    return out;
 }
-
-} // namespace bbt::framework

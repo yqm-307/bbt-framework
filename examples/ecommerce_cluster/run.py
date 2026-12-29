@@ -35,7 +35,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _TESTS_DIR = os.path.normpath(os.path.join(_HERE, "..", "..", "tests"))
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
-import rpc_v2_wire as v2  # noqa: E402
+import rpc_wire as v2  # noqa: E402
 
 # 会话身份：驱动器客户端与集群节点互异（V2 拒绝 self-connection）。
 DRIVER_IDENTITY = "ecommerce-driver"

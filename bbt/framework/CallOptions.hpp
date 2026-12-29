@@ -16,8 +16,8 @@
 
 namespace bbt::framework {
 
-class CoServiceBase;
 class OrderedSession;
+class ServiceCaller;
 
 class OrderedStamp {
 public:
@@ -31,12 +31,33 @@ private:
     std::shared_ptr<State> state_;
     explicit OrderedStamp(std::shared_ptr<State> state) noexcept;
     friend class OrderedSession;
-    friend class CoServiceBase;
+    friend class ServiceCaller;
+};
+
+enum class CallTargetKind {
+    Route,
+    Local,
+    Remote
+};
+
+/**
+ * @brief 显式选择逻辑路由、本进程分发或远端 TCP；远端失败不回落到本地。
+ */
+struct CallTarget {
+    CallTargetKind kind = CallTargetKind::Route;
+    std::string endpoint;
+
+    static CallTarget Route() { return {CallTargetKind::Route, {}}; }
+    static CallTarget Local() { return {CallTargetKind::Local, {}}; }
+    static CallTarget Remote(std::string target_endpoint = {}) {
+        return {CallTargetKind::Remote, std::move(target_endpoint)};
+    }
 };
 
 struct CallOptions {
     std::optional<bbt::co::Deadline> deadline;
     std::optional<OrderedStamp> ordered;
+    CallTarget target = CallTarget::Route();
 };
 
 /**
@@ -66,4 +87,4 @@ inline std::uint64_t OrderedStamp::sequence() const {
     return state_ ? state_->ticket.sequence() : 0;
 }
 
-} // namespace bbt::framework
+}
