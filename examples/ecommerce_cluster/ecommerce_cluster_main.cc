@@ -308,6 +308,16 @@ int bbtco_main(int argc, char* argv[]) {
     }
 #endif
 
+    const auto stop_app = [&]() -> int {
+        auto stopped = bbt_co_await app->CoStop(
+            LifecycleOptions{}.SetDeadline(
+                std::chrono::steady_clock::now() + std::chrono::seconds{8}));
+        for (const auto& failure : app->LifecycleFailures())
+            std::fprintf(stderr, "ecommerce_cluster: lifecycle_failure: %s\n",
+                         failure.message.c_str());
+        return stopped && app->State() == AppState::Stopped ? 0 : 4;
+    };
+
     const auto start_deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds{30};
     auto started = bbt_co_await app->CoStart(
@@ -318,18 +328,13 @@ int bbtco_main(int argc, char* argv[]) {
         for (const auto& failure : app->LifecycleFailures())
             std::fprintf(stderr, "ecommerce_cluster: lifecycle_failure: %s\n",
                          failure.message.c_str());
+        const int stop_rc = bbt_co_await stop_app();
+        if (stop_rc != 0) {
+            std::fprintf(stderr, "ecommerce_cluster: CoStop after failed CoStart did not reach Stopped\n");
+            return stop_rc;
+        }
         return 2;
     }
-
-    const auto stop_app = [&]() -> int {
-        auto stopped = bbt_co_await app->CoStop(
-            LifecycleOptions{}.SetDeadline(
-                std::chrono::steady_clock::now() + std::chrono::seconds{8}));
-        for (const auto& failure : app->LifecycleFailures())
-            std::fprintf(stderr, "ecommerce_cluster: lifecycle_failure: %s\n",
-                         failure.message.c_str());
-        return stopped && app->State() == AppState::Stopped ? 0 : 4;
-    };
 
     if (auto watched = bbt_co_await discovery->StartWatching(); !watched) {
         std::fprintf(stderr, "consul-discovery start failed: %s\n",

@@ -605,23 +605,55 @@ bbt_co_async void VerifySlowObserver() {
     bbt_co_await Wait(observer.entered);
     slow.Revoke();
     CHECK(f.app->GetRegistryStats().observer_callbacks_inflight == 1);
-    unsigned delivered = 0;
-    auto other = Value(bbt_co_await f.app->CoObserve(f.app->Handle(), f.service, [&](const fw::ObjectStateEvent&) { ++delivered; }));
+    std::atomic<unsigned> delivered{0};
+    Signal other_delivered;
+    auto other = Value(bbt_co_await f.app->CoObserve(f.app->Handle(), f.service, [&](const fw::ObjectStateEvent&) {
+        delivered.fetch_add(1, std::memory_order_acq_rel);
+        other_delivered.Notify();
+    }));
     const auto dropped = f.app->GetRegistryStats().observer_events_dropped_total;
     for (int i = 0; i < 8; ++i) {
         CHECK(bbt_co_await f.app->CoPauseObject(f.service, Deadline()));
         CHECK(bbt_co_await f.app->CoResumeObject(f.service, Deadline()));
         CHECK(ReadValue(bbt_co_await f.Call()) == 11);
     }
-    CHECK(f.app->GetRegistryStats().observer_callbacks_inflight == 1 && delivered == 0);
+    CHECK(f.app->GetRegistryStats().observer_callbacks_inflight == 1 &&
+          delivered.load(std::memory_order_acquire) == 0);
     CHECK(f.app->GetRegistryStats().observer_events_dropped_total >= dropped + 16);
     observer.release.Notify();
     CHECK(bbt_co_await slow.CoRevoke(Clock::now() + 2s));
     CHECK(f.app->GetRegistryStats().observer_callbacks_inflight == 0);
     CHECK(bbt_co_await f.app->CoPauseObject(f.service, Deadline()));
-    CHECK(delivered > 0);
+    bbt_co_await Wait(other_delivered);
+    CHECK(delivered.load(std::memory_order_acquire) > 0);
     CHECK(bbt_co_await f.app->CoResumeObject(f.service, Deadline()));
     CHECK(bbt_co_await other.CoRevoke(Clock::now() + 2s));
+
+    /* 验证已接纳但未执行即被调度器销毁的观察者任务能幂等释放租约并析构业务闭包。 */
+    auto reg = fw::detail::Registry::FromObjectHandle(f.app->Handle());
+    CHECK(reg != nullptr);
+    std::optional<std::function<void()>> held_delivery;
+    reg->SetObserverSubmitterForTest([&](std::function<void()> task) {
+        held_delivery = std::move(task);
+        return true;
+    });
+    auto closure_marker = std::make_shared<int>(42);
+    std::weak_ptr<int> closure_weak = closure_marker;
+    auto drop_obs = Value(bbt_co_await f.app->CoObserve(
+        f.app->Handle(), f.service, [marker = std::move(closure_marker)](const fw::ObjectStateEvent&) {
+            (void)*marker;
+        }));
+    CHECK(bbt_co_await f.app->CoPauseObject(f.service, Deadline()));
+    CHECK(held_delivery.has_value());
+    CHECK(f.app->GetRegistryStats().observer_callbacks_inflight == 1);
+    CHECK(!closure_weak.expired());
+    drop_obs.Revoke();
+    held_delivery.reset();
+    CHECK(f.app->GetRegistryStats().observer_callbacks_inflight == 0);
+    CHECK(closure_weak.expired());
+    CHECK(bbt_co_await drop_obs.CoRevoke(Clock::now() + 2s));
+    reg->SetObserverSubmitterForTest({});
+    CHECK(bbt_co_await f.app->CoResumeObject(f.service, Deadline()));
 
     /* 验证自身状态转换（CoPauseObject）也不被目标上的慢观察者无限阻塞。 */
     Gate pause_observer;

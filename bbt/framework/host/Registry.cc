@@ -77,7 +77,23 @@ struct Registry::ObserverDelivery {
     ObjectObserver callback;
     std::mutex mtx;
     bool done = false;
+    std::atomic_bool lease_held{false};
     std::shared_ptr<bbt::co::sync::CoWaiter> waiter;
+
+    /**
+     * 幂等归还观察者租约：统一覆盖正常结束、异常退出、提交失败与未执行即销毁路径。
+     * 业务闭包必须先于 _ReleaseObserver 析构，避免撤销排空后残留用户捕获。
+     */
+    void ReleaseLease() noexcept {
+        if (!lease_held.exchange(false, std::memory_order_acq_rel))
+            return;
+        auto owner = std::move(reg);
+        const auto tok = token;
+        callback = nullptr;
+        if (owner)
+            owner->_ReleaseObserver(tok);
+        Finish();
+    }
 
     void Finish() noexcept {
         std::shared_ptr<bbt::co::sync::CoWaiter> to_notify;
@@ -89,6 +105,8 @@ struct Registry::ObserverDelivery {
         if (to_notify)
             to_notify->Notify();
     }
+
+    ~ObserverDelivery() noexcept { ReleaseLease(); }
 };
 
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
@@ -432,22 +450,50 @@ Registry::SetStateAndGetEvents(const ObjectId& id, ObjectState s,
     return SetStateLocked(*e, s, std::move(err));
 }
 
+void Registry::SetObserverSubmitterForTest(ObserverSubmitter submitter) {
+    std::lock_guard<std::mutex> lk(m_mtx);
+    m_observer_submitter_for_test = std::move(submitter);
+}
+
 bool Registry::_ObserverAtCapacityLocked(const ObserverRecord& observer) const noexcept {
     return observer.in_flight.has_value() || m_observer_callbacks_inflight >= m_limits.max_observers;
 }
 
 std::vector<std::shared_ptr<Registry::ObserverDelivery>>
 Registry::_SubmitObserverEvents(ObserverEvents events) noexcept {
+    struct ObserverLeaseOwner {
+        explicit ObserverLeaseOwner(std::shared_ptr<ObserverDelivery> j) noexcept
+            : job(std::move(j)) {}
+        ObserverLeaseOwner(const ObserverLeaseOwner&) = delete;
+        ObserverLeaseOwner& operator=(const ObserverLeaseOwner&) = delete;
+        ~ObserverLeaseOwner() noexcept {
+            if (job)
+                job->ReleaseLease();
+        }
+        std::shared_ptr<ObserverDelivery> job;
+    };
+
     std::vector<std::shared_ptr<ObserverDelivery>> submitted;
     if (events.empty())
         return submitted;
-    submitted.reserve(events.size());
+
+    /**
+     * 快速等待列表预分配失败不影响异步派发本身，也不得在 noexcept 路径触发 terminate。
+     */
+    try {
+        submitted.reserve(events.size());
+    } catch (...) {
+        (void)0;
+    }
+
     for (auto& event : events) {
         const auto token = event.first;
         auto& ev = event.second;
         bool leased = false;
+        std::shared_ptr<ObserverDelivery> job;
         try {
             const ObjectObserver* registered = nullptr;
+            ObserverSubmitter test_submitter;
             {
                 std::lock_guard<std::mutex> lk(m_mtx);
                 auto it = m_observers.find(token);
@@ -461,24 +507,22 @@ Registry::_SubmitObserverEvents(ObserverEvents events) noexcept {
                 ++m_observer_callbacks_inflight;
                 leased = true;
                 registered = &it->second.callback;
+                test_submitter = m_observer_submitter_for_test;
             }
 
             /* 租约保住订阅记录；业务闭包的复制、调用和析构均在锁外。 */
-            auto job = std::make_shared<ObserverDelivery>();
+            job = std::make_shared<ObserverDelivery>();
             job->reg = shared_from_this();
             job->token = token;
             job->ev = std::move(ev);
             job->callback = *registered;
+            auto owner = std::make_shared<ObserverLeaseOwner>(job);
+            job->lease_held.store(true, std::memory_order_release);
+            leased = false;
 
-            bool enqueued = false;
-            bbtco_noexcept(&enqueued) [job]() mutable {
+            auto run_delivery = [job, owner = std::move(owner)]() mutable {
                 auto release = boost::scope::make_scope_exit([&]() noexcept {
-                    auto reg = std::move(job->reg);
-                    const auto tok = job->token;
-                    job->callback = nullptr;
-                    if (reg)
-                        reg->_ReleaseObserver(tok);
-                    job->Finish();
+                    job->ReleaseLease();
                 });
                 try {
                     {
@@ -494,17 +538,33 @@ Registry::_SubmitObserverEvents(ObserverEvents events) noexcept {
                         std::chrono::system_clock::now(), "observer callback threw"});
                 }
             };
+
+            bool enqueued = false;
+            if (test_submitter) {
+                enqueued = test_submitter(std::move(run_delivery));
+            } else {
+                bbtco_noexcept(&enqueued) [task = std::move(run_delivery)]() mutable {
+                    task();
+                };
+            }
             if (!enqueued) {
-                job->callback = nullptr;
-                job->reg.reset();
-                _ReleaseObserver(token);
+                job->ReleaseLease();
                 std::lock_guard<std::mutex> lk(m_mtx);
                 ++m_cumulative_stats.observer_events_dropped_total;
                 continue;
             }
-            leased = false;
-            submitted.push_back(std::move(job));
+
+            /**
+             * 任务已入队，仅放弃加入可选快速等待列表，不视为丢弃。
+             */
+            try {
+                submitted.push_back(std::move(job));
+            } catch (...) {
+                (void)0;
+            }
         } catch (...) {
+            if (job)
+                job->ReleaseLease();
             if (leased)
                 _ReleaseObserver(token);
             try {

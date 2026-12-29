@@ -21,7 +21,7 @@ python3 third-party/bbtools-pub/tools/complexity/complexity.py scan --root . \
   --config third-party/bbtools-pub/tools/complexity/config.example.toml \
   --base origin/main --format markdown
 
-# 协程语义与执行域静态检查（需 build/compile_commands.json 与 clangd；含双反例自证）。
+# 协程语义与执行域静态检查（需 build/compile_commands.json 与 clangd；含三反例自证）。
 bash scripts/ci/check_co_safety.sh --build-dir build --verify-negatives
 ```
 

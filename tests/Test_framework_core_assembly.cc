@@ -38,6 +38,7 @@
 
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/coroutine/sync/CoWaiter.hpp>
+#include <boost/scope/scope_exit.hpp>
 
 #include <bbt/framework/Framework.hpp>
 #include <bbt/framework/internal/CoAppSeam.hpp>
@@ -4435,12 +4436,14 @@ class RecoverableStartService final : public fw::CoService<> {
 public:
     static constexpr std::string_view kServiceName = "recoverable_start_svc";
     inline static std::atomic<bool> s_fail_start{true};
+    inline static std::atomic<int> s_start_calls{0};
 
     explicit RecoverableStartService(fw::detail::ConstructKey key) : CoService(key) {}
 
 protected:
     ~RecoverableStartService() noexcept override = default;
     bbt_co_async result<void> OnStart() override {
+        s_start_calls.fetch_add(1, std::memory_order_acq_rel);
         if (s_fail_start.load(std::memory_order_acquire))
             return result<void>::err(MakeError(ErrorCode::InternalError, "first-start-fail"));
         return result<void>::ok();
@@ -4451,8 +4454,13 @@ protected:
 class CountingNetHost final : public framework_test::NetworkHostStub {
 public:
     std::atomic<int> starts{0};
+    std::atomic<int> fail_remaining{0};
     bbt_co_async fw::result<void> Start(bbt::co::Deadline) override {
         starts.fetch_add(1, std::memory_order_relaxed);
+        int left = fail_remaining.load(std::memory_order_acquire);
+        while (left > 0 && !fail_remaining.compare_exchange_weak(left, left - 1, std::memory_order_acq_rel)) {}
+        if (left > 0)
+            return fw::result<void>::err(MakeError(ErrorCode::RuntimeUnavailable, "injected-net-start-fail"));
         return fw::result<void>::ok();
     }
 };
@@ -4493,10 +4501,17 @@ CO_TEST_CASE(role_validation_unified_across_rebind_pausing_and_static_publish) {
     BOOST_REQUIRE(bbt_co_await app->CoStartObject(slow_svc));
     SlowPauseRequiredService::s_pause_entered = std::make_shared<bbt::co::sync::CoSignal>();
     SlowPauseRequiredService::s_pause_release = std::make_shared<bbt::co::sync::CoSignal>();
+    auto pause_release = SlowPauseRequiredService::s_pause_release;
     auto pause_done = std::make_shared<bbt::co::sync::CoSignal>();
-    result<void> pause_outcome = result<void>::ok();
-    bbtco [app, slow_svc, pause_done, &pause_outcome]() {
-        pause_outcome = bbt_co_await app->CoPauseObject(slow_svc);
+    auto pause_outcome = std::make_shared<result<void>>(result<void>::ok());
+    auto cleanup_pause_gate = boost::scope::make_scope_exit([pause_release]() noexcept {
+        if (pause_release)
+            pause_release->Notify();
+        SlowPauseRequiredService::s_pause_entered.reset();
+        SlowPauseRequiredService::s_pause_release.reset();
+    });
+    bbtco [app, slow_svc, pause_done, pause_outcome]() {
+        *pause_outcome = bbt_co_await app->CoPauseObject(slow_svc);
         pause_done->Notify();
     };
     bbt::co::WaitOptions wait_opts;
@@ -4505,9 +4520,10 @@ CO_TEST_CASE(role_validation_unified_across_rebind_pausing_and_static_publish) {
     BOOST_CHECK(AssemblyValue(slow_svc.Info()).state == fw::ObjectState::Pausing);
     auto unbind_while_pausing = bbt_co_await app->CoUnbindRole(slow_svc, "store");
     BOOST_CHECK(!unbind_while_pausing && unbind_while_pausing.error().code == ErrorCode::InvalidArgument);
-    SlowPauseRequiredService::s_pause_release->Notify();
+    pause_release->Notify();
     BOOST_REQUIRE(bbt_co_await pause_done->Wait(wait_opts) == bbt::co::WaitStatus::Completed);
-    BOOST_REQUIRE(pause_outcome);
+    BOOST_REQUIRE(*pause_outcome);
+    cleanup_pause_gate.set_active(false);
     SlowPauseRequiredService::s_pause_entered.reset();
     SlowPauseRequiredService::s_pause_release.reset();
 
@@ -4530,6 +4546,7 @@ CO_TEST_CASE(role_validation_unified_across_rebind_pausing_and_static_publish) {
 CO_TEST_CASE(partial_start_recovery_activates_deferred_network_phase) {
     auto host = std::make_shared<CountingNetHost>();
     RecoverableStartService::s_fail_start.store(true, std::memory_order_release);
+    RecoverableStartService::s_start_calls.store(0, std::memory_order_release);
 
     auto app = fw::MakeCoAppForTest(
         MakeAppOptions()
@@ -4543,10 +4560,26 @@ CO_TEST_CASE(partial_start_recovery_activates_deferred_network_phase) {
     BOOST_REQUIRE(!first);
     BOOST_CHECK(app->State() == fw::AppState::Running);
     BOOST_CHECK_EQUAL(host->starts.load(std::memory_order_relaxed), 0);
+    BOOST_CHECK_EQUAL(RecoverableStartService::s_start_calls.load(std::memory_order_acquire), 1);
 
+    /**
+     * 恢复启动服务成功但延迟网络相位首次失败后，再次 CoStartObject(svc) 须可重试网络相位，
+     * 且不得重复执行已成功的 svc OnStart。
+     */
     RecoverableStartService::s_fail_start.store(false, std::memory_order_release);
-    BOOST_REQUIRE(bbt_co_await app->CoStartObject(svc));
+    host->fail_remaining.store(1, std::memory_order_release);
+    auto net_fail = bbt_co_await app->CoStartObject(svc);
+    BOOST_CHECK(!net_fail && net_fail.error().code == ErrorCode::RuntimeUnavailable);
     BOOST_CHECK_EQUAL(host->starts.load(std::memory_order_relaxed), 1);
+    BOOST_CHECK_EQUAL(RecoverableStartService::s_start_calls.load(std::memory_order_acquire), 2);
+    BOOST_CHECK(AssemblyValue(svc.Info()).state == fw::ObjectState::Running);
+
+    BOOST_REQUIRE(bbt_co_await app->CoStartObject(svc));
+    BOOST_CHECK_EQUAL(host->starts.load(std::memory_order_relaxed), 2);
+    BOOST_CHECK_EQUAL(RecoverableStartService::s_start_calls.load(std::memory_order_acquire), 2);
+
+    auto redundant = bbt_co_await app->CoStartObject(svc);
+    BOOST_CHECK(!redundant && redundant.error().code == ErrorCode::Closed);
 
     /**
      * 再次启动新服务不会重复启动网络宿主。
@@ -4554,7 +4587,7 @@ CO_TEST_CASE(partial_start_recovery_activates_deferred_network_phase) {
     BOOST_REQUIRE(bbt_co_await app->CoInstallService<PlainService>(fw::ServiceOptions{}));
     auto plain = AssemblyValue(app->FindService(PlainService::kServiceName));
     BOOST_REQUIRE(bbt_co_await app->CoStartObject(plain));
-    BOOST_CHECK_EQUAL(host->starts.load(std::memory_order_relaxed), 1);
+    BOOST_CHECK_EQUAL(host->starts.load(std::memory_order_relaxed), 2);
 
     BOOST_REQUIRE(bbt_co_await app->CoStop());
     BOOST_CHECK(app->State() == fw::AppState::Stopped);

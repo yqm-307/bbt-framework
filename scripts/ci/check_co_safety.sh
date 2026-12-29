@@ -67,10 +67,17 @@ def read_cmake_bool(cache_path, key):
     if not cache_path.is_file():
         raise ValueError(f'missing {cache_path} for independent TU inventory')
     prefix = f'{key}:BOOL='
+    true_vals = {'ON', 'TRUE', '1', 'YES', 'Y'}
+    false_vals = {'OFF', 'FALSE', '0', 'NO', 'N', 'IGNORE', 'NOTFOUND', ''}
     for line in cache_path.read_text(encoding='utf-8').splitlines():
         if line.startswith(prefix):
-            return line[len(prefix):].strip().upper() in ('ON', 'TRUE', '1', 'YES')
-    return False
+            val = line[len(prefix):].strip().upper()
+            if val in true_vals:
+                return True
+            if val in false_vals or val.endswith('-NOTFOUND'):
+                return False
+            raise ValueError(f'unrecognized CMake BOOL value for {key} in {cache_path}: {val!r}')
+    raise ValueError(f'missing {key}:BOOL entry in {cache_path} for independent TU inventory')
 
 
 def expected_framework_tus():
@@ -197,23 +204,27 @@ def verify():
     partial_db.write_text(json.dumps([dict(directory=str(partial_dir), file=str(present),
                                            arguments=['c++', '-std=c++17', '-c', str(present)])]),
                           encoding='utf-8')
-    partial_groups = read_groups(partial_dir, partial_db)
-    partial_cdb_tus = {tu for g in partial_groups for tu in g}
     partial_expected = {p.relative_to(partial_dir).as_posix() for p in partial_dir.rglob('*.cc')}
-    partial_missing = check_tu_completeness(partial_expected, partial_cdb_tus)
-    if partial_missing != ['omitted.cc']:
-        raise ValueError(f'partial CDB negative failed to detect omitted TU (missing={partial_missing})')
-    print('co-safety: negative partial-cdb exit=2 missing=omitted.cc')
-    return dict(rule=rule, coverage=gap, partial_cdb=dict(exit=2, missing_tus=partial_missing))
+    partial_status, partial_report = audit_build(
+        partial_dir, partial_db, partial_expected, partial_expected,
+        subdir=None, work_prefix='neg-partial', emit_issues=False)
+    if (partial_status != 2 or partial_report['missing_tus'] != ['omitted.cc']
+            or partial_report['parsed_tus'] != 1 or partial_report['total_tus'] != 2):
+        raise ValueError(
+            f'partial CDB negative did not return exit 2 with missing=omitted.cc '
+            f'(got exit={partial_status}, missing={partial_report["missing_tus"]}, '
+            f'parsed={partial_report["parsed_tus"]}/{partial_report["total_tus"]})')
+    print(f'co-safety: negative partial-cdb exit={partial_status} missing={",".join(partial_report["missing_tus"])}')
+    return dict(rule=rule, coverage=gap, partial_cdb=partial_report)
 
 
 def print_issue(row, detail):
     print(f"{row['file']}:{row['line']}: [{row['id']}] {detail}", file=sys.stderr)
 
 
-def main():
-    expected_tus, repo_tus = expected_framework_tus()
-    groups = read_groups(root, cdb, 'bbt/framework')
+def audit_build(scan_root, db_path, expected_tus, repo_tus, subdir=None,
+                work_prefix='group', emit_issues=True):
+    groups = read_groups(scan_root, db_path, subdir)
     cdb_tus = {tu for group in groups for tu in group}
     missing_tus = check_tu_completeness(expected_tus, cdb_tus)
     unexpected_tus = sorted(cdb_tus - repo_tus)
@@ -226,11 +237,11 @@ def main():
 
     parsed_set = set()
     for index, group in enumerate(groups, 1):
-        db = scratch / f'group-{index}.json'
+        db = scratch / f'{work_prefix}-{index}.json'
         tus = sorted(group)
         db.write_text(json.dumps(list(group.values())), encoding='utf-8')
         try:
-            report = run_check(root, db, tus)
+            report = run_check(scan_root, db, tus)
             scans.append(dict(tus=tus, report=report))
             upstream_exits.append(report['exit'])
             metrics = report.get('metrics')
@@ -245,26 +256,19 @@ def main():
             errors.append(f'group {index}: {error}')
     parsed = len(parsed_set)
 
-    for row in findings:
-        print_issue(row, row['message'])
     counts = collections.Counter()
     input_or_header_gaps = []
+    for row in findings:
+        if emit_issues:
+            print_issue(row, row['message'])
     for gap in gaps:
         if (gap['id'] == gap['code'] and gap['id'] in uncertainty_rules
                 and not any(text in gap['reason'] for text in ('include path', 'project-local header', 'untrusted header'))):
             counts[gap['id']] += 1
         else:
             input_or_header_gaps.append(gap)
-            print_issue(gap, f"{gap['code']}: {gap['reason']}")
-
-    negatives = {}
-    if verify_negatives == '1':
-        try:
-            negatives = verify()
-        except (OSError, ValueError, TypeError) as error:
-            errors.append(str(error))
-    for error in errors:
-        print(f'co-safety: {error}', file=sys.stderr)
+            if emit_issues:
+                print_issue(gap, f"{gap['code']}: {gap['reason']}")
 
     # Preserve strict upstream exit semantics: ANY analysis gap (including A07/D06),
     # missing TU, or upstream exit=2 yields exit=2; never downgrade gaps to 0.
@@ -274,16 +278,38 @@ def main():
     )
     has_findings = bool(findings or any(code == 1 for code in upstream_exits))
     status = 2 if has_incomplete_coverage else (1 if has_findings else 0)
-    print(f'co-safety: exit={status} tus={parsed}/{total} findings={len(findings)} '
-          f'total_gaps={len(gaps)} input_or_header_gaps={len(input_or_header_gaps)} '
-          f'A07={counts["A07"]} D06={counts["D06"]} groups={len(groups)}')
+    summary = dict(
+        schema_version=1, exit=status, total_tus=total, parsed_tus=parsed,
+        expected_tus=sorted(expected_tus), missing_tus=missing_tus,
+        unexpected_tus=unexpected_tus, upstream_exits=upstream_exits,
+        findings=findings, gaps=gaps, input_or_header_gaps=input_or_header_gaps,
+        tool_uncertainty={rule: counts[rule] for rule in sorted(uncertainty_rules)},
+        errors=errors, groups=scans,
+    )
+    return status, summary
+
+
+def main():
+    expected_tus, repo_tus = expected_framework_tus()
+    status, summary = audit_build(root, cdb, expected_tus, repo_tus, subdir='bbt/framework')
+    negatives = {}
+    if verify_negatives == '1':
+        try:
+            negatives = verify()
+        except (OSError, ValueError, TypeError) as error:
+            summary['errors'].append(str(error))
+            status = 2
+            summary['exit'] = 2
+    for error in summary['errors']:
+        print(f'co-safety: {error}', file=sys.stderr)
+
+    print(f'co-safety: exit={status} tus={summary["parsed_tus"]}/{summary["total_tus"]} '
+          f'findings={len(summary["findings"])} total_gaps={len(summary["gaps"])} '
+          f'input_or_header_gaps={len(summary["input_or_header_gaps"])} '
+          f'A07={summary["tool_uncertainty"]["A07"]} D06={summary["tool_uncertainty"]["D06"]} '
+          f'groups={len(summary["groups"])}')
     if json_out:
-        summary = dict(schema_version=1, exit=status, total_tus=total, parsed_tus=parsed,
-                       expected_tus=sorted(expected_tus), missing_tus=missing_tus,
-                       upstream_exits=upstream_exits, findings=findings, gaps=gaps,
-                       input_or_header_gaps=input_or_header_gaps,
-                       tool_uncertainty={rule: counts[rule] for rule in sorted(uncertainty_rules)},
-                       errors=errors, groups=scans, negatives=negatives)
+        summary['negatives'] = negatives
         Path(json_out).write_text(json.dumps(summary, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     return status
 

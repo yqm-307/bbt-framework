@@ -377,10 +377,14 @@ struct CombinedBox {
      * 收口。任何一步失败如实断言，不伪造终态。
      */
     void Stop() {
-        cache.reset();
-        docs.reset();
-        cache_h.reset();
-        docs_h.reset();
+        if (cache || docs || cache_h || docs_h) {
+            RunInManagedCoroutine([this] {
+                cache.reset();
+                docs.reset();
+                cache_h.reset();
+                docs_h.reset();
+            });
+        }
         if (client_rt)
             framework_test::CloseTestHost(*client_rt);
         if (app) {
@@ -795,11 +799,11 @@ BOOST_AUTO_TEST_CASE(combined_cache_mongo_business) {
         BOOST_REQUIRE_MESSAGE(alive.has_value() && *alive,
                               "StopIncomplete 期间真实 Ping 应成功（owner 保留）");
     }
-    box.cache.reset();
-    box.docs.reset();
-    box.cache_h.reset();
-    box.docs_h.reset();
     BOOST_REQUIRE(RunInManagedCoroutine([&] {
+        box.cache.reset();
+        box.docs.reset();
+        box.cache_h.reset();
+        box.docs_h.reset();
         BOOST_REQUIRE(bbt_co_await box.app->CoStop(
             fw::LifecycleOptions{}.SetDeadline(
                 Clock::now() + std::chrono::seconds(10))));
@@ -1053,11 +1057,11 @@ BOOST_AUTO_TEST_CASE(combined_shutdown_drains_inflight) {
     /**
      * 归还借用 → 再次 CoStop（已 Close 宿主跳过重排空）推进收口。
      */
-    box.cache.reset();
-    box.docs.reset();
-    box.cache_h.reset();
-    box.docs_h.reset();
     BOOST_REQUIRE(RunInManagedCoroutine([&] {
+        box.cache.reset();
+        box.docs.reset();
+        box.cache_h.reset();
+        box.docs_h.reset();
         BOOST_REQUIRE(bbt_co_await box.app->CoStop(
             fw::LifecycleOptions{}.SetDeadline(
                 Clock::now() + std::chrono::seconds(10))));

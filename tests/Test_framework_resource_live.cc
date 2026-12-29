@@ -927,9 +927,9 @@ BOOST_AUTO_TEST_CASE(live_redis_resource_lifecycle) {
         BOOST_REQUIRE_MESSAGE(alive.has_value() && alive.value(),
                               "StopIncomplete 期间真实 Ping 应成功（owner 保留）");
     }
-    cli.reset();
-    peek_h.reset();
     BOOST_REQUIRE(RunInManagedCoroutine([&] {
+        cli.reset();
+        peek_h.reset();
         BOOST_REQUIRE(bbt_co_await app->CoStop(
             fw::LifecycleOptions{}.SetDeadline(
                 Clock::now() + std::chrono::seconds(5))));
@@ -1239,9 +1239,9 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
         BOOST_CHECK(!res->Get().IsReclaimed());
     }));
     BOOST_CHECK(app->State() == fw::AppState::StopIncomplete);
-    res.reset();
-    peek_h.reset();
     BOOST_REQUIRE(RunInManagedCoroutine([&] {
+        res.reset();
+        peek_h.reset();
         BOOST_REQUIRE(bbt_co_await app->CoStop(
             fw::LifecycleOptions{}.SetDeadline(
                 Clock::now() + std::chrono::seconds(5))));

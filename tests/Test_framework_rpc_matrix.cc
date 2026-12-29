@@ -907,11 +907,17 @@ BOOST_AUTO_TEST_CASE(explicit_local_and_remote_share_public_call_boundary) {
             if (target.kind == fw::CallTargetKind::Local) {
                 reject(result, Code::TimedOut);
                 BOOST_CHECK_EQUAL(app->GetDispatcherStats().executing, 1U);
+
+                /**
+                 * 超时返回后、迟到 handler 退出前，并发配额仍须保持被占用（新请求继续 Overloaded）。
+                 */
+                reject(bbt_co_await owner->Send("Fast", target, 2s), Code::Overloaded);
                 g_probe->CompleteAll();
             } else {
                 reject(result, Code::OutcomeUnknown);
                 BOOST_CHECK(result.error().request_phase == inf::RequestPhase::RequestCommitted);
                 BOOST_CHECK_EQUAL(app->GetDispatcherStats().executing, 1U);
+                reject(bbt_co_await owner->Send("Fast", target, 2s), Code::Overloaded);
                 g_probe->CompleteAll();
             }
             const auto drained_by = Clock::now() + 2s;
@@ -929,7 +935,64 @@ BOOST_AUTO_TEST_CASE(explicit_local_and_remote_share_public_call_boundary) {
                               initial.completed_total + initial.error_total + 3);
             if (target.kind == fw::CallTargetKind::Local)
                 BOOST_CHECK_EQUAL(drained.timed_out_total, initial.timed_out_total + 1);
-            BOOST_CHECK_EQUAL(drained.rejected_overloaded_total, initial.rejected_overloaded_total + 1);
+            BOOST_CHECK_EQUAL(drained.rejected_overloaded_total, initial.rejected_overloaded_total + 2);
+
+            /**
+             * 迟到 handler 真实退出后，并发配额必须恢复。
+             */
+            check_value(bbt_co_await owner->Send("Fast", target, 2s));
+
+            /**
+             * Local 运行中取消：handler 已进入 Hold 后取消调用方，调用方须立即返回 Cancelled，
+             * 取消后 handler 退出前并发配额继续被占用，退出后恢复。
+             */
+            if (target.kind == fw::CallTargetKind::Local) {
+                const auto before_cancel = app->GetDispatcherStats();
+                auto inflight_cancel = std::make_shared<std::promise<fw::result<MatrixReply>>>();
+                auto inflight_cancel_f = inflight_cancel->get_future();
+                using CoroutineHandle = decltype(co::detail::Processer::TryGetLocalProcesser()->GetCurrentCoroutine());
+                auto caller_co = std::make_shared<std::promise<CoroutineHandle>>();
+                auto caller_co_f = caller_co->get_future();
+                bool cancel_submitted = false;
+                g_scheduler->RegistCoroutineTask([owner, target, inflight_cancel, caller_co, context] {
+                    fw::RequestScope scope(context);
+                    caller_co->set_value(co::detail::Processer::TryGetLocalProcesser()->GetCurrentCoroutine());
+                    inflight_cancel->set_value(bbt_co_await owner->Send("Hold", target, std::chrono::seconds(2)));
+                }, cancel_submitted);
+                BOOST_REQUIRE(cancel_submitted);
+                const auto cancel_join_by = Clock::now() + 2s;
+                while ((!app->GetDispatcherStats().executing ||
+                        caller_co_f.wait_for(0ms) != std::future_status::ready) &&
+                       Clock::now() < cancel_join_by)
+                    bbtco_sleep(1);
+                BOOST_REQUIRE_EQUAL(app->GetDispatcherStats().executing, 1U);
+                BOOST_REQUIRE(caller_co_f.wait_for(0ms) == std::future_status::ready);
+                auto running_co = caller_co_f.get();
+                BOOST_REQUIRE(running_co);
+                running_co->RequestCancel();
+                while (inflight_cancel_f.wait_for(0ms) != std::future_status::ready &&
+                       Clock::now() < cancel_join_by)
+                    bbtco_sleep(1);
+                BOOST_REQUIRE(inflight_cancel_f.wait_for(0ms) == std::future_status::ready);
+                reject(inflight_cancel_f.get(), Code::Cancelled);
+                BOOST_CHECK_EQUAL(app->GetDispatcherStats().executing, 1U);
+                reject(bbt_co_await owner->Send("Fast", target, 2s), Code::Overloaded);
+                g_probe->CompleteAll();
+                const auto cancel_drain_by = Clock::now() + 2s;
+                while (Clock::now() < cancel_drain_by) {
+                    const auto now = app->GetDispatcherStats();
+                    if (!now.executing &&
+                        now.completed_total + now.error_total ==
+                            before_cancel.completed_total + before_cancel.error_total + 1)
+                        break;
+                    bbtco_sleep(1);
+                }
+                const auto after_cancel = app->GetDispatcherStats();
+                BOOST_CHECK_EQUAL(after_cancel.executing, 0U);
+                BOOST_CHECK_EQUAL(after_cancel.rejected_overloaded_total,
+                                  before_cancel.rejected_overloaded_total + 1);
+                check_value(bbt_co_await owner->Send("Fast", target, 2s));
+            }
 
             auto destination = app->FindService(name);
             BOOST_REQUIRE(destination);

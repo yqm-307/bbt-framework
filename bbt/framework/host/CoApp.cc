@@ -835,7 +835,25 @@ bbt_co_async result<void> CoApp::_TransitionOne(const ObjectHandle& handle, cons
     if (m_state.load() != AppState::Running)
         return result<void>::err(MakeError(ErrorCode::Closed, "object lifecycle requires a Running app"));
     const auto deadline = m_registry->ResolveDeadline(life);
-    auto r = bbt_co_await _TransitionObject(handle, deadline, transition);
+
+    /*
+     * 部分恢复路径中若对象已进入 Running 但延迟网络相位尚未发布（例如前次网络启动失败），
+     * 允许再次调用 CoStartObject 重试网络相位，而不重复执行对象自身的 OnStart。
+     */
+    bool already_running_for_deferred_network = false;
+    if (transition == ObjectTransition::Start &&
+        m_net->host != nullptr && _NeedsNetwork() && !m_net->network_published) {
+        std::lock_guard lock(m_registry->Mutex());
+        if (auto resolved = m_registry->ResolveHandleLocked(handle); resolved) {
+            const auto* entry = resolved.value();
+            if ((entry->kind == ObjectKind::Service || entry->kind == ObjectKind::Component) &&
+                !entry->gate_closed && entry->state == ObjectState::Running && !entry->op_in_progress)
+                already_running_for_deferred_network = true;
+        }
+    }
+    result<void> r = result<void>::ok();
+    if (!already_running_for_deferred_network)
+        r = bbt_co_await _TransitionObject(handle, deadline, transition);
     if (r && transition == ObjectTransition::Start &&
         m_net->host != nullptr && _NeedsNetwork() && !m_net->network_published) {
         if (auto valid = _ValidateNetworkConfig(); !valid)

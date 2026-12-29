@@ -576,6 +576,13 @@ public:
                                         std::string_view type_name);
     ObjectHandle MakeHandleLocked(const RegistryEntry& e);
 
+    using ObserverSubmitter = std::function<bool(std::function<void()>)>;
+
+    /**
+     * 仅限内部回归测试替换观察者协程提交器，以确定性验证已接纳未执行即销毁路径。
+     */
+    void SetObserverSubmitterForTest(ObserverSubmitter submitter);
+
     /**
      * 派发事件快照（按 id 查条目并 SetStateLocked → 锁外有界派发）。
      */
@@ -664,6 +671,7 @@ private:
      */
     std::unordered_map<std::string, std::size_t> m_index;
     ObserverMap m_observers;
+    ObserverSubmitter m_observer_submitter_for_test;
     std::size_t m_observer_callbacks_inflight = 0;
     std::uint64_t m_next_observer_id = 1;
     std::uint64_t m_next_generation = 1;

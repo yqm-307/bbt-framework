@@ -808,8 +808,12 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
 
         /**
          * Concurrent：远端在入站工作协程执行，本地在独立受管协程执行以保持预算与租约一致。
-         * 取得执行租约后才能进入业务方法；服务已拒绝新执行时返回 Closed。
+         * 先在取租约前复制释放回调，确保取到执行租约后只做 noexcept 移动转交，
+         * 不会因 std::function 复制抛出导致 ReleaseDispatchLease 泄漏。
          */
+        static_assert(std::is_nothrow_move_constructible_v<std::function<void()>>);
+        static_assert(std::is_nothrow_move_assignable_v<std::function<void()>>);
+        std::function<void()> release_lease_fn = target.lease_release;
         if (target.lease_acquire && !target.lease_acquire()) {
             count(&RequestCounters::rejected_closed_total);
             return finish_error(MakeError(
@@ -820,11 +824,11 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
         struct LeaseGuard {
             std::function<void()> release;
             void Release() noexcept { release = nullptr; }
-            ~LeaseGuard() {
+            ~LeaseGuard() noexcept {
                 if (release)
                     release();
             }
-        } lease_guard{target.lease_release};
+        } lease_guard{std::move(release_lease_fn)};
 
         if (IsRpcCoroutineCancelled())
             return finish_error(MakeError(ErrorCode::Cancelled, "inbound request cancelled before handler entry"));
@@ -833,8 +837,18 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
 
         if (local) {
             struct LocalSlot {
+                enum class EntryState : std::uint8_t {
+                    Pending = 0,
+                    Entered = 1,
+                    Aborted = 2,
+                };
+
                 std::mutex mtx;
                 bool done{false};
+                std::atomic<EntryState> entry_state{EntryState::Pending};
+                std::atomic_bool owns_resources{false};
+                std::function<void()> release_lease;
+                std::function<void()> release_inflight;
                 result<std::vector<std::uint8_t>> r =
                     result<std::vector<std::uint8_t>>::err(MakeError(
                         ErrorCode::InternalError, "local concurrent handler produced no result"));
@@ -881,6 +895,8 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                     bbt::co::sync::CoWaiter::SPtr to_notify;
                     {
                         std::lock_guard<std::mutex> lock(mtx);
+                        if (done)
+                            return;
                         r = std::move(outcome);
                         done = true;
                         to_notify = waiter;
@@ -888,41 +904,78 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                     if (to_notify)
                         to_notify->Notify();
                 }
+
+                void ReleaseResources() noexcept {
+                    if (!owns_resources.exchange(false, std::memory_order_acq_rel))
+                        return;
+                    auto lease = std::move(release_lease);
+                    auto inflight = std::move(release_inflight);
+                    if (lease) {
+                        lease();
+                        lease = nullptr;
+                    }
+                    if (inflight) {
+                        inflight();
+                        inflight = nullptr;
+                    }
+                }
+
+                void AbandonIfUnfinished() noexcept {
+                    bool unfinished = false;
+                    {
+                        std::lock_guard<std::mutex> lock(mtx);
+                        unfinished = !done;
+                    }
+                    if (unfinished) {
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+                        CompleteDiagnostic();
+#endif
+                        Publish(result<std::vector<std::uint8_t>>::err(MakeError(
+                            ErrorCode::RuntimeUnavailable,
+                            "inbound dispatch: local handler task dropped before completion")));
+                    }
+                    ReleaseResources();
+                }
+            };
+
+            struct LocalTaskOwnership {
+                explicit LocalTaskOwnership(std::shared_ptr<LocalSlot> s) noexcept
+                    : slot(std::move(s)) {}
+                LocalTaskOwnership(const LocalTaskOwnership&) = delete;
+                LocalTaskOwnership& operator=(const LocalTaskOwnership&) = delete;
+                ~LocalTaskOwnership() noexcept {
+                    if (slot)
+                        slot->AbandonIfUnfinished();
+                }
+                std::shared_ptr<LocalSlot> slot;
             };
 
             auto slot = std::make_shared<LocalSlot>();
+            std::shared_ptr<LocalTaskOwnership> ownership;
+            std::function<void()> release_inflight;
+            std::function<void()> task_fn;
             try {
                 slot->waiter = bbt::co::sync::CoWaiter::Create();
-            } catch (...) {
-                return finish_error(MakeError(
-                    ErrorCode::RuntimeUnavailable,
-                    "co waiter unavailable"));
-            }
+                ownership = std::make_shared<LocalTaskOwnership>(slot);
+                release_inflight = [service = svc]() noexcept {
+                    service->inflight.fetch_sub(1, std::memory_order_acq_rel);
+                };
+                RpcMethod method_copy = *method;
+                auto payload = request.Payload();
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-            slot->diag_token = relation;
+                const auto service_name = request.Service();
+                const auto service_gen = target.service_generation;
 #endif
-
-            RpcMethod method_copy = *method;
-            const auto lease_release = target.lease_release;
-            auto payload = request.Payload();
+                task_fn = [ctx, method = std::move(method_copy), instance, slot,
+                           ownership = std::move(ownership), totals = m_totals,
+                           service = svc,
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-            const auto service_name = request.Service();
-            const auto service_gen = target.service_generation;
+                           service_name, service_gen, local_attempt_id,
 #endif
-
-            /**
-             * 将 inflight 与执行租约的释放权一并交给子协程：即使调用方先超时或取消，
-             * handler 在真实退出前仍占据服务并发配额与关闭排空责任。
-             */
-            const bool submitted = LaunchLocalConcurrentTask(
-                [ctx, method = std::move(method_copy), instance, slot,
-                 lease_release, totals = m_totals, service = svc,
-#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-                 service_name, service_gen, local_attempt_id,
-#endif
-                 payload = std::move(payload)]() mutable {
-                    InflightGuard task_inflight(service->inflight);
-                    LeaseGuard task_lease{lease_release};
+                           payload = std::move(payload)]() mutable {
+                    auto release_resources = boost::scope::make_scope_exit([&]() noexcept {
+                        slot->ReleaseResources();
+                    });
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
                     auto complete = boost::scope::make_scope_exit([&]() noexcept {
                         slot->CompleteDiagnostic();
@@ -935,6 +988,25 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
 #endif
                         slot->Publish(std::move(outcome));
                     };
+
+                    /**
+                     * 调度延迟导致子协程启动时已过期或调用方已放弃时，不得再进入业务方法。
+                     */
+                    if (slot->entry_state.load(std::memory_order_acquire) == LocalSlot::EntryState::Aborted) {
+                        finish_task(result<std::vector<std::uint8_t>>::err(MakeError(
+                            ErrorCode::Cancelled,
+                            "local request abandoned before handler entry")));
+                        return;
+                    }
+                    if (ctx->deadline <= std::chrono::steady_clock::now()) {
+                        auto expected = LocalSlot::EntryState::Pending;
+                        (void)slot->entry_state.compare_exchange_strong(
+                            expected, LocalSlot::EntryState::Aborted, std::memory_order_acq_rel);
+                        finish_task(result<std::vector<std::uint8_t>>::err(MakeError(
+                            ErrorCode::TimedOut,
+                            "inbound request budget expired before handler entry")));
+                        return;
+                    }
 
                     std::optional<detail::Registry::InboundExecutionGuard> inbound_guard;
                     try {
@@ -956,6 +1028,23 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
 #else
                     RequestScope scope(ctx);
 #endif
+                    if (ctx->deadline <= std::chrono::steady_clock::now()) {
+                        auto expected = LocalSlot::EntryState::Pending;
+                        (void)slot->entry_state.compare_exchange_strong(
+                            expected, LocalSlot::EntryState::Aborted, std::memory_order_acq_rel);
+                        finish_task(result<std::vector<std::uint8_t>>::err(MakeError(
+                            ErrorCode::TimedOut,
+                            "inbound request budget expired before handler entry")));
+                        return;
+                    }
+                    auto expected = LocalSlot::EntryState::Pending;
+                    if (!slot->entry_state.compare_exchange_strong(
+                            expected, LocalSlot::EntryState::Entered, std::memory_order_acq_rel)) {
+                        finish_task(result<std::vector<std::uint8_t>>::err(MakeError(
+                            ErrorCode::Cancelled,
+                            "local request abandoned before handler entry")));
+                        return;
+                    }
                     auto outcome = [&] {
                         ExecGuard executing(*totals, *service);
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
@@ -964,23 +1053,35 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                         return method.invoke(*instance, payload);
                     }();
                     finish_task(std::move(outcome));
-                });
+                };
+            } catch (...) {
+                return finish_error(MakeError(
+                    ErrorCode::RuntimeUnavailable,
+                    "inbound dispatch: local handler task setup failed"));
+            }
 
-            if (!submitted) {
+            /**
+             * 所有可能抛出的分配已在上方完成；此处仅做 noexcept 移动转交，
+             * 确保无论提交失败、未执行即被调度器销毁还是正常退出都只归还一次。
+             */
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-                end_relation();
-                slot->diag_token = {};
+            slot->diag_token = relation;
+            complete_relation.set_active(false);
 #endif
+            slot->release_lease = std::move(lease_guard.release);
+            slot->release_inflight = std::move(release_inflight);
+            slot->owns_resources.store(true, std::memory_order_release);
+            lease_guard.Release();
+            guard.Release();
+
+            const bool submitted = LaunchLocalConcurrentTask(std::move(task_fn));
+            if (!submitted) {
+                slot->ReleaseResources();
                 return finish_error(MakeError(
                     ErrorCode::RuntimeUnavailable,
                     "inbound dispatch: coroutine scheduler unavailable for local handler"));
             }
 
-            guard.Release();
-            lease_guard.Release();
-#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-            complete_relation.set_active(false);
-#endif
             ready();
 
             WaitOptions wo;
@@ -996,6 +1097,9 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                 return true;
             });
             if (st != WaitStatus::Completed) {
+                auto expected = LocalSlot::EntryState::Pending;
+                (void)slot->entry_state.compare_exchange_strong(
+                    expected, LocalSlot::EntryState::Aborted, std::memory_order_acq_rel);
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
                 slot->MarkDiagnosticDispatchExit();
 #endif
