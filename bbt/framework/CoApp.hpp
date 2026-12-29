@@ -137,6 +137,49 @@ public:
      */
     template <class S>
     bbt_co_async result<void> CoInstallService(ServiceOptions options = {});
+
+    /**
+     * @brief 安装同型服务的独立实例；实例名在 App 内唯一。
+     */
+    template <class S>
+    bbt_co_async result<void> CoInstallService(std::string instance_name, ServiceOptions options = {});
+
+    /**
+     * @brief 注册服务类型及其角色、配置和方法表工厂，不创建实例。
+     */
+    template <class S>
+    result<TypeId> RegisterServiceType(std::string type_key, ServiceTypeSpec spec = {});
+
+    /**
+     * @brief 注册组件类型及其角色、配置工厂，不创建实例。
+     */
+    template <class C>
+    result<TypeId> RegisterComponentType(std::string type_key, ComponentTypeSpec spec = {});
+
+    /**
+     * @brief 读取本 App 中已注册类型的快照；未知或外 App 的标识返回 NotFound。
+     */
+    result<TypeInfo> FindType(std::string_view type_key) const;
+    result<TypeInfo> FindType(TypeId id) const;
+
+    /**
+     * @brief 通过类型目录安装服务实例，沿用强类型安装的 hook 与错误语义。
+     */
+    bbt_co_async result<ObjectHandle> CoCreateService(
+        std::string_view type_key, std::string instance_name, ServiceOptions options = {});
+    bbt_co_async result<ObjectHandle> CoCreateService(
+        TypeId type_id, std::string instance_name, ServiceOptions options = {});
+
+    /**
+     * @brief 通过类型目录安装组件实例；配置不匹配或解析失败时不登记对象。
+     */
+    bbt_co_async result<ObjectHandle> CoCreateComponent(
+        std::string_view type_key, std::string instance_name, std::any config = {},
+        const ComponentOptions& placement = {}, const LifecycleOptions& life = {});
+    bbt_co_async result<ObjectHandle> CoCreateComponent(
+        TypeId type_id, std::string instance_name, std::any config = {},
+        const ComponentOptions& placement = {}, const LifecycleOptions& life = {});
+
     /**
      * @brief 卸载服务。
      * @tparam S 服务类型（以 kServiceName 定位）。
@@ -147,6 +190,12 @@ public:
      */
     template <class S>
     bbt_co_async result<void> CoUninstallService(const LifecycleOptions& life = {});
+
+    /**
+     * @brief 按受管实例卸载，拒绝外 App、失效标识和仍有使用者的组件。
+     */
+    bbt_co_async result<void> CoUninstall(const ObjectHandle& handle, const LifecycleOptions& life = {});
+    bbt_co_async result<void> CoUninstallById(const ObjectId& id, const LifecycleOptions& life = {});
     /**
      * @brief 登记 Actor 类型（不创建实例）。
      * @tparam A Actor 类型，必须继承 CoActor 并声明非空 kActorType。
@@ -157,7 +206,9 @@ public:
     template <class A>
     bbt_co_async result<void> CoRegisterActorType(ActorOptions options = {});
 
-    /** @brief CoRegisterActorType 的兼容入口。 */
+    /**
+     * @brief CoRegisterActorType 的兼容入口。
+     */
     template <class A>
     bbt_co_async result<void> CoInstallActor(ActorOptions options = {});
     /**
@@ -170,10 +221,15 @@ public:
 
     /**
      * @brief 按服务名查非拥有句柄。
-     * @param service 服务名（kServiceName）。
+     * @param service 实例名（默认 kServiceName）。
      * @return 成功 ObjectHandle；未注册 NotFound。
      */
     result<ObjectHandle> FindService(std::string_view service) const;
+
+    /**
+     * @brief 按本 App 的实例 ID 查询；失效或外 App 的 ID 返回 NotFound。
+     */
+    result<ObjectHandle> FindObject(const ObjectId& id) const;
     /**
      * @brief 按 ActorId 查非拥有句柄。
      * @param id (type, key)。
@@ -190,6 +246,11 @@ public:
     template <class C>
     result<ObjectHandle> FindComponent(
         std::string_view name, const ComponentOptions& placement = {}) const;
+
+    /**
+     * @brief 按归属与实例名查组件；多个类型同名时返回 InvalidArgument。
+     */
+    result<ObjectHandle> FindComponent(std::string_view name, const ComponentOptions& placement = {}) const;
 
     /**
      * @brief 把组件绑定给 subject 并发放类型化句柄。
@@ -212,16 +273,42 @@ public:
         const ObjectHandle& subject, std::string_view name,
         const ComponentOptions& placement = {},
         const LifecycleOptions& life = {});
+
     /**
-     * @brief 原子替换 subject 的 (C, slot) 所指实例。
+     * @brief 将指定组件实例绑定到独立命名的角色。
+     */
+    template <class C>
+    bbt_co_async result<ComponentHandle<C>> CoBindComponent(
+        const ObjectHandle& subject, std::string_view role, std::string_view target_name,
+        const ComponentOptions& placement, const LifecycleOptions& life = {});
+
+    /**
+     * @brief 按角色装配；句柄或 ID 均须属于本 App，target 必须是组件实例。
+     */
+    bbt_co_async result<void> CoBindRole(const ObjectHandle& subject, std::string_view role, const ObjectHandle& target);
+    bbt_co_async result<void> CoBindRoleById(const ObjectId& subject_id, std::string_view role, const ObjectId& target_id);
+
+    /**
+     * @brief 原子切换角色；校验失败保留旧关系，已发放的旧借用可继续完成。
+     */
+    bbt_co_async result<void> CoRebindRole(const ObjectHandle& subject, std::string_view role, const ObjectHandle& new_target);
+
+    /**
+     * @brief 摘除角色并排空该代；正在启动、运行或暂停的必需角色不可直接摘除。
+     */
+    bbt_co_async result<void> CoUnbindRole(const ObjectHandle& subject, std::string_view role, const LifecycleOptions& life = {});
+
+    /**
+     * @brief 原子替换 subject 的角色所指实例；当前与新供给均须为 C。
      * @return 新绑定的快照；验证失败时保留原关系。
      */
     template <class C>
     bbt_co_async result<ComponentHandle<C>> CoRebindComponent(
         const ObjectHandle& subject, std::string_view slot, std::string_view target_name,
         const ComponentOptions& placement = {});
+
     /**
-     * @brief 摘除 subject 的 (C, slot) 关系并锁外通知。
+     * @brief 摘除 subject 指定角色的 C 类型绑定并锁外通知。
      * placement 匹配当前目标归属。已取得的 Borrow 可继续使用原资源。
      */
     template <class C>
@@ -418,43 +505,45 @@ private:
     /**
      * Install/Uninstall 的类型擦除执行体。
      */
-    result<void> _InstallComponentImpl(
+    result<ObjectHandle> _InstallComponentImpl(
         const std::type_info& ctype, std::string name,
         const ComponentOptions& placement, const LifecycleOptions& life,
-        std::function<CoComponent*(detail::ConstructKey)> make,
-        std::function<void(CoComponent*)> destroy);
-    result<void> _UninstallComponentImpl(
-        const std::type_info& ctype, std::string_view name,
-        const ComponentOptions& placement, const LifecycleOptions& life);
+        const std::function<result<CoComponent*>(detail::ConstructKey)>& make,
+        void (*destroy)(CoComponent*));
+    result<ObjectHandle> _InstallServiceImpl(
+        const detail::RegisteredType& type, std::string name, ServiceOptions options);
+    result<void> _UninstallServiceImpl(const ObjectId& id, bbt::co::Deadline deadline);
+    result<ObjectHandle> _FindServiceImpl(std::string_view name, const std::type_info* type) const;
 
-    result<void> _InstallService(
-        const std::type_info& type, std::string name, ServiceOptions options,
-        RpcMethodTable (*build_table)(),
-        std::function<CoServiceBase*(detail::ConstructKey)> make,
-        std::function<void(CoServiceBase*)> destroy);
-    result<void> _InstallServiceImpl(
-        const std::type_info& stype, std::string service_name,
-        const ServiceOptions& options,
-        std::function<CoServiceBase*(detail::ConstructKey)> make,
-        std::function<void(CoServiceBase*)> destroy,
-        const std::vector<detail::ComponentBindingDecl>& decls);
-    result<void> _UninstallServiceImpl(std::string_view type_name,
-                                       const LifecycleOptions& life);
+    template <class T, class Base>
+    static result<Base*> _ConstructConfigured(detail::ConstructKey key, const detail::ConfigParser& parser, std::any config);
+
+    template <class T, class Base, class Spec>
+    static result<detail::RegisteredType> _MakeType(std::string type_key, Spec spec);
+
+    result<ObjectHandle> _CreateComponentImpl(
+        result<std::shared_ptr<const detail::RegisteredType>> type, std::string name, std::any config,
+        const ComponentOptions& placement, const LifecycleOptions& life);
+    result<ObjectHandle> _CreateServiceImpl(
+        result<std::shared_ptr<const detail::RegisteredType>> type, std::string name, ServiceOptions options);
 
     result<void> _RegisterActorType(const std::type_info& atype, std::string actor_type);
     result<void> _UninstallActorTypeImpl(std::string_view actor_type,
                                          const LifecycleOptions& life);
 
-    result<detail::ComponentBindingSnapshot> _BindComponentImpl(
-        const std::type_info& ctype, const ObjectHandle& subject,
-        std::string_view slot, std::string_view target_name,
-        const ComponentOptions& placement, bool replace);
+    result<detail::ComponentBindingSnapshot> _BindNamedComponent(
+        const std::type_info& ctype, const ObjectHandle& subject, std::string_view role,
+        std::string_view target_name, const ComponentOptions& placement, bool replace);
+    result<detail::ComponentBindingSnapshot> _BindRoleImpl(
+        const ObjectHandle& subject, std::string_view role, bool replace,
+        const ObjectHandle* target, const std::type_info* named_type = nullptr,
+        std::string_view target_name = {}, const ComponentOptions* placement = nullptr);
     result<void> _UnbindComponentImpl(
-        const std::type_info& ctype, const ObjectHandle& subject,
-        std::string_view slot, const ComponentOptions& placement,
+        const std::type_info* ctype, const ObjectHandle& subject,
+        std::string_view slot, const ComponentOptions* placement,
         const LifecycleOptions* drain);
     result<ObjectHandle> _FindComponentImpl(
-        const std::type_info& ctype, std::string_view name,
+        const std::type_info* ctype, std::string_view name,
         const ComponentOptions& placement) const;
 
     /**
@@ -471,6 +560,9 @@ private:
      * 生命周期转换体：仅由已通过门禁的 Co 入口调用。
      */
     result<void> _StartImpl(const LifecycleOptions& life);
+    template <class T>
+    result<void> _StartObject(const ObjectId& id, bbt::co::Deadline deadline,
+                              bool installing, bool& dependency_rejected);
     /**
      * 启动失败回退：对已启动对象（组件/服务）按逆序执行完整收口
      * （borrow 排空 → OnStop → OnUninstall → 销毁），不销毁失败对象与
@@ -495,10 +587,6 @@ private:
      * 路由门/策略/发送实现全部在状态内。真实出站可挂起当前协程。
      */
     CoServiceBase::RpcSendFn _MakeEgress();
-    /**
-     * 把出站注入点绑定到指定服务对象（安装路径与运行期补装共用）。
-     */
-    void _BindEgressToService(const std::string& service_name);
 
     /**
      * 启动期网络绑定：按 Registry 服务对象构建分发表项（含有序入口装配与
@@ -535,7 +623,7 @@ private:
     result<void> _FinishService(const ObjectId& id, const char* operation,
                                 ObjectState incomplete_state);
     result<void> _DestroyComponent(const ObjectId& id,
-                                   bbt::co::Deadline deadline);
+                                   bbt::co::Deadline deadline, bool uninstall = false);
     void _DestroyActor(const ObjectId& id, bbt::co::Deadline deadline);
     /**
      * 记录清理失败的原因，标记未完成并结束本次操作。
@@ -550,14 +638,15 @@ private:
      * Service；Actor scope 的 owner 必须是已创建 actor 实例；App scope
      * 不允许显式 owner。
      */
-    result<void> _ValidateOwner(const ComponentOptions& placement,
-                                ObjectId* out_owner_id);
+    result<void> _ValidateOwnerLocked(const ComponentOptions& placement,
+                                      ObjectId* out_owner_id) const;
+
     /**
      * 组件→组件依赖环检查（锁内）：subject 是 CoComponent 时，加入
-     * (subject → target) 边不得成环。返回 true 表示成环。
+     * (subject → target) 边不得成环。无环时返回空字符串。
      */
-    bool _WouldFormCycleLocked(const ObjectId& subject_id,
-                               const ObjectId& target_id) const;
+    std::string _FindDependencyCycleLocked(const ObjectId& subject_id,
+                                           const ObjectId& target_id) const;
 
     const AppOptions m_options;
     const bbt::co::CoObjectInfo m_object_info;

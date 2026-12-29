@@ -59,8 +59,22 @@ class CoServiceBase;
 class CoComponent;
 class CoActor;
 class CoApp;
+class RpcMethodTable;
 
 namespace detail {
+
+using ConfigParser = std::function<result<std::any>(std::string_view)>;
+
+struct RegisteredType {
+    TypeInfo info;
+    const std::type_info* cpp_type;
+    ConfigParser parse;
+    result<CoComponent*> (*make_component)(ConstructKey, const ConfigParser&, std::any) = nullptr;
+    void (*delete_component)(CoComponent*) = nullptr;
+    result<CoServiceBase*> (*make_service)(ConstructKey, const ConfigParser&, std::any) = nullptr;
+    void (*delete_service)(CoServiceBase*) = nullptr;
+    RpcMethodTable (*build_methods)() = nullptr;
+};
 
 /**
  * @brief 一条组件绑定的簿记：谁绑了、代际、是否还接受新借用。
@@ -131,6 +145,8 @@ public:
      */
     std::shared_ptr<void> object;
     const std::type_info* object_type = nullptr;
+    std::shared_ptr<const RegisteredType> registered_type;
+    bool cascade_lifecycle = false;
 
     /**
      * 绑定与旧 Borrow 的计数独立于普通 shared_ptr。
@@ -318,7 +334,13 @@ public:
     result<RegistryEntry*> CreateEntryLocked(
         ObjectKind kind, std::string type_name, std::string name,
         ComponentScope scope, ObjectId owner_id,
-        const std::type_info& object_type, const std::shared_ptr<void>& object);
+        const std::type_info& object_type, const std::shared_ptr<void>& object,
+        bool cascade_lifecycle = false);
+
+    result<TypeId> RegisterType(RegisteredType type);
+    result<std::shared_ptr<const RegisteredType>> GetType(std::string_view key) const;
+    result<std::shared_ptr<const RegisteredType>> GetType(TypeId id) const;
+    std::shared_ptr<const RegisteredType> FindCppTypeLocked(const std::type_info& type) const;
 
     RegistryEntry* FindEntryLocked(std::string_view id);
     const RegistryEntry* FindEntryLocked(std::string_view id) const;
@@ -332,6 +354,11 @@ public:
                                        std::string_view name);
     RegistryEntry* FindActorLocked(const std::string& type,
                                    const std::string& key);
+    RegistryEntry* FindServiceLocked(std::string_view name);
+    result<RegistryEntry*> FindUntypedComponentLocked(ComponentScope scope,
+                                                      const ObjectId& owner_id,
+                                                      std::string_view name);
+    result<RegistryEntry*> ResolveHandleLocked(const ObjectHandle& handle);
 
     /**
      * 统一状态推进（锁内）：记录 revision/last_error 并收集目标观察者回调
@@ -403,9 +430,11 @@ public:
      * active 边会留下指向已销毁 subject 的悬挂关系）。
      */
     std::pair<RegistryEntry*, Binding*> FindBindingLocked(
-        const ObjectId& subject_id, const std::type_info& type,
+        const ObjectId& subject_id, const std::type_info* type,
         std::string_view slot, const ComponentOptions* placement = nullptr,
         bool pending_drain = false);
+    const DependencySpec* FindDependencyLocked(const RegistryEntry& subject, std::string_view role) const;
+    result<void> ValidateActivationLocked(const RegistryEntry& subject);
     ComponentBindingSnapshot SnapshotBindingLocked(const RegistryEntry& target,
                                                    std::uint64_t generation);
     result<std::uint64_t> BindLocked(RegistryEntry& target,
@@ -507,7 +536,7 @@ public:
     using ComponentDependencies = std::unordered_map<ObjectId, std::vector<ObjectId>>;
     ComponentDependencies ComponentDependenciesLocked() const;
     std::vector<ObjectId> ComponentStartOrderLocked(const ComponentDependencies& deps, bool* had_cycle = nullptr) const;
-    bool HasComponentDependentsLocked(const RegistryEntry& target) const;
+    void ReleaseCleanupDependenciesLocked(const ObjectId& subject_id);
 
     /**
      * ---- Uninstall ----
@@ -600,7 +629,6 @@ private:
     void _WaitObserversDone(const std::function<bool()>& done) noexcept;
     WaitList m_borrow_waiters;
     WaitList m_observer_waiters;
-    ObjectId NextIdLocked(ObjectKind kind);
     static const char* KindPrefix(ObjectKind kind) noexcept;
 
     Limits m_limits;
@@ -617,6 +645,7 @@ private:
      */
     std::condition_variable m_cv;
     std::deque<RegistryEntry> m_entries;
+    std::vector<std::shared_ptr<const RegisteredType>> m_types;
     /**
      * id → deque 下标
      */
@@ -624,7 +653,6 @@ private:
     std::map<std::uint64_t, ObserverRecord> m_observers;
     std::uint64_t m_next_observer_id = 1;
     std::uint64_t m_next_generation = 1;
-    std::uint64_t m_next_id_seq = 0;
     /**
      * bounded ring
      */

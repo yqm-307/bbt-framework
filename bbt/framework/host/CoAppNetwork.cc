@@ -57,21 +57,6 @@ CoServiceBase::RpcSendFn CoApp::_MakeEgress() {
     };
 }
 
-void CoApp::_BindEgressToService(const std::string& service_name) {
-    /**
-     * 出站注入点经 Registry 受管对象安装：锁内取对象指针，锁外绑定
-     * （对象销毁排在 owner 释放之后；安装路径刚刚经 owner 创建成功）。
-     */
-    std::unique_lock<std::mutex> lk(m_registry->Mutex());
-    auto* e = m_registry->FindByTypeNameLocked(ObjectKind::Service,
-                                               service_name);
-    if (!e)
-        return;
-    auto* svc = static_cast<CoServiceBase*>(e->object.get());
-    lk.unlock();
-    svc->_BindNetwork(_MakeEgress());
-}
-
 bbt_co_async result<void> CoApp::_StartNetworkPhase(bbt::co::Deadline deadline) {
     std::map<std::string, InboundDispatcher::ServiceBinding> dispatch;
     {
@@ -102,8 +87,7 @@ bbt_co_async result<void> CoApp::_StartNetworkPhase(bbt::co::Deadline deadline) 
              * 已持有旧记录的派发继续使用原绑定。
              */
             std::unique_lock<std::mutex> rlk(m_registry->Mutex());
-            auto* e = m_registry->FindByTypeNameLocked(ObjectKind::Service,
-                                                       name);
+            auto* e = m_registry->FindServiceLocked(name);
             if (!e)
                 return result<void>::err(MakeError(ErrorCode::InternalError,
                                                    "network bind: service entry vanished: " + name));

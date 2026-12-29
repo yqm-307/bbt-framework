@@ -73,9 +73,16 @@ const char* Registry::KindPrefix(ObjectKind kind) noexcept {
     return "object";
 }
 
-ObjectId Registry::NextIdLocked(ObjectKind kind) {
-    return std::string(KindPrefix(kind)) + ":" +
-           std::to_string(m_next_id_seq++);
+namespace {
+
+/**
+ * 只签发不重复的进程内标识；对象与类型目录仍由各自 Registry 持有和解析。
+ */
+std::uint64_t IssueRegistryId() noexcept {
+    static std::atomic<std::uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
+
 }
 
 bbt::co::WaitStatus Registry::WaitList::WaitUntilReady(std::mutex& mutex,
@@ -125,13 +132,14 @@ void Registry::WaitList::NotifyAll(std::unique_lock<std::mutex> lock,
 result<RegistryEntry*> Registry::CreateEntryLocked(
     ObjectKind kind, std::string type_name, std::string name,
     ComponentScope scope, ObjectId owner_id,
-    const std::type_info& object_type, const std::shared_ptr<void>& object) {
+    const std::type_info& object_type, const std::shared_ptr<void>& object,
+    bool cascade_lifecycle) {
     if (CountObjectsLocked() >= m_limits.max_objects)
         return result<RegistryEntry*>::err(MakeError(ErrorCode::Overloaded,
                                                      "registry: object limit reached"));
 
     RegistryEntry e;
-    e.id = NextIdLocked(kind);
+    e.id = std::string(KindPrefix(kind)) + ":" + std::to_string(IssueRegistryId());
     e.generation = m_next_generation++;
     e.kind = kind;
     e.type_name = std::move(type_name);
@@ -141,6 +149,10 @@ result<RegistryEntry*> Registry::CreateEntryLocked(
     e.state = ObjectState::Created;
     e.object = object;
     e.object_type = &object_type;
+    e.registered_type = FindCppTypeLocked(object_type);
+    if (e.registered_type)
+        e.type_name = e.registered_type->info.type_key;
+    e.cascade_lifecycle = cascade_lifecycle;
 
     m_entries.push_back(std::move(e));
     const std::size_t idx = m_entries.size() - 1;
@@ -166,6 +178,59 @@ result<RegistryEntry*> Registry::CreateEntryLocked(
     }
 #endif
     return result<RegistryEntry*>::ok(&m_entries[idx]);
+}
+
+result<TypeId> Registry::RegisterType(RegisteredType type) {
+    const auto& key = type.info.type_key;
+    if (key.empty())
+        return result<TypeId>::err(MakeError(ErrorCode::InvalidArgument, "RegisterType: empty type key"));
+    std::unordered_set<std::string_view> roles;
+    for (const auto& dep : type.info.dependencies) {
+        if (dep.role.empty() || !roles.insert(dep.role).second || (!dep.cpp_type && dep.type_key.empty()))
+            return result<TypeId>::err(MakeError(ErrorCode::InvalidArgument,
+                                                 "RegisterType '" + key + "': invalid or duplicate role '" + dep.role + "'"));
+    }
+
+    /* 工厂可能持有业务捕获；局部 owner 比锁先构造，失败时也在锁外析构。 */
+    auto entry = std::make_shared<RegisteredType>(std::move(type));
+    const auto& entry_key = entry->info.type_key;
+    std::lock_guard<std::mutex> lk(m_mtx);
+    for (const auto& existing : m_types) {
+        if (existing->info.type_key == entry_key || *existing->cpp_type == *entry->cpp_type)
+            return result<TypeId>::err(MakeError(ErrorCode::InvalidArgument,
+                                                 "RegisterType '" + entry_key + "': conflicts with '" + existing->info.type_key + "'"));
+    }
+    entry->info.id = TypeId{IssueRegistryId()};
+    m_types.push_back(entry);
+    return result<TypeId>::ok(entry->info.id);
+}
+
+result<std::shared_ptr<const RegisteredType>> Registry::GetType(std::string_view key) const {
+    std::lock_guard<std::mutex> lk(m_mtx);
+    for (const auto& type : m_types) {
+        if (type->info.type_key == key)
+            return result<std::shared_ptr<const RegisteredType>>::ok(type);
+    }
+    return result<std::shared_ptr<const RegisteredType>>::err(MakeError(ErrorCode::NotFound,
+                                                                        "type key not registered: '" + std::string(key) + "'"));
+}
+
+result<std::shared_ptr<const RegisteredType>> Registry::GetType(TypeId id) const {
+    std::lock_guard<std::mutex> lk(m_mtx);
+    for (const auto& type : m_types) {
+        if (type->info.id == id)
+            return result<std::shared_ptr<const RegisteredType>>::ok(type);
+    }
+    return result<std::shared_ptr<const RegisteredType>>::err(MakeError(ErrorCode::NotFound,
+                                                                        "type ID not registered in this App: " + std::to_string(id.value)));
+}
+
+std::shared_ptr<const RegisteredType> Registry::FindCppTypeLocked(const std::type_info& type) const {
+    for (const auto& entry : m_types) {
+        if (*entry->cpp_type == type)
+            return entry;
+    }
+    return {};
 }
 
 RegistryEntry* Registry::FindEntryLocked(std::string_view id) {
@@ -201,6 +266,40 @@ RegistryEntry* Registry::FindComponentLocked(
     return nullptr;
 }
 
+result<RegistryEntry*> Registry::FindUntypedComponentLocked(
+    ComponentScope scope, const ObjectId& owner_id, std::string_view name) {
+    RegistryEntry* match = nullptr;
+    for (auto& e : m_entries) {
+        if (e.kind != ObjectKind::Component || e.scope != scope || e.owner_id != owner_id || e.name != name)
+            continue;
+        if (match)
+            return result<RegistryEntry*>::err(MakeError(ErrorCode::InvalidArgument,
+                                                         "FindComponent: ambiguous instance '" + std::string(name) + "' (" + match->type_name + ", " + e.type_name + ")"));
+        match = &e;
+    }
+    if (!match)
+        return result<RegistryEntry*>::err(MakeError(ErrorCode::NotFound,
+                                                     "FindComponent: instance not found: '" + std::string(name) + "'"));
+    return result<RegistryEntry*>::ok(match);
+}
+
+RegistryEntry* Registry::FindServiceLocked(std::string_view name) {
+    for (auto& e : m_entries) {
+        if (e.kind == ObjectKind::Service && e.name == name)
+            return &e;
+    }
+    return nullptr;
+}
+
+result<RegistryEntry*> Registry::ResolveHandleLocked(const ObjectHandle& handle) {
+    if (!OwnsHandle(handle))
+        return result<RegistryEntry*>::err(MakeError(ErrorCode::InvalidArgument, "object handle belongs to another or expired App"));
+    auto* e = FindEntryLocked(handle.Id());
+    if (!e || e->generation != handle.Generation())
+        return result<RegistryEntry*>::err(MakeError(ErrorCode::NotFound, "stale object handle: " + handle.Id()));
+    return result<RegistryEntry*>::ok(e);
+}
+
 RegistryEntry* Registry::FindActorLocked(const std::string& type,
                                          const std::string& key) {
     for (auto& e : m_entries) {
@@ -214,13 +313,15 @@ RegistryEntry* Registry::FindActorLocked(const std::string& type,
 
 RegistryEntry* Registry::FindByTypeNameLocked(ObjectKind kind,
                                               std::string_view type_name) {
+    RegistryEntry* match = nullptr;
     for (auto& e : m_entries) {
-        if (e.kind != kind)
+        if (e.kind != kind || e.type_name != type_name)
             continue;
-        if (e.type_name == type_name)
-            return &e;
+        if (match)
+            return nullptr;
+        match = &e;
     }
-    return nullptr;
+    return match;
 }
 
 std::size_t Registry::CountBindingsLocked() const {
@@ -569,7 +670,7 @@ result<AppObjectAddress> Registry::AddressOf(const RegistryEntry& e) {
     switch (e.kind) {
     case ObjectKind::Service:
         return result<AppObjectAddress>::ok(
-            AppObjectAddress::Service(e.type_name));
+            AppObjectAddress::Service(e.name));
     case ObjectKind::Actor:
         return result<AppObjectAddress>::ok(
             AppObjectAddress::Actor(e.type_name, e.name));
@@ -596,10 +697,10 @@ result<MailBox> Registry::MailBoxOf(const ObjectHandle& h) const {
 }
 
 std::pair<RegistryEntry*, Binding*> Registry::FindBindingLocked(
-    const ObjectId& subject_id, const std::type_info& type,
+    const ObjectId& subject_id, const std::type_info* type,
     std::string_view slot, const ComponentOptions* placement, bool pending_drain) {
     for (auto& entry : m_entries) {
-        if (entry.kind != ObjectKind::Component || *entry.object_type != type)
+        if (entry.kind != ObjectKind::Component || (type && *entry.object_type != *type))
             continue;
         if (placement && (entry.scope != placement->Scope() ||
                           (placement->Owner() && entry.owner_id != placement->Owner()->Id())))
@@ -611,6 +712,28 @@ std::pair<RegistryEntry*, Binding*> Registry::FindBindingLocked(
         }
     }
     return {};
+}
+
+const DependencySpec* Registry::FindDependencyLocked(const RegistryEntry& subject, std::string_view role) const {
+    if (subject.registered_type) {
+        for (const auto& dep : subject.registered_type->info.dependencies) {
+            if (dep.role == role)
+                return &dep;
+        }
+    }
+    return nullptr;
+}
+
+result<void> Registry::ValidateActivationLocked(const RegistryEntry& subject) {
+    if (subject.registered_type) {
+        for (const auto& dep : subject.registered_type->info.dependencies) {
+            const auto [target, binding] = FindBindingLocked(subject.id, nullptr, dep.role);
+            if ((!target && dep.required) || (target && (target->gate_closed || target->state != ObjectState::Running)))
+                return result<void>::err(MakeError(ErrorCode::NotFound,
+                                                   "Start '" + subject.name + "': dependency not ready for role '" + dep.role + "'"));
+        }
+    }
+    return result<void>::ok();
 }
 
 ComponentBindingSnapshot Registry::SnapshotBindingLocked(
@@ -671,12 +794,13 @@ void Registry::RetireBindingLocked(RegistryEntry& target, Binding& binding, bool
 }
 
 void Registry::RetireSubjectBindingsLocked(const ObjectId& subject_id) {
-    const bool component_subject = FindEntryLocked(subject_id)->kind == ObjectKind::Component;
+    const auto kind = FindEntryLocked(subject_id)->kind;
+    const bool preserve_order = kind == ObjectKind::Component || kind == ObjectKind::Service;
     for (auto& target : m_entries) {
         auto& bindings = target.bindings;
         for (auto& binding : bindings) {
             if (binding.subject_id == subject_id) {
-                if (component_subject && !binding.retiring)
+                if (preserve_order && !binding.retiring)
                     binding.cleanup_dependency = true;
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
                 RecordBindingRetiring(binding);
@@ -940,13 +1064,19 @@ Registry::ComponentDependencies Registry::ComponentDependenciesLocked() const {
     return deps;
 }
 
-bool Registry::HasComponentDependentsLocked(const RegistryEntry& target) const {
-    return std::any_of(target.bindings.begin(), target.bindings.end(), [&](const Binding& binding) {
-        if (binding.cleanup_dependency)
-            return true;
-        const auto* subject = FindEntryLocked(binding.subject_id);
-        return !binding.retiring && subject && subject->kind == ObjectKind::Component;
-    });
+void Registry::ReleaseCleanupDependenciesLocked(const ObjectId& subject_id) {
+    for (auto& target : m_entries) {
+        auto& bindings = target.bindings;
+        const auto end = std::remove_if(bindings.begin(), bindings.end(), [&](const Binding& binding) {
+            const bool erase = binding.cleanup_dependency && binding.subject_id == subject_id;
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+            if (erase)
+                EndBindingRelation(binding);
+#endif
+            return erase;
+        });
+        bindings.erase(end, bindings.end());
+    }
 }
 
 std::vector<ObjectId> Registry::ComponentStartOrderLocked(
@@ -1015,20 +1145,8 @@ std::pair<std::shared_ptr<void>,
           ObserverEvents>
 Registry::FinishDestroyLocked(RegistryEntry& e) {
     auto events = SetStateLocked(e, ObjectState::Destroyed);
-    if (e.kind == ObjectKind::Component) {
-        for (auto& target : m_entries) {
-            auto& bindings = target.bindings;
-            bindings.erase(std::remove_if(bindings.begin(), bindings.end(), [&](const Binding& binding) {
-                               const bool erase = binding.cleanup_dependency && binding.subject_id == e.id;
-#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-                               if (erase)
-                                   EndBindingRelation(binding);
-#endif
-                               return erase;
-                           }),
-                           bindings.end());
-        }
-    }
+    if (e.kind == ObjectKind::Component)
+        ReleaseCleanupDependenciesLocked(e.id);
     m_index.erase(e.id);
     auto it = m_entries.begin();
     for (; it != m_entries.end(); ++it) {

@@ -5,6 +5,7 @@
  * 对象由 CoApp 的注册表持有；复制句柄不会延长对象寿命。
  */
 
+#include <any>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -15,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <typeinfo>
 #include <utility>
 #include <vector>
@@ -175,6 +177,113 @@ enum class ObjectKind {
     Actor,
     Component
 };
+
+/**
+ * @brief 类型目录标识；只能在签发它的 App 中解析。
+ */
+struct TypeId {
+    std::uint64_t value = 0;
+
+    constexpr bool Valid() const noexcept { return value != 0; }
+    constexpr bool operator==(TypeId other) const noexcept { return value == other.value; }
+    constexpr bool operator!=(TypeId other) const noexcept { return !(*this == other); }
+    constexpr bool operator<(TypeId other) const noexcept { return value < other.value; }
+};
+
+/**
+ * @brief 使用者声明的角色；类型键和 C++ 类型同时给出时均须匹配。
+ */
+struct DependencySpec {
+    std::string role;
+    std::string type_key;
+    const std::type_info* cpp_type = nullptr;
+    bool required = true;
+};
+
+/**
+ * @brief 目录条目的独立快照，不持有工厂或实例。
+ */
+struct TypeInfo {
+    TypeId id;
+    std::string type_key;
+    ObjectKind kind = ObjectKind::Component;
+    std::vector<DependencySpec> dependencies;
+};
+
+namespace detail {
+
+template <class Spec>
+struct ObjectTypeSpec {
+    std::vector<DependencySpec> dependencies;
+
+    /**
+     * @brief 声明启动前必须就绪的角色。可按 C++ 类型或类型键约束目标。
+     */
+    template <class Dep>
+    Spec& RequireRole(std::string role) {
+        return AddRole({std::move(role), {}, &typeid(Dep), true});
+    }
+
+    Spec& RequireRole(std::string role, std::string type_key) {
+        return AddRole({std::move(role), std::move(type_key), nullptr, true});
+    }
+
+    /**
+     * @brief 声明非必需的角色；如果绑定，仍须满足类型与作用域约束。
+     */
+    template <class Dep>
+    Spec& OptionalRole(std::string role) {
+        return AddRole({std::move(role), {}, &typeid(Dep), false});
+    }
+
+    Spec& OptionalRole(std::string role, std::string type_key) {
+        return AddRole({std::move(role), std::move(type_key), nullptr, false});
+    }
+
+    /**
+     * @brief 为文本配置安装解析器，Options 必须精确匹配受管类型的 Options。
+     * 解析器在创建方协程中、Registry 锁外运行；不得保存传入的文本视图。
+     */
+    template <class Options>
+    Spec& SetConfigParser(std::function<result<Options>(std::string_view)> parser) {
+        static_assert(!std::is_pointer_v<Options> && std::is_copy_constructible_v<Options>);
+        if (parser) {
+            m_parse = [parse = std::move(parser)](std::string_view text) -> result<std::any> {
+                auto parsed = parse(text);
+                if (!parsed)
+                    return result<std::any>::err(std::move(parsed.error()));
+                return result<std::any>::ok(std::any(std::in_place_type<Options>, std::move(parsed.value())));
+            };
+            m_config_type = &typeid(Options);
+        } else {
+            m_parse = {};
+            m_config_type = nullptr;
+        }
+        return static_cast<Spec&>(*this);
+    }
+
+private:
+    Spec& AddRole(DependencySpec dep) {
+        dependencies.push_back(std::move(dep));
+        return static_cast<Spec&>(*this);
+    }
+
+    std::function<result<std::any>(std::string_view)> m_parse;
+    const std::type_info* m_config_type = nullptr;
+    friend class bbt::framework::CoApp;
+};
+
+}
+
+/**
+ * @brief 组件类型的依赖声明与可选的配置解析契约。
+ */
+struct ComponentTypeSpec : detail::ObjectTypeSpec<ComponentTypeSpec> {};
+
+/**
+ * @brief 服务类型的依赖声明与可选的配置解析契约。
+ */
+struct ServiceTypeSpec : detail::ObjectTypeSpec<ServiceTypeSpec> {};
 
 class ObjectHandle;
 class ObjectInfo;
@@ -627,6 +736,18 @@ public:
         m_owner = std::move(owner);
         return *this;
     }
+
+    /**
+     * @brief 设置是否随 owner 收口。私有组件默认随 owner；App 组件没有 owner。
+     */
+    ComponentOptions& SetCascadeLifecycle(bool enabled) {
+        m_cascade_lifecycle = enabled;
+        return *this;
+    }
+
+    bool CascadeLifecycle() const noexcept {
+        return m_scope != ComponentScope::App && m_cascade_lifecycle;
+    }
     /**
      * @brief 归属范围。
      */
@@ -639,6 +760,7 @@ public:
 private:
     ComponentScope m_scope = ComponentScope::App;
     std::optional<ObjectHandle> m_owner;
+    bool m_cascade_lifecycle = true;
 };
 
 /**
@@ -657,6 +779,7 @@ struct ComponentBindingDecl {
      * 组件逻辑名
      */
     std::string name;
+    std::string role;
 };
 } // namespace detail
 
@@ -692,6 +815,16 @@ struct OrderedIngressOptions {
  */
 class ServiceOptions {
 public:
+    /**
+     * @brief 设置服务构造配置；须精确匹配 S::Options，或由注册时的解析器解析文本。
+     */
+    ServiceOptions& SetConfig(std::any config) {
+        m_config = std::move(config);
+        return *this;
+    }
+
+    const std::any& Config() const noexcept { return m_config; }
+
     /**
      * @brief 本服务安装/启动等生命周期步骤的时限选项。
      */
@@ -744,6 +877,12 @@ public:
     ServiceOptions& BindComponent(std::string name);
 
     /**
+     * @brief 安装时将共享组件实例绑定到指定角色。
+     */
+    template <class C>
+    ServiceOptions& BindComponent(std::string role, std::string target_name);
+
+    /**
      * @brief 生命周期选项。
      */
     const LifecycleOptions& Life() const noexcept { return m_life; }
@@ -785,6 +924,7 @@ public:
 private:
     LifecycleOptions m_life;
     ExecutionPolicy m_execution = ExecutionPolicy::Concurrent;
+    std::any m_config;
     /**
      * 0 = 未设；Install 校验 >0
      */

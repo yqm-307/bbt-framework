@@ -39,7 +39,7 @@ detail::ObjectBase::_GetComponentLookup(const std::type_info& type,
                                         std::string_view name) const {
     if (auto registry = m_handle.m_reg.lock()) {
         std::lock_guard<std::mutex> lk(registry->Mutex());
-        auto [component, binding] = registry->FindBindingLocked(m_handle.Id(), type, name);
+        auto [component, binding] = registry->FindBindingLocked(m_handle.Id(), &type, name);
         if (component)
             return result<ComponentBindingSnapshot>::ok(
                 registry->SnapshotBindingLocked(*component, binding->generation));
