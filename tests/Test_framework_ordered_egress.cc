@@ -1,5 +1,5 @@
 /**
- * OrderedSession 发送侧测试。
+ * AC25：OrderedSession 发送侧协议，不验证本地串行队列。
  * 用例真实断言；并发用屏障构造同时进入，不用 sleep 凑时序。
  */
 #define BOOST_TEST_MAIN
@@ -79,7 +79,7 @@ const std::string* DetailValue(const fw::Error& e, const std::string& key) {
     return nullptr;
 }
 
-} // namespace
+}
 
 BOOST_AUTO_TEST_SUITE(framework_f2b1)
 

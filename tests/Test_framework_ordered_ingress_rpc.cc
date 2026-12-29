@@ -1,5 +1,6 @@
 /**
- * OrderedIngress 真实 V2 会话接线验收。
+ * AC25：OrderedIngress 真实 V2 会话接线验收；不验证本地队列调度。
+ * ActorSerial/ActorMethodAt 仅用于搭建当前接线，5.3 切换后不再依赖。
  * 覆盖无票拒绝、grant、成功执行、重复重放、内容冲突与序号缺口；
  * 入站经真实 InfraHttpHost + V2 Call（SessionFrame），出站客户端是互异身份
  * 的第二个会话 owner；不直接调用业务 handler。
@@ -241,17 +242,21 @@ struct Fixture {
                             options, fw::CoAppSeam{host, {}});
                         auto& app = *st->app_slot;
 
+
+                        /**
+                         * 5.3 随整服务执行模式退役的安装边界，不属于 AC25。
+                         */
                         const fw::ServiceOptions invalid_concurrent =
                             fw::ServiceOptions{}
                                 .SetExecution(fw::ExecutionPolicy::Concurrent)
                                 .SetMaxInflight(64)
                                 .SetOrderedIngress(fw::OrderedIngressOptions{
-                                    /*enabled*/ true, 8, 64, 65536});
+                                    true, 8, 64, 65536});
                         const auto invalid_registration = bbt_co_await
                                                               app->CoInstallService<OrderedSvc>(
                                                                   invalid_concurrent);
                         st->invalid_rejected = !invalid_registration;
-                        if (invalid_registration)
+                        if (!invalid_registration)
                             st->invalid_code =
                                 invalid_registration.error().code;
 
@@ -262,7 +267,7 @@ struct Fixture {
                                 .SetMaxSerialKeys(8)
                                 .SetSerialQueueCapacity(16)
                                 .SetOrderedIngress(fw::OrderedIngressOptions{
-                                    /*enabled*/ true, 8, 64, 65536});
+                                    true, 8, 64, 65536});
                         auto r = bbt_co_await
                                      app->CoInstallService<OrderedSvc>(service_options);
                         if (!r) {
@@ -428,7 +433,7 @@ BOOST_AUTO_TEST_CASE(ordered_ingress_loopback_replays_and_rejects_conflicts) {
     BOOST_REQUIRE(accepted);
     BOOST_CHECK_EQUAL(hits.load(), 1);
 
-    /* 邮箱先通知回复，再归还执行租约；等待租约收口后再取重放基线。 */
+    /* 重放基线：回复送出后还要等执行租约归还。 */
     const auto until = Clock::now() + std::chrono::seconds{10};
     while (fixture.App()->GetRegistryStats().active_exec_leases != 0 && Clock::now() < until)
         std::this_thread::yield();
@@ -509,7 +514,7 @@ BOOST_AUTO_TEST_CASE(ordered_direct_error_boundary_matches_replay) {
             .SetMaxSerialKeys(8)
             .SetSerialQueueCapacity(16)
             .SetOrderedIngress(fw::OrderedIngressOptions{
-                /*enabled*/ true, 8, 64, 65536});
+                true, 8, 64, 65536});
     std::map<std::string, fw::InboundDispatcher::ServiceEntry> services;
     fw::InboundDispatcher::ServiceEntry entry;
     entry.options = opts;
@@ -553,19 +558,4 @@ BOOST_AUTO_TEST_CASE(ordered_direct_error_boundary_matches_replay) {
     BOOST_CHECK_EQUAL(app_first.error().details[0].second, "INV-1");
     BOOST_CHECK(app_replay.error().details == app_first.error().details);
     BOOST_CHECK_EQUAL(hits.load(), 3);
-}
-
-BOOST_AUTO_TEST_CASE(ordered_ingress_rejects_concurrent_service_options) {
-    const fw::ServiceOptions invalid =
-        fw::ServiceOptions{}
-            .SetExecution(fw::ExecutionPolicy::Concurrent)
-            .SetMaxInflight(64)
-            .SetOrderedIngress(fw::OrderedIngressOptions{
-                /*enabled*/ true, 8, 64, 65536});
-    const auto validated = invalid.Validate();
-    BOOST_REQUIRE(!validated);
-    BOOST_CHECK_EQUAL(static_cast<int>(validated.error().code),
-                      static_cast<int>(fw::ErrorCode::InvalidArgument));
-    BOOST_CHECK(validated.error().message.find("ordered_ingress") !=
-                std::string::npos);
 }
