@@ -171,7 +171,7 @@ protected:
         return result<void>::ok();
     }
 
-    result<void> OnStart() override {
+    bbt_co_async result<void> OnStart() override {
         ++s_start;
         Emit("event=component_hook name=" + std::string(kPricingSlot) +
              " phase=start version=" + std::to_string(m_version) +
@@ -183,7 +183,7 @@ protected:
         return result<void>::ok();
     }
 
-    result<void> OnStop() override {
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
         ++s_stop;
         /**
          * 真实挂起：证明 hook 在受管协程中执行，有限 deadline 覆盖它。
@@ -249,7 +249,7 @@ protected:
         return result<void>::ok();
     }
 
-    result<void> OnStart() override {
+    bbt_co_async result<void> OnStart() override {
         Emit("event=service_hook service=catalog phase=start");
         /**
          * 这次调用固定当前价格本。后续改绑只影响下一次查找。
@@ -268,7 +268,7 @@ protected:
         return result<void>::ok();
     }
 
-    result<void> OnStop() override {
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
         Emit("event=service_hook service=catalog phase=stop");
         return result<void>::ok();
     }
@@ -315,12 +315,12 @@ protected:
         return result<void>::ok();
     }
 
-    result<void> OnStart() override {
+    bbt_co_async result<void> OnStart() override {
         Emit("event=service_hook service=cart phase=start");
         return result<void>::ok();
     }
 
-    result<void> OnStop() override {
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
         Emit("event=service_hook service=cart phase=stop");
         return result<void>::ok();
     }

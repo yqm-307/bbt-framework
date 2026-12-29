@@ -110,7 +110,8 @@
 #include <bbt/framework/internal/CoAppSeam.hpp>
 #include <bbt/framework/internal/ErrorDomainRule.hpp>
 #include <bbt/framework/internal/InfraHttpHost.hpp>
-#include <bbt/framework/internal/NetworkHost.hpp>
+#include "TestNetworkHostStub.hpp"
+#include "TestEngineFixture.hpp"
 #include <bbt/framework/internal/Registry.hpp>
 #include <bbt/framework/internal/RpcBridge.hpp>
 
@@ -667,7 +668,7 @@ private:
 };
 
 /**
- * "acct"：ActorSerial；actor key 取自第一个位置参数
+ * "acct"：SerialByKey；actor key 取自第一个位置参数
  * （客户端填 "acct-<v>"）。Xfer 在远端（echo.slow）等待，XferFast 走
  * 即时远端；事件日志证明同 key 不重入、异 key 并发。
  */
@@ -732,9 +733,9 @@ public:
     }
 
     static constexpr auto kRpcMethods = fw::RpcMethods(
-        fw::ActorMethodAt<&AcctSvc::Xfer, std::string>("xfer"),
-        fw::ActorMethodAt<&AcctSvc::XferFast, std::string>("xfer_fast"),
-        fw::ActorMethodAt<&AcctSvc::WaitEcho, std::string>("wait_echo"));
+        fw::KeyedMethodAt<&AcctSvc::Xfer, std::string>("xfer"),
+        fw::KeyedMethodAt<&AcctSvc::XferFast, std::string>("xfer_fast"),
+        fw::KeyedMethodAt<&AcctSvc::WaitEcho, std::string>("wait_echo"));
 
 protected:
     ~AcctSvc() noexcept override = default;
@@ -755,7 +756,7 @@ fw::ServiceOptions ConcurrentOpts() {
 
 fw::ServiceOptions ActorOpts(std::size_t serial_queue_capacity = 16) {
     return fw::ServiceOptions{}
-        .SetExecution(fw::ExecutionPolicy::ActorSerial)
+        .SetExecution(fw::ExecutionPolicy::SerialByKey)
         .SetMaxInflight(64)
         .SetMaxSerialKeys(8)
         .SetSerialQueueCapacity(serial_queue_capacity);
@@ -871,6 +872,9 @@ std::vector<std::shared_ptr<Spinner>> g_spinners;
  * run 先于 app/host 收尾。
  */
 struct AppBox {
+    std::unique_ptr<framework_test::TestEngineFixture> server_engine;
+    std::unique_ptr<framework_test::TestEngineFixture> egress_engine;
+    std::unique_ptr<framework_test::TestEngineFixture> client_engine;
     std::shared_ptr<fw::InfraHttpHost> host;
     /**
      * app 测试缝出站使用的会话 owner：identity 与 app 互异，避免 V2
@@ -914,24 +918,23 @@ struct AppBox {
      * REQUIRE 早退路径同样走这里，保证不 terminate、不留运行中调度器。
      */
     void Stop() {
+        if (!app_slot)
+            return;
         for (auto& s : g_spinners)
             s->release.store(true, std::memory_order_release);
         if (g_probe)
             g_probe->CompleteAll();
         after_first_stop->CountDown();
-        /**
-         * infra 关闭是同步契约：Close() 返回即物理释放，无需等待收束。
-         */
         if (client_rt)
-            client_rt->Close();
+            framework_test::CloseTestHost(*client_rt);
         if (egress_rt)
-            egress_rt->Close();
+            framework_test::CloseTestHost(*egress_rt);
         if (App())
             App()->RequestShutdown();
         if (run)
             JoinRun(run);
         if (host)
-            host->Close();
+            framework_test::CloseTestHost(*host);
     }
 };
 
@@ -1020,12 +1023,6 @@ void InstallAdmissionForTest(
         });
 }
 
-std::shared_ptr<fw::InfraHttpHost> MakeHost(
-    const inf::NetworkLimits& limits, const std::string& identity) {
-    return std::make_shared<fw::InfraHttpHost>(
-        limits, inf::ListenAddress{"127.0.0.1", 0}, identity);
-}
-
 /**
  * incoming_timeout 决定入站 ctx 的预算（accept 时刻 + timeout）；
  * routed 列出允许出站的服务名（路由门白名单）；register_fn 注册服务。
@@ -1036,7 +1033,8 @@ AppBox StartApp(std::chrono::milliseconds incoming_timeout,
                 const std::function<fw::result<void>(fw::CoApp&)>& register_fn) {
     AppBox box;
     const auto limits = Limits(incoming_timeout);
-    box.host = MakeHost(limits, "inbound-server");
+    box.server_engine = std::make_unique<framework_test::TestEngineFixture>();
+    box.host = box.server_engine->MakeHost(limits, {"127.0.0.1", 0}, "inbound-server");
     InstallAdmissionForTest(box.host, box.app_slot);
 
     /**
@@ -1045,7 +1043,8 @@ AppBox StartApp(std::chrono::milliseconds incoming_timeout,
      * 出站走真实 V2 Call；会话 owner 与 app 的 identity 互异。
      */
     auto host = box.host;
-    auto egress_rt = MakeHost(limits, "inbound-egress");
+    box.egress_engine = std::make_unique<framework_test::TestEngineFixture>();
+    auto egress_rt = box.egress_engine->MakeHost(limits, {"127.0.0.1", 0}, "inbound-egress");
     /**
      * Engine/Client 是 CoObject：必须在调度器启动后创建（见下方受管任务
      * 之后的 Create/Start）；RpcEgress 只保存宿主引用，可先构造。
@@ -1098,7 +1097,7 @@ AppBox StartApp(std::chrono::milliseconds incoming_timeout,
              limits, step_budget, routed, send = std::move(send)]() mutable {
                 try {
                     auto opts = fw::AppOptions{}
-                                    .SetLimits(64, 64, 64, 64)
+                                    .SetAppLimits({64, 64, 64})
                                     .SetShutdownBudget(step_budget)
                                     .SetLifecycleBudget(step_budget)
                                     .SetNetworkLimits(limits)
@@ -1148,19 +1147,18 @@ AppBox StartApp(std::chrono::milliseconds incoming_timeout,
     }
     BOOST_REQUIRE(box.App()->State() == fw::AppState::Running);
 
-    auto crt = MakeHost(limits, "inbound-client");
+    box.client_engine = std::make_unique<framework_test::TestEngineFixture>();
+    auto crt = box.client_engine->MakeHost(limits, {"127.0.0.1", 0}, "inbound-client");
     BOOST_REQUIRE(crt);
     box.client_rt = crt;
-    BOOST_REQUIRE(box.client_rt->Create());
-    BOOST_REQUIRE(box.client_rt->Start());
+    BOOST_REQUIRE(framework_test::StartTestHost(*box.client_rt));
     BOOST_REQUIRE(box.client_rt->has_rpc_client());
     box.client = std::make_shared<fw::RpcEgress>(box.client_rt);
 
     /**
      * 出站宿主同样在调度器启动后启动 RPC owner，并与 app 宿主使用不同 identity。
      */
-    BOOST_REQUIRE(box.egress_rt->Create());
-    BOOST_REQUIRE(box.egress_rt->Start());
+    BOOST_REQUIRE(framework_test::StartTestHost(*box.egress_rt));
     BOOST_REQUIRE(box.egress_rt->has_rpc_client());
     return box;
 }
@@ -1168,14 +1166,7 @@ AppBox StartApp(std::chrono::milliseconds incoming_timeout,
 /**
  * 直派发不经网络；空宿主允许再次 Create/Start，以验证真实 CoApp 的重复发布。
  */
-class DispatchOnlyHost final : public fw::INetworkHost {
-public:
-    fw::result<void> Create() override { return fw::result<void>::ok(); }
-    fw::result<void> Start() override { return fw::result<void>::ok(); }
-    void StopAccepting() noexcept override {}
-    fw::result<void> WaitHandlersDone(co::Deadline) override { return fw::result<void>::ok(); }
-    void Close() noexcept override {}
-};
+using DispatchOnlyHost = framework_test::NetworkHostStub;
 
 AppBox StartDispatchApp(const std::function<fw::result<void>(fw::CoApp&)>& register_fn) {
     EnsureScheduler();
@@ -1183,7 +1174,7 @@ AppBox StartDispatchApp(const std::function<fw::result<void>(fw::CoApp&)>& regis
     const auto app_slot = box.app_slot;
     BOOST_REQUIRE(RunInManagedCoroutine([app_slot] {
         auto options = fw::AppOptions{}
-                           .SetLimits(64, 64, 64, 64)
+                           .SetAppLimits({64, 64, 64})
                            .SetShutdownBudget(std::chrono::milliseconds{2000})
                            .SetLifecycleBudget(std::chrono::milliseconds{2000})
                            .SetNetworkLimits(Limits(kWait))
@@ -1347,7 +1338,7 @@ inf::rpc::Request MakeEnv(std::string service, std::string method,
 }
 
 /**
- * ActorSerial 服务的入站：第一个位置参数为 actor key，第二个为 v。
+ * SerialByKey 服务的入站：第一个位置参数为 actor key，第二个为 v。
  */
 inf::rpc::Request MakeAcctEnv(std::string method, std::string rid,
                               std::int32_t v) {
@@ -1734,33 +1725,33 @@ BOOST_AUTO_TEST_CASE(sync_close_on_control_thread) {
     /**
      * 应用运行中的默认宿主已有真实 net::Engine。
      */
-    auto runtime = box.host->egress_engine();
+    auto runtime = box.host->SharedEngine();
     BOOST_REQUIRE(runtime);
     BOOST_CHECK(runtime->Phase() == inf::net::EnginePhase::Running);
 
-    auto host2 = std::make_shared<fw::InfraHttpHost>(
+    framework_test::TestEngineFixture probe_engine;
+    auto host2 = probe_engine.MakeHost(
         Limits(std::chrono::milliseconds{30000}),
         inf::ListenAddress{"127.0.0.1", 0}, "inbound-close-probe");
     host2->InstallHandler([](inf::IncomingCallContext, inf::http::IncomingRequest) {
         return fw::result<inf::http::Response>::ok(inf::http::Response{200, {}, "ok"});
     });
-    BOOST_REQUIRE(host2->Create());
-    BOOST_REQUIRE(host2->Start());
-    auto rt2 = host2->egress_engine();
+    BOOST_REQUIRE(framework_test::StartTestHost(*host2));
+    auto rt2 = host2->SharedEngine();
     BOOST_REQUIRE(rt2);
     BOOST_CHECK(rt2->Phase() == inf::net::EnginePhase::Running);
     BOOST_CHECK(!host2->http_owner_released());
 
     host2->StopAccepting();
-    BOOST_REQUIRE(host2->WaitHandlersDone(Clock::now() + std::chrono::seconds{2}));
+    BOOST_REQUIRE(framework_test::DrainTestHost(*host2, Clock::now() + std::chrono::seconds{2}));
     BOOST_CHECK(host2->http_owner_released());
     BOOST_CHECK(rt2->Phase() == inf::net::EnginePhase::Running);
-    host2->Close();
-    BOOST_REQUIRE(host2->FinalizeNative(Clock::now() + std::chrono::seconds{2}));
+    framework_test::CloseTestHost(*host2);
+    BOOST_CHECK(rt2->Phase() == inf::net::EnginePhase::Running);
+    BOOST_REQUIRE(!probe_engine.Finish());
     BOOST_CHECK(rt2->Phase() == inf::net::EnginePhase::Stopped);
-    BOOST_CHECK(host2->egress_engine() == nullptr);
-    host2->Close();
-    BOOST_CHECK(host2->FinalizeNative(Clock::now() + std::chrono::seconds{2}));
+    BOOST_CHECK(host2->SharedEngine() == nullptr);
+    framework_test::CloseTestHost(*host2);
 
     StopApp(box);
     BOOST_CHECK(box.run->rc == kExitOk);
@@ -1841,7 +1832,7 @@ BOOST_AUTO_TEST_CASE(handler_drain_shutdown_late) {
     BOOST_CHECK(box.App()->PendingCleanup().empty());
 
     if (box.client_rt)
-        box.client_rt->Close();
+        framework_test::CloseTestHost(*box.client_rt);
 }
 
 /**
@@ -2328,6 +2319,50 @@ BOOST_AUTO_TEST_CASE(listen_trailing_chars_rejected_before_bind) {
     BOOST_CHECK(failures[0].code == fw::ErrorCode::InvalidArgument);
     BOOST_CHECK(failures[0].message.find("listen host is empty") !=
                 std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(serial_timeout_keeps_inflight_until_handler_exits) {
+    g_probe = std::make_shared<ProbeState>(1);
+    auto box = StartDispatchApp([](fw::CoApp& app) {
+        return bbt_co_await app.CoInstallService<AcctSvc>(ActorOpts().SetMaxInflight(1));
+    });
+    const auto app = box.App();
+    const auto held = g_probe->GateFor("v11-held");
+
+    /**
+     * 异 key 请求预先放行，确保拒绝来自服务在途额度，而不是邮箱背压。
+     */
+    g_probe->GateFor("v11-overloaded")->Open();
+    g_probe->GateFor("v11-recovered")->Open();
+
+    DispatchControl control;
+    control.incoming_budget = std::chrono::milliseconds{500};
+    const auto timed = SpawnDispatchDirect(app, MakeAcctEnv("wait_echo", "v11-held", 1), std::move(control));
+    BOOST_REQUIRE(timed);
+    BOOST_REQUIRE(g_probe->arrived.WaitFor(kWait));
+    BOOST_REQUIRE(timed->done.WaitFor(kWait));
+    BOOST_REQUIRE(timed->out && !*timed->out);
+    BOOST_REQUIRE(timed->out->error().code == fw::ErrorCode::TimedOut);
+
+    const auto running = app->GetDispatcherStats();
+    BOOST_REQUIRE_EQUAL(running.services.size(), 1u);
+    BOOST_REQUIRE_EQUAL(running.services.front().executing, 1u);
+    BOOST_CHECK_EQUAL(running.services.front().inflight, 1u);
+    const auto rejected = DispatchDirect(app, MakeAcctEnv("wait_echo", "v11-overloaded", 2));
+    BOOST_REQUIRE(!rejected);
+    BOOST_CHECK(rejected.error().code == fw::ErrorCode::Overloaded);
+
+    held->Open();
+    BOOST_REQUIRE(WaitUntil([&] {
+        const auto stats = app->GetDispatcherStats();
+        return stats.services.size() == 1 && stats.services.front().executing == 0 &&
+               stats.services.front().inflight == 0;
+    }));
+    const auto recovered = DecodeReply(DispatchDirect(app, MakeAcctEnv("wait_echo", "v11-recovered", 2)));
+    BOOST_REQUIRE(recovered);
+    BOOST_CHECK_EQUAL(recovered.value(), 2);
+    StopApp(box);
+    BOOST_CHECK_EQUAL(box.run->rc, kExitOk);
 }
 
 BOOST_AUTO_TEST_CASE(dispatcher_exec_lease_timeout_and_republish_stats) {

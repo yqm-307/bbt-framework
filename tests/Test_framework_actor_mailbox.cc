@@ -1,8 +1,6 @@
 /**
- * 执行策略校验矩阵、ActorSerial 缺 key 提取器启动失败、
- * Actor 邮箱保序/非重入/容量/异常续跑/Close、跨 Actor 并发。
- * 并发用例用条件变量屏障构造真实重叠窗口：handler 在 drain 协程内被
- * 屏障拦停，另一个执行体获得完整进入机会；禁止 sleep 凑时序。
+ * AC21/AC22：直接验证内部串行队列，不经服务装配或有序 RPC 协议。
+ * 历史服务配置另行分组，不算队列或协议验收证据。
  */
 #define BOOST_TEST_MAIN
 #include <boost/test/included/unit_test.hpp>
@@ -17,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <bbt/coroutine/coroutine.hpp>
@@ -127,7 +126,7 @@ struct OrderRecorder {
 
 /**
  * 全局 fixture：调度器是进程寿命单例，只 Start 一次、无 Stop；4 个静态
- * worker 保证跨 Actor 用例有真实并行度（各用例已通过 latch 确认任务跑完）。
+ * worker 提供独立调度机会。
  */
 struct SchedulerFixture {
     SchedulerFixture() {
@@ -144,7 +143,7 @@ BOOST_TEST_GLOBAL_FIXTURE(SchedulerFixture);
 namespace {
 
 /**
- * 混合声明：一个无 key 的普通方法 + 一个 ActorMethodAt。
+ * 混合声明：一个无 key 的普通方法 + 一个 KeyedMethodAt。
  */
 class MixedService final : public fw::CoService<MixedService> {
 public:
@@ -157,11 +156,11 @@ public:
     }
     static constexpr auto kRpcMethods = fw::RpcMethods(
         fw::Method<&MixedService::Unkeyed>("unkeyed"),
-        fw::ActorMethodAt<&MixedService::Keyed, std::int32_t>("keyed"));
+        fw::KeyedMethodAt<&MixedService::Keyed, std::int32_t>("keyed"));
 };
 
 /**
- * 全部方法都经 ActorMethodAt 声明。
+ * 全部方法都经 KeyedMethodAt 声明。
  */
 class AllKeyedService final : public fw::CoService<AllKeyedService> {
 public:
@@ -173,21 +172,47 @@ public:
         return fw::CoRpcResp::From(std::tuple<>{});
     }
     static constexpr auto kRpcMethods = fw::RpcMethods(
-        fw::ActorMethodAt<&AllKeyedService::A, std::int32_t>("a"),
-        fw::ActorMethodAt<&AllKeyedService::B, std::int32_t>("b"));
+        fw::KeyedMethodAt<&AllKeyedService::A, std::int32_t>("a"),
+        fw::KeyedMethodAt<&AllKeyedService::B, std::int32_t>("b"));
 };
 
 constexpr std::chrono::milliseconds kWait{5000};
 
+/**
+ * 单次协程屏障：确认等待已登记后才由测试线程放行，不占住 worker。
+ */
+class SuspendedTaskGate {
+public:
+    void Suspend() {
+        bbt::co::WaitOptions options;
+        options.deadline = std::chrono::steady_clock::now() + 2 * kWait;
+        const auto status = m_release->WaitWithCallback(options, [this] {
+            m_registered.Open();
+            return true;
+        });
+        if (status != bbt::co::WaitStatus::Completed)
+            throw std::runtime_error("queued task was not released");
+    }
+
+    bool WaitUntilSuspended() { return m_registered.WaitFor(kWait); }
+    bool Release() { return m_release->Notify() == 0; }
+
+private:
+    TestGate m_registered;
+    bbt::co::sync::CoWaiter::SPtr m_release = bbt::co::sync::CoWaiter::Create();
+};
+
 BOOST_AUTO_TEST_SUITE(framework_f2a)
 
+BOOST_AUTO_TEST_SUITE(legacy_service_configuration)
+
 /**
- * Options::Validate 合法/非法矩阵：执行策略（ServiceOptions）与
- * Actor 类型额度（ActorOptions）分别校验；错误信息指明违规字段。
+ * ServiceOptions::Validate 校验执行方式和额度；错误信息指明违规字段。
+ * 5.3 随整服务执行模式退役专属限制；有序协议自身的额度继续由接收侧测试验证。
  */
 BOOST_AUTO_TEST_CASE(validate_service_options_rules) {
     const auto actor_base = fw::ServiceOptions{}
-                                .SetExecution(fw::ExecutionPolicy::ActorSerial)
+                                .SetExecution(fw::ExecutionPolicy::SerialByKey)
                                 .SetMaxInflight(64)
                                 .SetMaxSerialKeys(16)
                                 .SetSerialQueueCapacity(64);
@@ -202,18 +227,12 @@ BOOST_AUTO_TEST_CASE(validate_service_options_rules) {
     BOOST_CHECK(concurrent.Validate());
 
     auto ordered = fw::ServiceOptions{}
-                       .SetExecution(fw::ExecutionPolicy::ActorSerial)
+                       .SetExecution(fw::ExecutionPolicy::SerialByKey)
                        .SetMaxInflight(64)
                        .SetMaxSerialKeys(16)
                        .SetSerialQueueCapacity(64)
                        .SetOrderedIngress(fw::OrderedIngressOptions{true, 4, 32, 4096});
     BOOST_CHECK(ordered.Validate());
-
-    const auto actor_opts = fw::ActorOptions{}
-                                .SetMaxActors(8)
-                                .SetMailboxCapacity(16)
-                                .SetAggregateQueueCapacity(64);
-    BOOST_CHECK(actor_opts.Validate());
 
     auto expect_invalid = [](auto r, const char* field) {
         BOOST_REQUIRE(!r);
@@ -224,7 +243,8 @@ BOOST_AUTO_TEST_CASE(validate_service_options_rules) {
     {
         auto o = actor_base;
         o.SetMaxInflight(0);
-        expect_invalid(o.Validate(), "max_inflight");
+        BOOST_CHECK(o.Validate());
+        BOOST_CHECK(fw::ServiceOptions{}.SetMaxInflight(0).Validate());
     }
     {
         auto o = actor_base;
@@ -290,70 +310,52 @@ BOOST_AUTO_TEST_CASE(validate_service_options_rules) {
         o.SetOrderedIngress(fw::OrderedIngressOptions{false, 0, 0, 1});
         expect_invalid(o.Validate(), "ordered_ingress");
     }
-    /**
-     * Actor 类型额度三项均为有限正值。
-     */
-    {
-        auto o = actor_opts;
-        o.SetMaxActors(0);
-        expect_invalid(o.Validate(), "max_actors");
-    }
-    {
-        auto o = actor_opts;
-        o.SetMailboxCapacity(0);
-        expect_invalid(o.Validate(), "mailbox_capacity");
-    }
-    {
-        auto o = actor_opts;
-        o.SetAggregateQueueCapacity(0);
-        expect_invalid(o.Validate(), "aggregate_queue_capacity");
-    }
 }
 
 /**
- * ActorSerial 服务存在无 key 提取器的方法 → 启动期校验失败。
+ * SerialByKey 服务的所有方法须有 key 提取器。
  */
 BOOST_AUTO_TEST_CASE(actor_serial_requires_key_extractor) {
     const auto mixed = fw::BuildMethodTable<MixedService>();
-    auto bad = fw::ValidateActorKeying(mixed, fw::ExecutionPolicy::ActorSerial);
+    auto bad = fw::ValidateSerialKeying(mixed, fw::ExecutionPolicy::SerialByKey);
     BOOST_REQUIRE(!bad);
     BOOST_CHECK(bad.error().code == fw::ErrorCode::InvalidArgument);
     BOOST_TEST(bad.error().message.find("unkeyed") != std::string::npos);
 
     BOOST_CHECK(
-        fw::ValidateActorKeying(mixed, fw::ExecutionPolicy::Concurrent));
-    BOOST_CHECK(fw::ValidateActorKeying(
+        fw::ValidateSerialKeying(mixed, fw::ExecutionPolicy::Concurrent));
+    BOOST_CHECK(fw::ValidateSerialKeying(
         fw::BuildMethodTable<AllKeyedService>(),
-        fw::ExecutionPolicy::ActorSerial));
+        fw::ExecutionPolicy::SerialByKey));
 }
 
-/**
- * 保序：首项用屏障拦在 handler 内，保证后续项全部排队后仍按接纳顺序处理。
- */
-BOOST_AUTO_TEST_CASE(mailbox_preserves_admission_order) {
-    auto mb = fw::ActorMailbox::Create(8);
-    TestGate entered, release;
-    TestLatch done(6);
-    OrderRecorder rec;
+BOOST_AUTO_TEST_SUITE_END()
 
-    BOOST_REQUIRE(mb->TryEnqueue([&] {
-        entered.Open();
-        release.Wait();
-        rec.Push(0);
-        done.CountDown();
+/**
+ * 消费者重入投递时，两个更早接纳的任务已排队；新项不可直接执行或插队。
+ */
+BOOST_AUTO_TEST_CASE(serial_queue_reentrant_submission_preserves_fifo) {
+    auto queue = fw::ActorMailbox::Create(4);
+    auto gate = std::make_shared<SuspendedTaskGate>();
+    auto order = std::make_shared<OrderRecorder>();
+    const std::weak_ptr<fw::ActorMailbox> weak_queue = queue;
+
+    BOOST_REQUIRE(queue->TryEnqueue([gate, order, weak_queue] {
+        order->Push(0);
+        gate->Suspend();
+        auto same_queue = weak_queue.lock();
+        if (!same_queue || !same_queue->TryEnqueue([order] { order->Push(4); }))
+            throw std::runtime_error("consumer submission was rejected");
+        order->Push(1);
     }));
-    /**
-     * 首项已进入 handler（执行中），此时再接纳的项必然全部落在等待队列。
-     */
-    BOOST_REQUIRE(entered.WaitFor(kWait));
-    for (int i = 1; i <= 5; ++i)
-        BOOST_REQUIRE(mb->TryEnqueue([&rec, &done, i] {
-            rec.Push(i);
-            done.CountDown();
-        }));
-    release.Open();
-    BOOST_REQUIRE(done.WaitFor(kWait));
-    BOOST_TEST(rec.Snapshot() == std::vector<int>({0, 1, 2, 3, 4, 5}));
+    BOOST_REQUIRE(gate->WaitUntilSuspended());
+    for (int i : {2, 3})
+        BOOST_REQUIRE(queue->TryEnqueue([order, i] { order->Push(i); }));
+
+    BOOST_CHECK(gate->Release());
+    BOOST_REQUIRE(WaitUntil([&] { return !queue->IsDraining(); }, kWait));
+    BOOST_TEST(order->Snapshot() == std::vector<int>({0, 1, 2, 3, 4}));
+    BOOST_TEST(queue->Stats().completed_total == 4u);
 }
 
 /**
@@ -445,7 +447,6 @@ BOOST_AUTO_TEST_CASE(mailbox_full_returns_overloaded) {
     auto r = mb->TryEnqueue([&] { rejected_ran = true; done.CountDown(); });
     BOOST_REQUIRE(!r);
     BOOST_CHECK(r.error().code == fw::ErrorCode::Overloaded);
-    BOOST_TEST(r.error().message.find("mailbox_capacity") != std::string::npos);
 
     const auto full = mb->Stats();
     BOOST_TEST(full.capacity == 2u);
@@ -503,72 +504,81 @@ BOOST_AUTO_TEST_CASE(mailbox_exception_continues_queue) {
 }
 
 /**
- * 跨 Actor 并发：两个邮箱的 handler 互相等对方进入执行，
- * 两侧都等到才证明执行真实重叠，而非各自跑完。
+ * 首项挂起时，同队列后项不得观察未提交状态；独立队列在放行前完成。
  */
-BOOST_AUTO_TEST_CASE(mailboxes_progress_concurrently) {
-    auto mb_a = fw::ActorMailbox::Create(4);
-    auto mb_b = fw::ActorMailbox::Create(4);
-    TestGate a_in, b_in;
-    TestLatch done(2);
-    std::atomic<bool> a_saw_b{false}, b_saw_a{false};
+BOOST_AUTO_TEST_CASE(serial_queue_holds_state_while_independent_queue_progresses) {
+    auto queue = fw::ActorMailbox::Create(4);
+    auto independent = fw::ActorMailbox::Create(4);
+    auto gate = std::make_shared<SuspendedTaskGate>();
+    auto state = std::make_shared<std::atomic<int>>(0);
+    auto observed = std::make_shared<OrderRecorder>();
 
-    BOOST_REQUIRE(mb_a->TryEnqueue([&] {
-        a_in.Open();
-        if (b_in.WaitFor(kWait))
-            a_saw_b = true;
-        done.CountDown();
+    BOOST_REQUIRE(queue->TryEnqueue([gate, state] {
+        state->store(1);
+        gate->Suspend();
+        state->store(2);
     }));
-    BOOST_REQUIRE(mb_b->TryEnqueue([&] {
-        b_in.Open();
-        if (a_in.WaitFor(kWait))
-            b_saw_a = true;
-        done.CountDown();
+    BOOST_REQUIRE(gate->WaitUntilSuspended());
+    BOOST_REQUIRE(queue->TryEnqueue([state, observed] {
+        observed->Push(state->load());
     }));
-    BOOST_REQUIRE(done.WaitFor(kWait));
-    BOOST_TEST(a_saw_b.load());
-    BOOST_TEST(b_saw_a.load());
+    BOOST_REQUIRE(independent->TryEnqueue([] {}));
+    BOOST_TEST(WaitUntil([&] { return independent->Stats().completed_total == 1u; }, kWait));
+    const auto held = queue->Stats();
+    BOOST_TEST(held.executing);
+    BOOST_TEST(held.queued == 1u);
+    BOOST_TEST(held.completed_total == 0u);
+    BOOST_TEST(state->load() == 1);
+    BOOST_TEST(observed->Snapshot().empty());
+
+    BOOST_CHECK(gate->Release());
+    BOOST_REQUIRE(WaitUntil([&] { return !queue->IsDraining(); }, kWait));
+    BOOST_TEST(observed->Snapshot() == std::vector<int>({2}));
+    BOOST_TEST(queue->Stats().completed_total == 2u);
 }
 
 /**
- * Close 停止接纳；已接纳项仍被消费完。
+ * 带积压关闭后拒新，已接纳项按序各执行一次，最后停止 drain。
  */
-BOOST_AUTO_TEST_CASE(mailbox_close_stops_admission) {
+BOOST_AUTO_TEST_CASE(serial_queue_close_drains_backlog_once) {
     auto mb = fw::ActorMailbox::Create(4);
-    TestGate entered, release;
-    TestLatch done(1);
+    auto gate = std::make_shared<SuspendedTaskGate>();
+    auto order = std::make_shared<OrderRecorder>();
 
-    BOOST_REQUIRE(mb->TryEnqueue([&] {
-        entered.Open();
-        release.Wait();
-        done.CountDown();
+    BOOST_REQUIRE(mb->TryEnqueue([gate, order] {
+        gate->Suspend();
+        order->Push(0);
     }));
-    BOOST_REQUIRE(entered.WaitFor(kWait));
+    BOOST_REQUIRE(gate->WaitUntilSuspended());
+    for (int i : {1, 2})
+        BOOST_REQUIRE(mb->TryEnqueue([order, i] { order->Push(i); }));
+    const auto before = mb->Stats();
+    BOOST_TEST(before.executing);
+    BOOST_TEST(before.queued == 2u);
+    BOOST_TEST(before.completed_total == 0u);
     mb->Close();
     BOOST_TEST(mb->IsClosed());
 
-    auto r = mb->TryEnqueue([] {});
-    BOOST_REQUIRE(!r);
-    BOOST_CHECK(r.error().code == fw::ErrorCode::Closed);
+    auto r = mb->TryEnqueue([order] { order->Push(3); });
+    BOOST_CHECK(!r);
+    if (!r)
+        BOOST_CHECK(r.error().code == fw::ErrorCode::Closed);
 
     const auto closed = mb->Stats();
     BOOST_TEST(closed.closed);
     BOOST_TEST(closed.rejected_closed_total == 1u);
-    BOOST_TEST(closed.enqueued_total == 1u);
+    BOOST_TEST(closed.enqueued_total == 3u);
 
-    release.Open();
-    BOOST_REQUIRE(done.WaitFor(kWait));
+    BOOST_CHECK(gate->Release());
+    BOOST_REQUIRE(WaitUntil([&] { return !mb->IsDraining(); }, kWait));
+    const auto idle = mb->Stats();
+    BOOST_TEST(order->Snapshot() == std::vector<int>({0, 1, 2}));
+    BOOST_TEST(idle.closed);
+    BOOST_TEST(!idle.executing);
+    BOOST_TEST(idle.queued == 0u);
+    BOOST_TEST(idle.completed_total == 3u);
+    BOOST_TEST(idle.failed_total == 0u);
 }
-
-/**
- * 旧 ActorRegistry::GetOrCreate 工厂面（同 key 至多一次、max_actors 上限、
- * 激活失败不留半实例）在唯一 API 中已删除：CoInstallActor 只登记类型，
- * Actor 实例动态创建经后续 CoCreateActor 切片。被删能力在当前公开面上
- * 不存在可断言的实现——按「不把未实现能力改成成功」，原
- * registry_at_most_once_and_max_actors / registry_failed_activation_leaves_no_partial
- * 两个用例随旧面删除，不迁移为空断言；类型登记/查找语义由
- * framework.v2_core 的 actor_type_registration 覆盖。
- */
 
 BOOST_AUTO_TEST_SUITE_END()
 

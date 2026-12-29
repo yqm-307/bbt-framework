@@ -14,14 +14,14 @@
 
 职责（R1/S1，全部为真实运行结果）：
   1. spawn callee/caller 两个自有进程（动态 loopback 端口，就绪以 port 文件为准）；
-  2. 经唯一 V2 codec（tests/rpc_v2_wire.py）打 caller 服务，
+  2. 经唯一 V2 codec（tests/rpc_wire.py）打 caller 服务，
      覆盖 正常请求 / 业务错误 / 有限 deadline / 未配置路由；
   3. 读共享 journal：callee handler 只被真正到达的请求进入；关闭记录
      rc=0、state=Stopped、观测组件 OnStop 同步收口且在最后一条 handler 进入之后；
   4. 收尾：关 stdin 触发 RequestShutdown（仅置位，协程侧 CoStop 收口），
      有限等待；异常路径回收自有进程。
 
-会话/分帧/握手/错误信封复用 tests/rpc_v2_wire.py；业务 payload 复用
+会话/分帧/握手/错误信封复用 tests/rpc_wire.py；业务 payload 复用
 examples/getvalue/getvalue_client.py——不另造第二套 schema/codec。
 
 所有结构化结果标注 auth_state=unauthenticated_loopback：本路径只证明公开
@@ -44,10 +44,10 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(HERE, "..", "getvalue"))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "tests"))
 try:
-    import rpc_v2_wire as v2
+    import rpc_wire as v2
     import getvalue_client as gvc
 except Exception as exc:  # noqa: BLE001
-    print(f"driver: cannot import V2 codec (tests/rpc_v2_wire.py) or business "
+    print(f"driver: cannot import V2 codec (tests/rpc_wire.py) or business "
           f"codec (examples/getvalue/getvalue_client.py): {exc}",
           file=sys.stderr)
     sys.exit(9)

@@ -1,8 +1,7 @@
 /**
  * bbt-framework Service→Service 正式出站 caller 进程。
  *
- * 与 getvalue_server 同装配口径：普通 main + 协程入口（g_scheduler->Start 后
- * 把装配/启动/等待关闭/收口投递进受管协程），公开 CoApp::Create（local_identity
+ * 与 getvalue_server 同装配口径：框架宿主入口与公开 CoApp::Create（local_identity
  * 显式、V2 入站经 InstallRpcAdmission）+ 公开 CoService，不使用测试缝。宿主
  * GetValueCallerService；其 handler 内经 CoServiceBase::call<Req,Resp> 向另一个
  * framework CoApp（callee 进程）发起真实 V2 Call 出站。监听 loopback 动态端口，
@@ -24,7 +23,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -39,6 +37,8 @@
 #include <bbt/example/v1/get_value.pb.h>
 
 #include <bbt/framework/CoApp.hpp>
+#include <bbt/framework/HostRuntime.hpp>
+#include "../FixtureStdin.hpp"
 #include <bbt/framework/Component.hpp>
 
 #include "getvalue_caller.hpp"
@@ -67,7 +67,7 @@ private:
     friend class bbt::framework::detail::Registry;
 
 protected:
-    bbt::framework::result<void> OnStart() override {
+    bbt_co_async bbt::framework::result<void> OnStart() override {
         g_probe_component_starts.fetch_add(1);
         return bbt::framework::result<void>::ok();
     }
@@ -81,7 +81,6 @@ bbt::framework::AppOptions BaseOptions() {
     limits.max_objects = 64;
     limits.max_bindings = 64;
     limits.max_observers = 64;
-    limits.observer_queue_capacity = 64;
     return bbt::framework::AppOptions{}
         .SetAppLimits(limits)
         .SetNetworkLimits(bbt::infra::NetworkLimits{
@@ -158,81 +157,30 @@ bbt::framework::ServiceOptions CallerServiceOptions() {
  * 断言依据是 CoStart 的返回与公开观测口（LifecycleFailures/BoundEndpoint/
  * 组件启动计数），本进程只如实写观测，不打印硬编码期望值。
  */
-int RunBadRoute(const std::string& kind, const std::string& result_file) {
+bbt_co_async int RunBadRoute(const std::string& kind, const std::string& result_file) {
     bbt::framework::AppOptions options = BaseOptions();
     AddBadRoutes(&options, kind);
 
-    /**
-     * CoApp::Create 与全部 Co* 入口要求受管协程上下文：先启动 runtime，
-     * 装配/启动/收口全部投递进受管协程执行。
-     */
-    g_scheduler->Start();
-
-    std::promise<int> rc_slot;
-    std::promise<std::vector<bbt::framework::LifecycleFailure>> failure_slot;
-    std::promise<std::string> endpoint_slot;
-    std::shared_ptr<bbt::framework::CoApp> app_handle;
-    std::mutex app_mtx;
-
-    bool submitted = false;
-    g_scheduler->RegistCoroutineTask(
-        [options = std::move(options), &rc_slot, &failure_slot,
-         &endpoint_slot, &app_handle, &app_mtx]() mutable {
-            auto app = bbt::framework::CoApp::Create(options,
-                                                     "getvalue-caller");
-            if (!app) {
-                rc_slot.set_value(4);
-                failure_slot.set_value({});
-                endpoint_slot.set_value("");
-                return;
-            }
-            {
-                std::lock_guard<std::mutex> lk(app_mtx);
-                app_handle = app;
-            }
-            auto comp = bbt_co_await app->CoInstallComponent<ProbeComponent>(
-                "probe", ProbeComponent::Options{});
-            if (!comp) {
-                std::fprintf(stderr, "badroute install component failed: %s\n",
-                             comp.error().message.c_str());
-                rc_slot.set_value(4);
-                failure_slot.set_value({});
-                endpoint_slot.set_value("");
-                return;
-            }
-            auto svc = bbt_co_await app->CoInstallService<
-                getvalue::GetValueCallerService>(CallerServiceOptions());
-            if (!svc) {
-                std::fprintf(stderr, "badroute install service failed: %s\n",
-                             svc.error().message.c_str());
-                rc_slot.set_value(4);
-                failure_slot.set_value({});
-                endpoint_slot.set_value("");
-                return;
-            }
-
-            /**
-             * 坏配置 → CoStart 在任何组件启动前拒绝并回退到 Stopped；
-             * rc 映射沿用旧 run() 语义：1 = kExitRejected。
-             */
-            auto started = bbt_co_await app->CoStart(
-                bbt::framework::LifecycleOptions{}.SetDeadline(
-                    std::chrono::steady_clock::now() +
-                    std::chrono::seconds{5}));
-            failure_slot.set_value(app->LifecycleFailures());
-            endpoint_slot.set_value(app->BoundEndpoint());
-            rc_slot.set_value(started ? 0 : 1);
-        },
-        submitted);
-    if (!submitted) {
-        std::fprintf(stderr, "badroute: coroutine task rejected\n");
+    auto app = bbt::framework::CoApp::Create(std::move(options), "getvalue-caller");
+    if (!app)
+        return 4;
+    auto comp = bbt_co_await app->CoInstallComponent<ProbeComponent>("probe", ProbeComponent::Options{});
+    if (!comp) {
+        std::fprintf(stderr, "badroute install component failed: %s\n", comp.error().message.c_str());
         return 4;
     }
-
-    const int rc = rc_slot.get_future().get();
-    const std::vector<bbt::framework::LifecycleFailure> failures =
-        failure_slot.get_future().get();
-    const std::string endpoint = endpoint_slot.get_future().get();
+    auto svc = bbt_co_await app->CoInstallService<getvalue::GetValueCallerService>(CallerServiceOptions());
+    if (!svc) {
+        std::fprintf(stderr, "badroute install service failed: %s\n", svc.error().message.c_str());
+        return 4;
+    }
+    auto started = bbt_co_await app->CoStart(bbt::framework::LifecycleOptions{}.SetDeadline(
+        std::chrono::steady_clock::now() + std::chrono::seconds{5}));
+    const auto failures = app->LifecycleFailures();
+    const auto endpoint = app->BoundEndpoint();
+    const int rc = started ? 0 : 1;
+    if (started)
+        (void)bbt_co_await app->CoStop();
 
     std::ofstream f(result_file, std::ios::trunc);
     f << "{\n"
@@ -265,7 +213,15 @@ int RunBadRoute(const std::string& kind, const std::string& result_file) {
 
 } // namespace
 
-int main(int argc, char* argv[]) {
+/**
+ * Protobuf 编解码与框架分发需要比默认更大的协程栈。
+ */
+void setup_runtime() {
+    g_bbt_coroutine_config->m_cfg_static_thread_num = 4;
+    g_bbt_coroutine_config->m_cfg_stack_size = 512 * 1024;
+}
+
+int bbtco_main(int argc, char* argv[]) {
     if (argc < 2)
         return 90;
     const std::string mode = argv[1];
@@ -276,7 +232,7 @@ int main(int argc, char* argv[]) {
     if (mode == "badroute") {
         if (argc < 4 || !IsKnownBadRouteKind(argv[2]))
             return 90;
-        return RunBadRoute(argv[2], argv[3]);
+        return bbt_co_await RunBadRoute(argv[2], argv[3]);
     }
 
     if (mode != "caller" || argc < 6)
@@ -286,14 +242,6 @@ int main(int argc, char* argv[]) {
     const std::string black_ep = argv[4];
     const std::string meta_file = argv[5];
 
-    /**
-     * caller handler 内做 typed 出站（protobuf 编解码 + 框架分发），显式把
-     * 协程栈调大（公开配置宏，须在调度器 Start 前设置；process-global）。
-     * Two server drivers + one client-only driver + one application worker.
-     */
-    g_bbt_coroutine_config->m_cfg_static_thread_num = 4;
-    g_bbt_coroutine_config->m_cfg_stack_size = 512 * 1024;
-
     bbt::framework::AppOptions options = BaseOptions();
     options.AddRoute(std::string(getvalue::GetValueCallerService::kCalleeService),
                      callee_ep);
@@ -301,80 +249,21 @@ int main(int argc, char* argv[]) {
         std::string(getvalue::GetValueCallerService::kBlackholeService),
         black_ep);
 
-    /**
-     * 普通 main + 协程入口：与 getvalue_server 同一装配口径。装配结果跨
-     * 协程/线程交接：endpoint 经 promise 交给宿主线程写端口文件；App 指针
-     * 发布后宿主线程只做 RequestShutdown（幂等 noexcept）；退出码经
-     * promise 回传（0=按期优雅收口，2=启动失败，4=收口未竟）。
-     */
-    g_scheduler->Start();
-
-    std::promise<std::string> bound_ep;
-    std::promise<int> rc_slot;
-    std::shared_ptr<bbt::framework::CoApp> app_handle;
-    std::mutex app_mtx;
-
-    bool submitted = false;
-    g_scheduler->RegistCoroutineTask(
-        [options = std::move(options), &bound_ep, &rc_slot,
-         &app_handle, &app_mtx]() mutable {
-            auto app = bbt::framework::CoApp::Create(options,
-                                                     "getvalue-caller");
-            if (!app) {
-                rc_slot.set_value(4);
-                return;
-            }
-            {
-                std::lock_guard<std::mutex> lk(app_mtx);
-                app_handle = app;
-            }
-            auto install = bbt_co_await app->CoInstallService<
-                getvalue::GetValueCallerService>(CallerServiceOptions());
-            if (!install) {
-                rc_slot.set_value(2);
-                return;
-            }
-            auto started = bbt_co_await app->CoStart(
-                bbt::framework::LifecycleOptions{}.SetDeadline(
-                    std::chrono::steady_clock::now() +
-                    std::chrono::seconds{5}));
-            if (!started) {
-                rc_slot.set_value(2);
-                return;
-            }
-            bound_ep.set_value(app->BoundEndpoint());
-            const auto waited = bbt_co_await app->CoWaitShutdownRequest();
-            (void)waited;
-            auto stopped = bbt_co_await app->CoStop(
-                bbt::framework::LifecycleOptions{}.SetDeadline(
-                    std::chrono::steady_clock::now() +
-                    std::chrono::seconds{3}));
-            rc_slot.set_value(
-                stopped && app->State() ==
-                               bbt::framework::AppState::Stopped
-                    ? 0
-                    : 4);
-        },
-        submitted);
-    if (!submitted) {
-        std::fprintf(stderr, "caller: coroutine task rejected\n");
+    auto app = bbt::framework::CoApp::Create(std::move(options), "getvalue-caller");
+    if (!app)
         return 4;
+    auto install = bbt_co_await app->CoInstallService<getvalue::GetValueCallerService>(CallerServiceOptions());
+    if (!install) {
+        std::fprintf(stderr, "caller: CoInstallService failed: %s\n", install.error().message.c_str());
+        return 2;
     }
-
-    /**
-     * 轮询绑定地址（动态端口；CoStart 完成后由协程侧发布）。
-     */
-    auto bound = bound_ep.get_future();
-    if (bound.wait_for(std::chrono::seconds{10}) != std::future_status::ready) {
-        {
-            std::lock_guard<std::mutex> lk(app_mtx);
-            if (app_handle)
-                app_handle->RequestShutdown();
-        }
-        std::fprintf(stderr, "caller did not bind\n");
-        return 5;
+    auto started = bbt_co_await app->CoStart(bbt::framework::LifecycleOptions{}.SetDeadline(
+        std::chrono::steady_clock::now() + std::chrono::seconds{5}));
+    if (!started) {
+        std::fprintf(stderr, "caller: CoStart failed: %s\n", started.error().message.c_str());
+        return 2;
     }
-    const std::string endpoint = bound.get();
+    const std::string endpoint = app->BoundEndpoint();
     const auto colon = endpoint.rfind(':');
     {
         std::ofstream f(port_file, std::ios::trunc);
@@ -398,19 +287,12 @@ int main(int argc, char* argv[]) {
     std::fprintf(stderr, "getvalue caller up endpoint=%s callee=%s blackhole=%s\n",
                  endpoint.c_str(), callee_ep.c_str(), black_ep.c_str());
 
-    char buf[8];
-    while (::read(STDIN_FILENO, buf, sizeof(buf)) > 0) {
-    }
-    /**
-     * stdin EOF：native 线程发关闭请求（仅置位并唤醒唯一 waiter；
-     * 主协程亲自 CoStop 收口）。
-     */
-    {
-        std::lock_guard<std::mutex> lk(app_mtx);
-        if (app_handle)
-            app_handle->RequestShutdown();
-    }
-    const int rc = rc_slot.get_future().get();
+    const bool eof = bbt_co_await framework_example::CoWaitForFixtureEof();
+    const auto stopped = bbt_co_await app->CoStop(bbt::framework::LifecycleOptions{}.SetDeadline(
+        std::chrono::steady_clock::now() + std::chrono::seconds{3}));
+    const int rc = eof && stopped && app->State() == bbt::framework::AppState::Stopped ? 0 : 4;
     std::fprintf(stderr, "getvalue caller rc=%d\n", rc);
     return rc;
 }
+
+BBT_FRAMEWORK_MAIN_WITH_SETUP_AND_ARGS()

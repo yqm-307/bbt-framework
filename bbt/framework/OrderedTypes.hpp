@@ -4,9 +4,10 @@
  */
 
 #include <cstdint>
-#include <mutex>
+#include <memory>
 #include <string>
-#include <utility>
+
+#include <bbt/coroutine/object/CoRuntimeOnly.hpp>
 
 namespace bbt::framework {
 
@@ -44,10 +45,7 @@ inline bool SameOrderedStreamId(const OrderedGrant& a, const OrderedGrant& b) {
            a.receiver_epoch == b.receiver_epoch;
 }
 
-/**
- * 有序错误统一 ErrorCode::RemoteError，domain="framework.actor"，
- * domain_code 取下列常量之一。
- */
+/* 有序错误统一为 RemoteError，domain_code 取下列常量之一。 */
 inline constexpr const char* kOrderedErrorDomain = "framework.actor";
 
 namespace ordered_domain_code {
@@ -57,12 +55,12 @@ inline constexpr const char* kSequenceConflict = "SequenceConflict";
 inline constexpr const char* kResultExpired = "ResultExpired";
 inline constexpr const char* kOrderedStampRequired = "OrderedStampRequired";
 inline constexpr const char* kStreamRejected = "StreamRejected";
-} // namespace ordered_domain_code
+}
 
 /**
  * @brief 一张票对应一个序号和一个请求编号。首次发送时记录请求内容，以后只能用它重试同一请求。
  */
-class OrderedTicket {
+class OrderedTicket : public bbt::co::CoRuntimeOnly {
 public:
     /**
      * 首次发送时绑定的请求内容：
@@ -77,8 +75,8 @@ public:
         std::string request_bytes;
     };
 
-    OrderedTicket(std::uint64_t sequence, std::string request_id)
-        : sequence_(sequence), request_id_(std::move(request_id)) {}
+    OrderedTicket(std::uint64_t sequence, std::string request_id);
+    ~OrderedTicket();
 
     OrderedTicket(const OrderedTicket&) = delete;
     OrderedTicket& operator=(const OrderedTicket&) = delete;
@@ -89,47 +87,25 @@ public:
     /**
      * @brief 票据是否已绑定请求。丢弃未绑定的票会留下序号缺口，不会自动补号。
      */
-    bool IsSent() const {
-        std::lock_guard<std::mutex> lk(mtx_);
-        return bound_;
-    }
+    bool IsSent() const;
 
     /**
      * 发送路径调用：未绑定 → 记录内容并标记已发送，返回 true；
      * 已绑定 → 内容一致返回 true（允许重发同一请求），不一致返回
      * false（调用方本地拒绝为 SequenceConflict，不发出）。
      */
-    bool BindOrCheck(const BoundContent& content) {
-        std::lock_guard<std::mutex> lk(mtx_);
-        if (!bound_) {
-            bound_content_ = content;
-            bound_ = true;
-            return true;
-        }
-        return bound_content_.service == content.service &&
-               bound_content_.method == content.method &&
-               bound_content_.actor_key == content.actor_key &&
-               bound_content_.custom == content.custom &&
-               bound_content_.request_bytes == content.request_bytes;
-    }
+    bool BindOrCheck(const BoundContent& content);
 
     /**
      * 拷贝当前绑定内容；未绑定（未发送）返回 false。
      */
-    bool BoundContentOf(BoundContent& out) const {
-        std::lock_guard<std::mutex> lk(mtx_);
-        if (!bound_)
-            return false;
-        out = bound_content_;
-        return true;
-    }
+    bool BoundContentOf(BoundContent& out) const;
 
 private:
+    struct State;
     const std::uint64_t sequence_;
     const std::string request_id_;
-    mutable std::mutex mtx_;
-    BoundContent bound_content_{};
-    bool bound_ = false;
+    std::unique_ptr<State> state_;
 };
 
-} // namespace bbt::framework
+}

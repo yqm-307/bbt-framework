@@ -7,7 +7,7 @@ schema / 服务实现接口。它由三部分构成：
 2. C++ framework 服务端：公开 `CoApp`/`CoService` + **真实 infra V2 会话**
    （`SessionFrame` + u32be + Hello/HelloAck；不用测试缝/Binder 伪造结果）；
 3. Python **标准库**客户端：手写 proto3 业务编解码 + 复用
-   `tests/rpc_v2_wire.py`（唯一 V2 会话 codec），零依赖（无
+   `tests/rpc_wire.py`（唯一 V2 会话 codec），零依赖（无
    `google.protobuf` runtime）。
 
 > `auth_state=unauthenticated_loopback`：本路径只证明业务/传输行为，**不证明
@@ -75,16 +75,15 @@ class GetValueService final : public fw::CoService<> {
 };
 ```
 
-服务端装配（[`getvalue_server.cc`](getvalue_server.cc)）：普通 main +
-协程入口（`g_scheduler->Start` 后把装配/启动/收口投递进受管协程），
-公开 `AppOptions` 显式声明会话身份，V2 入站由框架默认装配——
+服务端装配（[`getvalue_server.cc`](getvalue_server.cc)）：经标准宿主入口
+`BBT_FRAMEWORK_MAIN_WITH_SETUP_AND_ARGS()` 在受管主协程完成装配、启动与收口，
+公开 `AppOptions` 显式声明会话身份，RPC 入站由框架默认装配——
 
 ```cpp
 fw::AppLimits limits;
 limits.max_objects = 64;
 limits.max_bindings = 64;
 limits.max_observers = 64;
-limits.observer_queue_capacity = 64;
 auto options = fw::AppOptions{}
     .SetAppLimits(limits)
     .SetNetworkLimits(...)

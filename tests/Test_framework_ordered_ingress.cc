@@ -1,5 +1,5 @@
 /**
- * 有序入口接收侧测试。
+ * AC25：有序入口接收侧协议，不创建本地串行队列。
  * 覆盖「有序入口与重试」接收侧语义：乱序缺口、重复/冲突、在途、缓存淘汰、授权流校验、
  * epoch 切换与旧会话拒绝、无票据拒绝。
  * 用例真实断言；并发用屏障构造同时进入，不用 sleep 凑时序。
@@ -189,7 +189,7 @@ private:
     std::condition_variable cv_;
 };
 
-} // namespace
+}
 
 BOOST_AUTO_TEST_SUITE(framework_f2b2)
 

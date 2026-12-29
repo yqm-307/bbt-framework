@@ -25,9 +25,7 @@
  * 收口前提，owner 与资源版本保留（IsClosed 仍为 false、真实命令仍
  * 可完成），该窗口本身是「不提前收口」的正面证据；借用归还后再次
  * CoStop 推进至 Stopped，组件销毁意味着其同步 OnStop 已落定
- * （RedisNetResource::OnStop = client Close + Engine Close/
- * join/Stopped 核验；MongoDbResource::OnStop = 集合句柄门禁 + owner
- * Close 同步物理收口）。IsClosed/engine_stopped/coll_closed 只读
+ * （Redis 只封口自己的 client；Mongo 按本轮停止期限等待物理回收）。IsClosed/IsReclaimed 只读
  * 观测口在对象销毁后不可读——旧「shutdown 后 IsClosed」断言映射为
  * 「owner 保留窗口 IsClosed==false + 真实命令仍通 + 销毁完成
  * （FindComponent→NotFound）+ Mongo 兄弟句柄在 owner Close 后命令
@@ -63,12 +61,10 @@
 #include <bbt/infra/rpc/Response.hpp>
 
 #ifdef BBT_LIVE_HAS_REDIS
-/**
- * 新 net Redis 入口：框架侧资源适配器（engine+显式 Connect 收口归资源本体，
- * 公共头不含 hiredis/底层连接类型）。
- */
 #include <bbt/infra/net/Address.hpp>
+#include <bbt/infra/net/TcpClient.hpp>
 #include <bbt/framework/RedisNetResource.hpp>
+#include "TestEngineFixture.hpp"
 #endif
 #ifdef BBT_LIVE_HAS_MONGO
 #include <bbt/infra/mongo/Bson.hpp>
@@ -79,14 +75,13 @@
  * 客户端封口后，兄弟集合句柄也不再接纳命令（见 L-M1 断言）。
  */
 #include <bbt/framework/MongoDbResource.hpp>
-#include <bbt/framework/internal/MongoWriteResult.hpp>
 #endif
 
 #include <bbt/framework/Framework.hpp>
 #include <bbt/framework/CoApp.hpp>
 #include <bbt/framework/RequestContext.hpp>
 #include <bbt/framework/internal/CoAppSeam.hpp>
-#include <bbt/framework/internal/NetworkHost.hpp>
+#include "TestNetworkHostStub.hpp"
 
 namespace fw = bbt::framework;
 namespace co = bbt::co;
@@ -197,19 +192,13 @@ private:
  * ── INetworkHost 桩：live 用例不经真实 socket；宿主只提供生命周期骨架，
  * 入站由 dispatch_inbound 直接驱动。──
  */
-class NullNetHost final : public fw::INetworkHost {
+class NullNetHost final : public framework_test::NetworkHostStub {
 public:
     TestLatch start_seen{1};
-    fw::result<void> Create() override { return fw::result<void>::ok(); }
-    fw::result<void> Start() override {
+    bbt_co_async fw::result<void> Start(co::Deadline) override {
         start_seen.CountDown();
         return fw::result<void>::ok();
     }
-    void StopAccepting() noexcept override {}
-    fw::result<void> WaitHandlersDone(co::Deadline) override {
-        return fw::result<void>::ok();
-    }
-    void Close() noexcept override {}
 };
 
 /**
@@ -369,8 +358,9 @@ public:
             return fw::CoRpcResp::Error(ctx.error());
         inf::CallOptions o;
         o.deadline = ctx.value()->deadline;
-        auto r = bbt_co_await cli_r.value().Get().Set(
-            std::get<0>(args.value()), std::get<1>(args.value()), o);
+        auto r = bbt_co_await cli_r.value().Get().WithClient([&](auto& client) {
+            return bbt_co_await client.Set(std::get<0>(args.value()), std::get<1>(args.value()), o);
+        });
         if (!r)
             return fw::CoRpcResp::Error(r.error());
         return fw::CoRpcResp::From(std::tuple{0, std::string{"OK"}});
@@ -389,7 +379,7 @@ public:
             return fw::CoRpcResp::Error(ctx.error());
         inf::CallOptions o;
         o.deadline = ctx.value()->deadline;
-        auto r = bbt_co_await cli_r.value().Get().Get(args.value(), o);
+        auto r = bbt_co_await cli_r.value().Get().WithClient([&](auto& client) { return bbt_co_await client.Get(args.value(), o); });
         if (!r)
             return fw::CoRpcResp::Error(r.error());
         return fw::CoRpcResp::From(std::tuple{
@@ -414,7 +404,7 @@ public:
             return fw::CoRpcResp::Error(ctx.error());
         inf::CallOptions o;
         o.deadline = ctx.value()->deadline;
-        auto r = bbt_co_await cli_r.value().Get().Ping(o);
+        auto r = bbt_co_await cli_r.value().Get().WithClient([&](auto& client) { return bbt_co_await client.Ping(o); });
         if (!r)
             return fw::CoRpcResp::Error(r.error());
         return fw::CoRpcResp::From(std::tuple{0, std::string{"PONG"}});
@@ -453,7 +443,7 @@ private:
  * （同名同 subject 的声明式绑定被 duplicate binding 拒绝，故必须走
  * 独立 subject）。借出的 ComponentBorrow 持有对象版本 lease：跨 CoStop
  * 持有即「资源未收口」的正面证据（borrow 排空先于 OnStop，owner 保留
- * 落 StopIncomplete），同时保活对象本体供 IsClosed/engine_stopped
+ * 落 StopIncomplete），同时保活对象本体供 IsClosed
  * 观测口读取。
  */
 class RedisPeek final : public fw::CoService<fw::RedisNetResource> {
@@ -516,9 +506,14 @@ public:
         const std::int32_t v = static_cast<std::int32_t>(
             std::stoi(sval));
         auto doc = DocIdVal(id, v);
-        auto r = bbt_co_await cli_r.value().Get().InsertOne(doc, o);
+        auto coll = cli_r.value().Get().DefaultCollection();
+        if (!coll)
+            return fw::CoRpcResp::Error(coll.error());
+        auto r = bbt_co_await coll.value()->InsertOne(doc, o);
         if (!r)
             return fw::CoRpcResp::Error(r.error());
+        if (!r.value().acknowledged)
+            return fw::CoRpcResp::Error(fw::MakeError(fw::ErrorCode::OutcomeUnknown, "live: mongo insert unacknowledged"));
         return fw::CoRpcResp::From(std::tuple{0, std::string{"INS"}});
     }
 
@@ -535,8 +530,10 @@ public:
             return fw::CoRpcResp::Error(ctx.error());
         inf::CallOptions o;
         o.deadline = ctx.value()->deadline;
-        auto r = bbt_co_await cli_r.value().Get().FindOne(
-            DocId(args.value()), o);
+        auto coll = cli_r.value().Get().DefaultCollection();
+        if (!coll)
+            return fw::CoRpcResp::Error(coll.error());
+        auto r = bbt_co_await coll.value()->FindOne(DocId(args.value()), o);
         if (!r)
             return fw::CoRpcResp::Error(r.error());
         return fw::CoRpcResp::From(std::tuple{
@@ -614,7 +611,7 @@ fw::ServiceOptions DocSvcOpts() {
 
 fw::AppOptions AppOpts() {
     return fw::AppOptions{}
-        .SetLimits(64, 64, 64, 64)
+        .SetAppLimits({64, 64, 64})
         .SetShutdownBudget(std::chrono::milliseconds{3000})
         .SetLifecycleBudget(std::chrono::milliseconds{3000})
         .SetNetworkLimits(inf::NetworkLimits{
@@ -765,7 +762,7 @@ BOOST_AUTO_TEST_SUITE(framework_resource_live)
  * 在受管协程内调用（DispatchRpc 投递）；bbt_co_await 的真实往返，不是
  * 「命令提交成功即认为已清理」——Delete 与 Exists 各自等完整回复。
  */
-inline bool RunRedisCleanup(fw::RedisNetResource& cli,
+inline bool RunRedisCleanup(inf::redis::CoRedisCli& cli,
                             const std::string& key,
                             const inf::CallOptions& o) {
     auto removed = bbt_co_await cli.Delete({key}, o);
@@ -789,22 +786,21 @@ BOOST_AUTO_TEST_CASE(live_redis_resource_lifecycle) {
      * 全局 fixture 已保证 BBT_TEST_REDIS_ADDR 存在；缺环境进程已 exit(77)。
      */
     const auto [rhost, rport] = SplitAddr(EnvOr("BBT_TEST_REDIS_ADDR"));
-    auto host = std::make_shared<NullNetHost>();
+    framework_test::TestEngineFixture engine;
+    auto host = engine.MakeHost(AppOpts().NetworkLimits(), {}, "resource-live-test");
     std::shared_ptr<fw::CoApp> app;
     std::optional<fw::ComponentBorrow<fw::RedisNetResource>> cli;
     std::optional<fw::ComponentHandle<fw::RedisNetResource>> peek_h;
     BOOST_REQUIRE(RunInManagedCoroutine([&] {
-        app = MakeApp(host);
+        BOOST_REQUIRE(host->Create());
+        app = fw::MakeCoAppForTest(AppOpts(), fw::CoAppSeam{host, {}, host->Dialer()});
         std::error_code addr_ec;
         auto address = inf::net::Address::Ip(rhost, rport, addr_ec);
         BOOST_REQUIRE_MESSAGE(!addr_ec,
                               "BBT_TEST_REDIS_ADDR 需为数值 IPv4/IPv6: " << addr_ec.message());
 
         /**
-         * 新入口只接受数值 IP：loopback 地址经 net::Address::Ip 装配（不解析
-         * 主机名）。组件装配只做 Engine Run + client 装配不拨号；显式
-         * Connect 只允许协程上下文，由 PeekSvc 借出后在协程内执行（与
-         * dual_service 的 OnStart Connect 同一契约）。
+         * 数值 IP 不解析主机名。组件启动只装配客户端，等共享网络就绪再显式建连。
          */
         BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<fw::RedisNetResource>(
             "cache", fw::RedisNetResource::Options{}.SetAddress(address)));
@@ -824,7 +820,7 @@ BOOST_AUTO_TEST_CASE(live_redis_resource_lifecycle) {
          * deadline 有界、无自动重试、无固定 sleep。
          */
         inf::CallOptions connect_options{Clock::now() + kWait};
-        auto connected = bbt_co_await cli->Get().Connect(connect_options);
+        auto connected = bbt_co_await cli->Get().WithClient([&](auto& client) { return bbt_co_await client.Connect(connect_options); });
         /**
          * BOOST_REQUIRE_MESSAGE 的消息在断言通过时同样求值，ok result 读
          * error() 会抛 logic_error；失败细节只在失败分支取出。
@@ -834,8 +830,6 @@ BOOST_AUTO_TEST_CASE(live_redis_resource_lifecycle) {
                        << connected.error().message);
         }
     }));
-    BOOST_REQUIRE(host->start_seen.WaitFor(kWait));
-
     /**
      * 每次运行唯一 key 前缀：真实后端是保留状态的实例，避免与上次运行冲突；
      * 清理只删本用例写入的键并以 EXISTS 读回证明。
@@ -896,7 +890,8 @@ BOOST_AUTO_TEST_CASE(live_redis_resource_lifecycle) {
     {
         inf::CallOptions o{Clock::now() + kWait};
         auto done = DispatchRpc(*app, [&](fw::CoApp&) {
-            return RunRedisCleanup(cli->Get(), test_key, o);
+            auto cleaned = bbt_co_await cli->Get().WithClient([&](auto& client) { return RunRedisCleanup(client, test_key, o); });
+            return cleaned && cleaned.value();
         });
         BOOST_REQUIRE_MESSAGE(done.has_value() && done.value(),
                               "live.redis: 唯一键清理/读回失败");
@@ -918,61 +913,36 @@ BOOST_AUTO_TEST_CASE(live_redis_resource_lifecycle) {
         BOOST_REQUIRE(bbt_co_await app->CoStop(
             fw::LifecycleOptions{}.SetDeadline(
                 Clock::now() + std::chrono::seconds(2))));
+        BOOST_CHECK(!cli->Get().IsClosed());
     }));
     BOOST_CHECK(app->State() == fw::AppState::StopIncomplete);
-    BOOST_CHECK(!cli->Get().IsClosed());
-    BOOST_CHECK(!cli->Get().engine_stopped());
     /**
      * owner 保留窗口的真实命令仍通（资源未收口的正面证据）。
      */
     {
         inf::CallOptions o{Clock::now() + kWait};
         auto alive = DispatchRpc(*app, [&](fw::CoApp&) {
-            return bbt_co_await cli->Get().Ping(o);
+            return bbt_co_await cli->Get().WithClient([&](auto& client) { return bbt_co_await client.Ping(o); });
         });
         BOOST_REQUIRE_MESSAGE(alive.has_value() && alive.value(),
                               "StopIncomplete 期间真实 Ping 应成功（owner 保留）");
     }
-    cli.reset();
-    peek_h.reset();
     BOOST_REQUIRE(RunInManagedCoroutine([&] {
+        cli.reset();
+        peek_h.reset();
         BOOST_REQUIRE(bbt_co_await app->CoStop(
             fw::LifecycleOptions{}.SetDeadline(
                 Clock::now() + std::chrono::seconds(5))));
     }));
     BOOST_CHECK(app->State() == fw::AppState::Stopped);
-    /**
-     * 组件销毁：同步 OnStop（client Close + Engine 物理收口核验）已落定；
-     * 销毁后 FindComponent 不再查到登记项。
-     */
+
+    /* 组件销毁后 FindComponent 不再查到登记项；Engine 的回收由测试宿主负责。 */
     auto gone = app->FindComponent<fw::RedisNetResource>("cache");
     BOOST_CHECK(!gone);
 }
 #endif
 
 #ifdef BBT_LIVE_HAS_MONGO
-BOOST_AUTO_TEST_CASE(mongo_delete_count_requires_acknowledgement) {
-    using Write = fw::result<inf::mongo::WriteResult>;
-    inf::mongo::WriteResult write;
-    auto unacknowledged = fw::detail::DeletedCount(Write::ok(write));
-    BOOST_CHECK(!unacknowledged && unacknowledged.error().code == fw::ErrorCode::OutcomeUnknown);
-
-    write.deleted_count = 0;
-    auto unconfirmed_zero = fw::detail::DeletedCount(Write::ok(write));
-    BOOST_CHECK(!unconfirmed_zero && unconfirmed_zero.error().code == fw::ErrorCode::OutcomeUnknown);
-
-    write.acknowledged = true;
-    write.deleted_count.reset();
-    auto missing = fw::detail::DeletedCount(Write::ok(write));
-    BOOST_CHECK(!missing && missing.error().code == fw::ErrorCode::OutcomeUnknown);
-
-    for (const auto count : {std::uint64_t{0}, std::uint64_t{1}}) {
-        write.deleted_count = count;
-        auto confirmed = fw::detail::DeletedCount(Write::ok(write));
-        BOOST_REQUIRE(confirmed);
-        BOOST_CHECK_EQUAL(confirmed.value(), count);
-    }
-}
 
 /**
  * Mongo 清理：经兄弟句柄对**本用例独占的 collection** 做
@@ -982,11 +952,11 @@ BOOST_AUTO_TEST_CASE(mongo_delete_count_requires_acknowledgement) {
  * 是否清空；失败如实断言，不静默跳过。
  */
 inline bool RunMongoCleanup(
-    fw::MongoDbResource& res,
+    inf::mongo::Collection& res,
     const inf::mongo::Document& filter,
     const inf::CallOptions& o) {
     auto removed = bbt_co_await res.DeleteMany(filter, o);
-    if (!removed)
+    if (!removed || !removed.value().acknowledged || !removed.value().deleted_count)
         return false;
     auto remaining = bbt_co_await res.CountDocuments(filter, o);
     return remaining && remaining.value() == 0;
@@ -1107,6 +1077,14 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
     BOOST_REQUIRE(g);
     BOOST_CHECK_EQUAL(std::get<1>(g.value()), "HIT");
 
+    std::optional<fw::result<std::shared_ptr<inf::mongo::Collection>>> confirmed_opt;
+    BOOST_REQUIRE(RunInManagedCoroutine([&] {
+        confirmed_opt.emplace(res->Get().DefaultCollection());
+    }));
+    BOOST_REQUIRE(confirmed_opt.has_value());
+    auto confirmed = std::move(*confirmed_opt);
+    BOOST_REQUIRE(confirmed);
+
     /**
      * ── 多文档数据面真实往返（同资源、受管协程内）：InsertMany → Find →
      * UpdateMany → CountDocuments → DeleteMany。命名空间独占，谓词只
@@ -1119,7 +1097,7 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
             docs.push_back(DocIdVal(coll_name + "-b1", 1));
             docs.push_back(DocIdVal(coll_name + "-b2", 2));
             docs.push_back(DocIdVal(coll_name + "-b3", 3));
-            return bbt_co_await res->Get().InsertMany(docs, o);
+            return bbt_co_await confirmed.value()->InsertMany(docs, o);
         });
         BOOST_REQUIRE(batch.has_value());
         BOOST_REQUIRE(batch.value());
@@ -1130,7 +1108,7 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
         auto found = DispatchRpc(*app, [&](fw::CoApp&) {
             inf::mongo::FindOptions fo;
             fo.limit = 10;
-            return bbt_co_await res->Get().Find(
+            return bbt_co_await confirmed.value()->FindAll(
                 DocId(coll_name + "-b1"), fo, o);
         });
         BOOST_REQUIRE(found.has_value());
@@ -1144,7 +1122,7 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
          * $set 更新算子文档。
          */
         auto updated = DispatchRpc(*app, [&](fw::CoApp&) {
-            return bbt_co_await res->Get().UpdateMany(
+            return bbt_co_await confirmed.value()->UpdateMany(
                 DocId(coll_name + "-b2"), DocSetV(7), o);
         });
         BOOST_REQUIRE(updated.has_value());
@@ -1161,7 +1139,7 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
     {
         inf::CallOptions o{Clock::now() + kWait};
         auto count = DispatchRpc(*app, [&](fw::CoApp&) {
-            return bbt_co_await res->Get().CountDocuments(
+            return bbt_co_await confirmed.value()->CountDocuments(
                 DocId(coll_name + "-b3"), o);
         });
         BOOST_REQUIRE(count.has_value());
@@ -1176,34 +1154,37 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
         BOOST_REQUIRE(handle);
         auto borrowed = handle.value().Borrow();
         BOOST_REQUIRE(borrowed);
-        auto& unconfirmed = borrowed.value().Get();
-        auto& confirmed = res->Get();
+        auto unconfirmed = borrowed.value().Get().DefaultCollection();
+        BOOST_REQUIRE(unconfirmed);
         const inf::CallOptions o{Clock::now() + kWait};
         const auto absent = DocId(coll_name + "-absent");
         const std::string w0_id = coll_name + "-w0";
 
-        auto inserted = bbt_co_await unconfirmed.InsertOne(DocIdVal(w0_id, 1), o);
-        BOOST_CHECK(!inserted && inserted.error().code == fw::ErrorCode::OutcomeUnknown);
-        auto one = bbt_co_await unconfirmed.DeleteOne(absent, o);
-        BOOST_CHECK(!one && one.error().code == fw::ErrorCode::OutcomeUnknown);
-        auto many = bbt_co_await unconfirmed.DeleteMany(absent, o);
-        BOOST_CHECK(!many && many.error().code == fw::ErrorCode::OutcomeUnknown);
-        auto unknown_update = bbt_co_await unconfirmed.UpdateOne(absent, DocSetV(7), o);
+        auto inserted = bbt_co_await unconfirmed.value()->InsertOne(DocIdVal(w0_id, 1), o);
+        BOOST_REQUIRE(inserted);
+        BOOST_CHECK(!inserted.value().acknowledged);
+        auto one = bbt_co_await unconfirmed.value()->DeleteOne(absent, o);
+        BOOST_REQUIRE(one);
+        BOOST_CHECK(!one.value().acknowledged && !one.value().deleted_count);
+        auto many = bbt_co_await unconfirmed.value()->DeleteMany(absent, o);
+        BOOST_REQUIRE(many);
+        BOOST_CHECK(!many.value().acknowledged && !many.value().deleted_count);
+        auto unknown_update = bbt_co_await unconfirmed.value()->UpdateOne(absent, DocSetV(7), o);
         BOOST_REQUIRE(unknown_update);
         BOOST_CHECK(!unknown_update.value().acknowledged);
         BOOST_CHECK(!unknown_update.value().matched_count.has_value());
 
-        auto zero_update = bbt_co_await confirmed.UpdateOne(absent, DocSetV(7), o);
+        auto zero_update = bbt_co_await confirmed.value()->UpdateOne(absent, DocSetV(7), o);
         BOOST_REQUIRE(zero_update && zero_update.value().acknowledged && zero_update.value().matched_count.has_value());
         BOOST_CHECK_EQUAL(*zero_update.value().matched_count, std::uint64_t{0});
-        auto zero_delete = bbt_co_await confirmed.DeleteOne(absent, o);
-        BOOST_REQUIRE(zero_delete);
-        BOOST_CHECK_EQUAL(zero_delete.value(), std::uint64_t{0});
+        auto zero_delete = bbt_co_await confirmed.value()->DeleteOne(absent, o);
+        BOOST_REQUIRE(zero_delete && zero_delete.value().acknowledged && zero_delete.value().deleted_count);
+        BOOST_CHECK_EQUAL(*zero_delete.value().deleted_count, std::uint64_t{0});
 
         /* 先读到 w=0 插入已执行，再交给本用例的集合清理；OutcomeUnknown 不等于未执行。 */
         const auto w0_filter = DocId(w0_id);
         do {
-            auto seen = bbt_co_await confirmed.FindOne(w0_filter, o);
+            auto seen = bbt_co_await confirmed.value()->FindOne(w0_filter, o);
             BOOST_REQUIRE(seen);
             if (seen.value())
                 return;
@@ -1221,7 +1202,7 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
         auto match_all = inf::mongo::Document::FromJson(R"({"_id":{"$exists":true}})");
         BOOST_REQUIRE(match_all);
         auto done = DispatchRpc(*app, [&](fw::CoApp&) {
-            return RunMongoCleanup(res->Get(), match_all.value(), o);
+            return RunMongoCleanup(*confirmed.value(), match_all.value(), o);
         });
         BOOST_REQUIRE_MESSAGE(done.has_value() && done.value(),
                               "live.mongo: 独占集合清理/读回失败");
@@ -1233,14 +1214,11 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
      * 句柄不再可用。兄弟句柄为测试持有的 shared_ptr，资源销毁后仍安全。
      */
     std::shared_ptr<inf::mongo::Collection> coll;
-    {
-        auto sib = res->Get().SiblingCollection(db_name, "docs_sibling_probe");
-        /**
-         * owner Running 时可建
-         */
+    BOOST_REQUIRE(RunInManagedCoroutine([&] {
+        auto sib = res->Get().Collection(db_name, "docs_sibling_probe");
         BOOST_REQUIRE(sib);
         coll = std::move(sib).value();
-    }
+    }));
 
     /**
      * 关闭收尾：借用未归还时 CoStop 落 StopIncomplete（owner/资源版本
@@ -1257,13 +1235,13 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
         BOOST_REQUIRE(bbt_co_await app->CoStop(
             fw::LifecycleOptions{}.SetDeadline(
                 Clock::now() + std::chrono::seconds(2))));
+        BOOST_CHECK(!res->Get().IsClosed());
+        BOOST_CHECK(!res->Get().IsReclaimed());
     }));
     BOOST_CHECK(app->State() == fw::AppState::StopIncomplete);
-    BOOST_CHECK(!res->Get().IsClosed());
-    BOOST_CHECK(!res->Get().coll_closed());
-    res.reset();
-    peek_h.reset();
     BOOST_REQUIRE(RunInManagedCoroutine([&] {
+        res.reset();
+        peek_h.reset();
         BOOST_REQUIRE(bbt_co_await app->CoStop(
             fw::LifecycleOptions{}.SetDeadline(
                 Clock::now() + std::chrono::seconds(5))));
@@ -1287,25 +1265,12 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
             static_cast<int>(after.value().error().code),
             static_cast<int>(inf::ErrorCode::Closed));
     }
-    /**
-     * 经 peek_h->lock() 持有的强引用直调组件公开 FindOne：不走
-     * DispatchRpc，故返回 Closed 即组件自身终态，排除 harness 层异常；
-     * 只接受 Closed，不放宽为任意错误。
-     */
-    {
-        inf::CallOptions o{Clock::now() + kWait};
-        std::optional<fw::result<std::optional<inf::mongo::Document>>>
-            held;
-        BOOST_REQUIRE(RunInManagedCoroutine([&] {
-            held.emplace(bbt_co_await strong->FindOne(DocId("x"), o));
-        }));
-        BOOST_REQUIRE(held);
-        BOOST_REQUIRE_MESSAGE(!*held,
-                              "强引用直调关闭后组件公开 FindOne 应失败，实际成功");
-        BOOST_CHECK_EQUAL(
-            static_cast<int>((*held).error().code),
-            static_cast<int>(inf::ErrorCode::Closed));
-    }
+
+    /* 经 lock() 持有的强引用直调 DefaultCollection 应直接返回 Closed。 */
+    auto held = strong->DefaultCollection();
+    BOOST_REQUIRE(!held);
+    BOOST_CHECK(held.error().code == inf::ErrorCode::Closed);
+    BOOST_CHECK(strong->IsReclaimed());
 }
 #endif
 

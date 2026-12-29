@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-30",
+  "commit": "341b0a8f9f3338beb335c45fba56878d8b7dd749",
+  "base": "8eaaa4cfb13dc4691d5fa4e2fe46675ebb70e450",
+  "result": "pass",
+  "reviewer": "Hermes independent reviewer (deleg_47cd2a1e)",
+  "summary": "独立复审通过。启动回滚先停任务、启动闸门异常裁决及本地组件借用析构域三项 P1 均已修复。无新增 P0/P1，保留两项 P3 建议。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "独立核对回滚关门顺序、启动失败与重试、派发调用器的弱持有和协程内释放，以及角色类型约束、接纳时换绑、串行请求超时额度、公开接口迁移和回归断言。20 条预筛候选已分诊，19 项覆盖缺口经人工定向核对，不等同于 clang-tidy 全覆盖。",
+      "evidence": {
+        "reviewer": "Hermes independent reviewer (deleg_47cd2a1e)",
+        "scope": "8eaaa4cfb13dc4691d5fa4e2fe46675ebb70e450..341b0a8f9f3338beb335c45fba56878d8b7dd749 全部 37 文件，含测试和文档，不含工作区未提交文件。复审者只读核对源码和排版前验证日志。主线另核对最终代码提交隔离构建、full 39/39、live 3/3，均无跳过。分配异常和未起跑取消仅做静态路径核验。排版前协程检查 26/26 TU 零违规，A07/D06 覆盖缺口仍为退出码 2。上游通用队列和 Consul 端到端验证不在本次修复范围。"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": [
+      {
+        "rule_id": "R-205",
+        "priority": "P3",
+        "path": "bbt/framework/internal/MethodTable.hpp",
+        "line": 38,
+        "summary": "组件方法记录分步填入类型和调用器，漏填由 Add 拒绝；可考虑通过受控构造一次建立不变量。"
+      },
+      {
+        "rule_id": "R-305",
+        "priority": "P3",
+        "path": "bbt/framework/internal/InboundDispatcher.hpp",
+        "line": 19,
+        "summary": "内部注释对 Concurrent 内联执行的概括未区分本地独立协程与远端内联，建议后续明确。"
+      }
+    ]
+  }
+}

@@ -7,7 +7,7 @@
 职责（R3–R5 的真实运行证据，全部为真实公开入口 + 自有进程 + 动态 loopback）：
   1. spawn 自有 fixture 进程（真实公开 CoApp + real infra V2 会话），
      就绪以 port 文件为准；
-  2. 经唯一 V2 codec（tests/rpc_v2_wire.py）打真实 Call；业务 payload 复用
+  2. 经唯一 V2 codec（tests/rpc_wire.py）打真实 Call；业务 payload 复用
      getvalue 切片的位置参数 codec；
   3. 场景：
      - S3 并发挂起两项，放行后上下文/协程不串（req_id/co_id 跨挂起一致）；
@@ -18,7 +18,7 @@
      - R5 外部 supervisor 硬杀只留「未完成」证据、不称优雅完成。
   4. 收尾：stdin 触发关闭、有限等待；异常路径回收自有进程。
 
-会话/分帧/握手/错误信封复用 tests/rpc_v2_wire.py，业务 payload 复用
+会话/分帧/握手/错误信封复用 tests/rpc_wire.py，业务 payload 复用
 examples/getvalue/getvalue_client.py——不另造第二套 schema/codec。全部结构化
 结果带 auth_state=unauthenticated_loopback。
 """
@@ -39,10 +39,10 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(HERE, "..", "getvalue"))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "tests"))
 try:
-    import rpc_v2_wire as v2
+    import rpc_wire as v2
     import getvalue_client as gvc
 except Exception as exc:  # noqa: BLE001
-    print(f"driver: cannot import V2 codec (tests/rpc_v2_wire.py) or "
+    print(f"driver: cannot import V2 codec (tests/rpc_wire.py) or "
           f"business codec (examples/getvalue/getvalue_client.py): {exc}",
           file=sys.stderr)
     sys.exit(9)

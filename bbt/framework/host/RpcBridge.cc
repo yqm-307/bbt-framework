@@ -8,17 +8,20 @@
 #include <bbt/framework/internal/InfraHttpHost.hpp>
 
 namespace bbt::framework {
-void InstallRpcAdmission(InfraHttpHost& host, std::shared_ptr<AppRuntimeState> state) {
-    host.InstallRpcHandler([state = std::move(state)](const bbt::infra::rpc::Request& request,
-                                                      const std::function<void()>& on_dispatched,
-                                                      std::uint64_t local_attempt_id) {
-        auto reply = state->Dispatch(request, on_dispatched, local_attempt_id);
-        if (!reply) {
-            if (auto valid = ValidateErrorAtBoundary(reply.error()); !valid)
-                return result<bbt::infra::rpc::Response>::err(std::move(valid.error()));
+bbt_co_domain_only void InstallRpcAdmission(InfraHttpHost& host, std::shared_ptr<AppRuntimeState> state) {
+    struct Admission : public bbt::co::CoRuntimeOnly {
+        explicit Admission(std::shared_ptr<AppRuntimeState> runtime_state)
+            : state(std::move(runtime_state)) {}
+
+        std::shared_ptr<AppRuntimeState> state;
+
+        bbt_co_async result<bbt::infra::rpc::Response> operator()(
+            const bbt::infra::rpc::Request& request, const std::function<void()>& on_dispatched,
+            std::uint64_t local_attempt_id) const {
+            return bbt_co_await state->Dispatch(request, on_dispatched, local_attempt_id);
         }
-        return reply;
-    });
+    };
+    host.InstallRpcHandler(Admission{std::move(state)});
 }
 
 RpcEgress::RpcEgress(std::weak_ptr<InfraHttpHost> host) : m_host(std::move(host)) {}

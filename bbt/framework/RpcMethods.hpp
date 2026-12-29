@@ -1,15 +1,27 @@
-#pragma once
 /**
+ * @file RpcMethods.hpp
  * @brief 在服务的 kRpcMethods 中列出允许远程调用的方法。
- * 用 Method 声明普通方法；用 ActorMethodAt 指定哪个位置参数是 Actor 的 key；
+ * 用 Method 声明普通方法；用 KeyedMethodAt 指定用于串行调度的参数位置；
  * 用 ProtoMethod 指定 protobuf 请求和回复类型。空方法名或重名会在构建方法表时被拒绝。
  */
+#pragma once
 
 #include <cstddef>
+#include <string>
 #include <tuple>
 #include <type_traits>
 
 namespace bbt::framework {
+
+/**
+ * @brief 已发布方法的独立值快照；服务自身方法的 role 为空。
+ */
+struct PublishedMethodInfo {
+    std::string method_name;
+    std::string request_schema;
+    std::string response_schema;
+    std::string role;
+};
 
 namespace detail {
 
@@ -19,7 +31,7 @@ struct MethodDecl {
 };
 
 template <auto Ptr, class Key, std::size_t Index>
-struct PositionalActorMethodDecl {
+struct PositionalKeyedMethodDecl {
     const char* name;
 };
 
@@ -31,25 +43,30 @@ struct ProtoMethodDecl {
     const char* name;
 };
 
+template <auto Ptr, class Req = void, class Resp = void>
+struct RoleMethodDecl {
+    const char* role;
+    const char* name;
+};
+
 template <class... D>
 struct MethodList {
     std::tuple<D...> methods;
 };
 
-} // namespace detail
+}
 
 /**
  * 声明构造（constexpr）：CoService<T> 经 kRpcMethods 消费。
  * fw::Method\<&Svc::Ping\>("ping")
- * fw::ActorMethodAt<&Svc::Xfer, std::string>("xfer")
+ * fw::KeyedMethodAt<&Svc::Xfer, std::string>("xfer")
  */
-
 template <auto Ptr>
 constexpr detail::MethodDecl<Ptr> Method(const char* name);
 
 template <auto Ptr, class Key, std::size_t Index = 0>
-constexpr detail::PositionalActorMethodDecl<Ptr, Key, Index>
-ActorMethodAt(const char* name);
+constexpr detail::PositionalKeyedMethodDecl<Ptr, Key, Index>
+KeyedMethodAt(const char* name);
 
 /**
  * proto schema 方法声明。
@@ -63,6 +80,19 @@ ActorMethodAt(const char* name);
 template <auto Ptr, class Req, class Resp>
 constexpr detail::ProtoMethodDecl<Ptr, Req, Resp>
 ProtoMethod(const char* name);
+
+/**
+ * @brief 在服务的 kRpcMethods 中发布绑定角色的位置编解码方法。
+ * 方法只通过服务地址可达；接纳时借用该角色的组件，后续换绑不改变本次调用目标。
+ */
+template <auto Ptr>
+constexpr detail::RoleMethodDecl<Ptr> RoleMethod(const char* role, const char* method_name);
+
+/**
+ * @brief 发布绑定角色的方法，schema 从 Req 和 Resp 的 protobuf descriptor 推导。
+ */
+template <auto Ptr, class Req, class Resp>
+constexpr detail::RoleMethodDecl<Ptr, Req, Resp> RoleProtoMethod(const char* role, const char* method_name);
 
 template <class... D>
 constexpr detail::MethodList<D...> RpcMethods(D... decls);
@@ -78,6 +108,6 @@ struct has_rpc_methods<T,
 template <class T>
 inline constexpr bool has_rpc_methods_v = has_rpc_methods<T>::value;
 
-} // namespace bbt::framework
+}
 
 #include <bbt/framework/__TRpcMethods.hpp>

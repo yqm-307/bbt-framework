@@ -88,9 +88,10 @@ build/local/examples/ecommerce_cluster/ecommerce_cluster order \
 Redis 由 Catalog 声明绑定的 `RedisNetResource`（"cache"）使用，其 OnStart 显式
 建连，不可达即启动失败；Order/Settlement 各绑定自己的 `MongoDbResource`
 （"orders"/"bills"），经 `CoApp::CoInstallComponent` 装配为受管组件并由 CoStop
-统一收口，服务 OnStart 的空文档读探针保证后端不可达时不进入 ready。Consul
-发现组件由 main 在宿主线程创建/启动/关闭（启动先于服务装配与网络装配，
-等价旧 add_resource 工厂相位），自注册/注销经受管协程 await 其公开方法。
+统一收口，服务 OnStart 的空文档读探针保证后端不可达时不进入 ready。进程统一经
+`BBT_FRAMEWORK_MAIN_WITH_SETUP_AND_ARGS()` 启动；`ConsulDiscoveryResource` 作为受管
+组件在 `OnStart` 借用宿主单一共享网络源（不自建独立 `Engine` 或后台线程），`CoStart`
+后拉取首个权威快照并自注册，stdin EOF 触发注销与 `CoStop` 收口。
 Mongo URI 建议
 传 `retryWrites=false`，明确关闭驱动层写重试；示例 RPC 自身也不自动重试写请求。
 

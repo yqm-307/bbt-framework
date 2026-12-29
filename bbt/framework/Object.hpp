@@ -5,24 +5,26 @@
  * 对象由 CoApp 的注册表持有；复制句柄不会延长对象寿命。
  */
 
+#include <any>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <typeinfo>
 #include <utility>
 #include <vector>
 
 #include <bbt/coroutine/sync/WaitTypes.hpp>
+#include <bbt/coroutine/syntax/Async.hpp>
 
 #include <bbt/infra/common/NetworkTypes.hpp>
 
-#include <bbt/framework/Address.hpp>
 #include <bbt/framework/AppOptions.hpp>
 #include <bbt/framework/DynamicRouteTable.hpp>
 #include <bbt/framework/ExecutionPolicy.hpp>
@@ -40,14 +42,39 @@ class CoApp;
  */
 class CoComponent;
 
+namespace detail {
+class Registry;
+struct StopSignal;
+}
+
+/**
+ * @brief 受管任务的协作停止信号，不拥有对象，不代表任务已经退出。
+ */
+class ObjectStopToken {
+public:
+    /**
+     * @brief 检查本对象是否已请求任务退出。
+     */
+    bool IsStopRequested() const noexcept;
+
+    /**
+     * @brief 在受管协程中等待停止请求。
+     * @param deadline 本次等待的绝对期限。
+     * @return Completed 表示收到停止请求；到期或取消仅结束本次等待。
+     */
+    bbt_co_async bbt::co::WaitStatus CoWaitStop(bbt::co::Deadline deadline = bbt::co::Deadline::max()) const;
+
+private:
+    explicit ObjectStopToken(std::shared_ptr<detail::StopSignal> signal) : m_signal(std::move(signal)) {}
+
+    std::shared_ptr<detail::StopSignal> m_signal;
+    friend class detail::Registry;
+};
+
 /**
  * @brief 受管对象的稳定逻辑标识；不是指针、fd 或协程 id。
  */
 using ObjectId = std::string;
-/**
- * @brief Actor 实例标识：(actor type, key)。
- */
-using ActorId = std::pair<std::string, std::string>;
 
 /**
  * @brief 受管对象生命周期状态。
@@ -64,8 +91,9 @@ enum class ObjectState {
      * 登记完成、OnInstall/绑定装配进行中。
      */
     Installing,
+
     /**
-     * OnInstall 成功；App 未 Running 时停在此态。
+     * OnInstall 成功，尚未激活。
      */
     Installed,
     /**
@@ -76,6 +104,11 @@ enum class ObjectState {
      * 已启动，可派发/借用。
      */
     Running,
+
+    /**
+     * 已拒新，等待暂停安全点确认。
+     */
+    Pausing,
     /**
      * OnPause 成功，拒新。
      */
@@ -123,12 +156,11 @@ enum class ObjectState {
 };
 
 /**
- * @brief 组件归属范围：App 共享、Service 私有或 Actor 实例私有。
+ * @brief 组件归属范围：App 共享或 Service 私有。
  */
 enum class ComponentScope {
     App,
-    Service,
-    Actor
+    Service
 };
 
 /**
@@ -171,18 +203,123 @@ enum class AppState {
 enum class ObjectKind {
     App,
     Service,
-    Actor,
     Component
 };
+
+/**
+ * @brief 类型目录标识；只能在签发它的 App 中解析。
+ */
+struct TypeId {
+    std::uint64_t value = 0;
+
+    constexpr bool Valid() const noexcept { return value != 0; }
+    constexpr bool operator==(TypeId other) const noexcept { return value == other.value; }
+    constexpr bool operator!=(TypeId other) const noexcept { return !(*this == other); }
+    constexpr bool operator<(TypeId other) const noexcept { return value < other.value; }
+};
+
+/**
+ * @brief 使用者声明的角色；类型键和 C++ 类型同时给出时均须匹配。
+ */
+struct DependencySpec {
+    std::string role;
+    std::string type_key;
+    const std::type_info* cpp_type = nullptr;
+    bool required = true;
+};
+
+/**
+ * @brief 目录条目的独立快照，不持有工厂或实例。
+ */
+struct TypeInfo {
+    TypeId id;
+    std::string type_key;
+    ObjectKind kind = ObjectKind::Component;
+    std::vector<DependencySpec> dependencies;
+};
+
+namespace detail {
+
+template <class Spec>
+struct ObjectTypeSpec {
+    std::vector<DependencySpec> dependencies;
+
+    /**
+     * @brief 声明启动前必须就绪的角色。可按 C++ 类型或类型键约束目标。
+     */
+    template <class Dep>
+    Spec& RequireRole(std::string role) {
+        return AddRole({std::move(role), {}, &typeid(Dep), true});
+    }
+
+    Spec& RequireRole(std::string role, std::string type_key) {
+        return AddRole({std::move(role), std::move(type_key), nullptr, true});
+    }
+
+    /**
+     * @brief 声明非必需的角色；如果绑定，仍须满足类型与作用域约束。
+     */
+    template <class Dep>
+    Spec& OptionalRole(std::string role) {
+        return AddRole({std::move(role), {}, &typeid(Dep), false});
+    }
+
+    Spec& OptionalRole(std::string role, std::string type_key) {
+        return AddRole({std::move(role), std::move(type_key), nullptr, false});
+    }
+
+    /**
+     * @brief 为文本配置安装解析器，Options 必须精确匹配受管类型的 Options。
+     * 解析器在创建方协程中、Registry 锁外运行；不得保存传入的文本视图。
+     */
+    template <class Options>
+    Spec& SetConfigParser(std::function<result<Options>(std::string_view)> parser) {
+        static_assert(!std::is_pointer_v<Options> && std::is_copy_constructible_v<Options>);
+        if (parser) {
+            m_parse = [parse = std::move(parser)](std::string_view text) -> result<std::any> {
+                auto parsed = parse(text);
+                if (!parsed)
+                    return result<std::any>::err(std::move(parsed.error()));
+                return result<std::any>::ok(std::any(std::in_place_type<Options>, std::move(parsed.value())));
+            };
+            m_config_type = &typeid(Options);
+        } else {
+            m_parse = {};
+            m_config_type = nullptr;
+        }
+        return static_cast<Spec&>(*this);
+    }
+
+private:
+    Spec& AddRole(DependencySpec dep) {
+        dependencies.push_back(std::move(dep));
+        return static_cast<Spec&>(*this);
+    }
+
+    std::function<result<std::any>(std::string_view)> m_parse;
+    const std::type_info* m_config_type = nullptr;
+    friend class bbt::framework::CoApp;
+};
+
+}
+
+/**
+ * @brief 组件类型的依赖声明与可选的配置解析契约。
+ */
+struct ComponentTypeSpec : detail::ObjectTypeSpec<ComponentTypeSpec> {};
+
+/**
+ * @brief 服务类型的依赖声明与可选的配置解析契约。
+ */
+struct ServiceTypeSpec : detail::ObjectTypeSpec<ServiceTypeSpec> {};
 
 class ObjectHandle;
 class ObjectInfo;
 class ObserverToken;
-class AppObjectAddress;
-class MailBox;
 
 template <class C> class ComponentBorrow;
 template <class C> class ComponentHandle;
+class ObjectBase;
 
 namespace detail {
 class Registry;
@@ -205,6 +342,13 @@ private:
 };
 
 /**
+ * @brief 组件借用租约的域受限基类；仅限受管协程域持有与释放。
+ */
+struct CoLeaseBase : public bbt::co::CoRuntimeOnly {
+    bbt_co_domain_only virtual ~CoLeaseBase() noexcept = default;
+};
+
+/**
  * @brief ComponentHandle<C>::Borrow 的类型擦除半身（Registry.cc 实现）。
  *
  * 返回的对象地址是 `CoComponent*` 而非 `void*`：CoComponent 可能不是
@@ -215,22 +359,27 @@ private:
  * @param binding_generation 发放 handle 时记录的绑定代。
  * @return 成功返回 (binding lease, 对象地址)；lease 归还计数由 BindingLease 析构驱动。
  */
-result<std::pair<std::shared_ptr<void>, CoComponent*>> BorrowImpl(
+bbt_co_domain_only result<std::pair<std::shared_ptr<CoLeaseBase>, CoComponent*>> BorrowImpl(
     const ObjectHandle& object, std::uint64_t binding_generation);
+
+/**
+ * 查找角色与取得当前绑定代的借用在同一临界区内完成。
+ */
+bbt_co_domain_only result<std::pair<std::shared_ptr<CoLeaseBase>, CoComponent*>> BorrowBoundComponent(
+    const ObjectHandle& subject, const std::type_info& type, std::string_view role);
 
 /**
  * @brief ComponentHandle/ComponentBorrow 的类型化构造点。
  *
  * Registry/CoApp 经本函数供给（业务不经由此路径构造句柄）。
  * @tparam C 组件类型。
- * @param lease 类型擦除的 BindingLease。
+ * @param lease 域受限的 BindingLease。
  * @param obj 组件对象指针（非拥有）。
  * @return 成功返回 ComponentBorrow<C>；lease 或 obj 为空返回 InternalError。
  */
 template <class C>
-result<ComponentBorrow<C>> MakeComponentBorrow(std::shared_ptr<void> lease,
-                                               C* obj);
-class ObjectBase;
+bbt_co_domain_only result<ComponentBorrow<C>> MakeComponentBorrow(std::shared_ptr<CoLeaseBase> lease,
+                                                                  C* obj);
 struct ComponentBindingSnapshot;
 /**
  * @brief 构造携带绑定代的类型化组件句柄（Registry/CoApp 专用）。
@@ -242,7 +391,7 @@ template <class C>
 ComponentHandle<C> MakeComponentHandle(ComponentBindingSnapshot binding);
 bool IsComponentBound(const ObjectHandle& object,
                       std::uint64_t binding_generation) noexcept;
-} // namespace detail
+}
 
 /**
  * @brief 最后一次错误的稳定摘要（不含原始异常文本）。
@@ -280,21 +429,18 @@ struct ObjectInfo {
      * 对象类别。
      */
     ObjectKind kind = ObjectKind::App;
-    /**
-     * 静态类型名（服务名/actor type/组件 typeid 名）。
-     */
+
+    /* 服务或组件的类型名。 */
     std::string type_name;
-    /**
-     * 逻辑名（service/component name；actor 为 key）。
-     */
+
+    /* 服务或组件的实例名。 */
     std::string name;
     /**
      * 组件归属范围。
      */
     ComponentScope scope = ComponentScope::App;
-    /**
-     * Service/Actor scope 组件的宿主 id；其余为空。
-     */
+
+    /* Service scope 组件的宿主 id；其余为空。 */
     ObjectId owner_id;
     /**
      * 观察时刻状态。
@@ -308,20 +454,6 @@ struct ObjectInfo {
      * 快照时间。
      */
     std::chrono::system_clock::time_point observed_at;
-};
-
-/**
- * @brief Actor 扩展快照：在 ObjectInfo 上附带 actor_id 与 mailbox 值。
- */
-struct ActorInfo : ObjectInfo {
-    /**
-     * Actor 实例标识。
-     */
-    ActorId actor_id;
-    /**
-     * MailBox 为地址值（非对象引用）；生成期填充。
-     */
-    MailBox mailbox;
 };
 
 /**
@@ -348,14 +480,9 @@ struct ObjectStateEvent {
      * 事件时间。
      */
     std::chrono::system_clock::time_point observed_at;
-    /**
-     * 失败事件的错误摘要。
-     */
+
+    /* 错误码和相位，不包含自由文本。 */
     std::optional<ObjectError> error;
-    /**
-     * 仅 Actor 终态附带。
-     */
-    std::optional<ActorInfo> actor;
 };
 
 /**
@@ -367,12 +494,12 @@ using ObjectObserver = std::function<void(const ObjectStateEvent&)>;
  * @brief 非拥有对象句柄。
  *
  * @par 职责
- * 携带「Registry 弱引用 + id + generation + 失效位」，供观察与寻址。
+ * 携带 Registry 弱引用、id 和 generation，供查找与观察实例。
  *
  * @par 不负责
  * 不持有对象所有权；对象由 Registry 强持有并最终归 CoApp。
  * IsValid 只表示「对象仍登记且 generation 未变」，是观察值，不能据此随后
- * 解引用——Service/Actor 根本不解引用（无 borrow），Component 使用方必须经
+ * 解引用。Service 不提供解引用，Component 使用方必须经
  * ComponentHandle::lock() 保活对象，或以 Borrow() 获得资源使用租约。
  */
 class ObjectHandle {
@@ -396,10 +523,7 @@ public:
      * @brief 取对象身份与状态快照；Registry 关闭返回 Closed。
      */
     result<ObjectInfo> Info() const;
-    /**
-     * @brief 取 Service/Actor 地址值；Component/App 或 Registry 关闭返回错误。
-     */
-    result<MailBox> GetMailBox() const;
+
     /**
      * @brief 对象类别。
      */
@@ -416,20 +540,22 @@ private:
     ObjectKind m_kind = ObjectKind::App;
 
     friend class detail::Registry;
-    friend class detail::ObjectBase;
+    friend class ObjectBase;
     friend class CoApp;
     friend bool detail::IsComponentBound(const ObjectHandle&, std::uint64_t) noexcept;
-    friend result<std::pair<std::shared_ptr<void>, CoComponent*>>
-    detail::BorrowImpl(const ObjectHandle&, std::uint64_t);
 };
 
 namespace detail {
-struct ComponentBindingSnapshot {
+struct ComponentBindingSnapshot : public bbt::co::CoRuntimeOnly {
+    ComponentBindingSnapshot() = default;
+    ComponentBindingSnapshot(ObjectHandle obj, std::weak_ptr<CoComponent> inst, std::uint64_t gen)
+        : object(std::move(obj)), instance(std::move(inst)), binding_generation(gen) {}
+
     ObjectHandle object;
     std::weak_ptr<CoComponent> instance;
     std::uint64_t binding_generation = 0;
 };
-} // namespace detail
+}
 
 /**
  * @brief 在借用期间访问组件。借用对象只能移动，析构时自动归还。
@@ -437,7 +563,7 @@ struct ComponentBindingSnapshot {
  * @tparam C 组件类型。
  */
 template <class C>
-class ComponentBorrow {
+class ComponentBorrow : public bbt::co::CoRuntimeOnly {
 public:
     ComponentBorrow(ComponentBorrow&& o) noexcept;
     ComponentBorrow& operator=(ComponentBorrow&& o) noexcept;
@@ -447,25 +573,39 @@ public:
     ComponentBorrow& operator=(const ComponentBorrow&) = delete;
 
     /**
-     * @brief 被借用的组件引用；只在本 borrow 生存期内有效。
+     * @brief 立即归还借用；重复归还无效。
      */
-    C& Get() const noexcept;
-
-private:
-    ComponentBorrow(std::shared_ptr<void> binding_lease, C* obj);
-
-    void _Release() noexcept;
+    void Release() noexcept;
 
     /**
-     * 保持 binding lease（内部为 detail::BindingLease，析构把 borrow 计数
-     * 归还 Registry）；对象本体由 Registry 持有，这里只放非拥有指针。
+     * @brief 是否仍持有借用；归还或移出后为 false。
      */
-    std::shared_ptr<void> m_binding;
+    bool Valid() const noexcept { return m_obj != nullptr; }
+
+    /**
+     * @brief 借用失效或不在受管协程域时返回 nullptr；成功时指针只在借用有效期间可用。
+     */
+    C* TryGet() const noexcept {
+        if (!bbt::co::IsInCoroutineContext())
+            return nullptr;
+        return m_obj;
+    }
+
+    /**
+     * @brief 被借用的组件引用；不在受管协程域、已归还或已移出时抛出 std::logic_error。
+     */
+    C& Get() const;
+
+private:
+    ComponentBorrow(std::shared_ptr<detail::CoLeaseBase> binding_lease, C* obj);
+
+    /* binding lease 归还 Registry 的计数；组件对象由 Registry 持有。 */
+    std::shared_ptr<detail::CoLeaseBase> m_binding;
     C* m_obj = nullptr;
 
     template <class T>
     friend result<ComponentBorrow<T>> detail::MakeComponentBorrow(
-        std::shared_ptr<void>, T*);
+        std::shared_ptr<detail::CoLeaseBase>, T*);
 };
 
 /**
@@ -479,7 +619,7 @@ private:
  * @tparam C 组件类型。
  */
 template <class C>
-class ComponentHandle {
+class ComponentHandle : public bbt::co::CoRuntimeOnly {
 public:
     ComponentHandle() = default;
 
@@ -493,13 +633,17 @@ public:
     bool IsValid() const noexcept;
     /** @brief 发放本句柄的绑定代是否仍挂载。结果只代表查询时刻。 */
     bool IsBound() const noexcept;
-    /** @brief 取得该实例的共享 owner，仅保证 C++ 对象寿命。 */
+
+    /**
+     * @brief 取得该实例的共享 owner，仅保证 C++ 对象寿命；域外返回 nullptr。
+     */
     std::shared_ptr<C> lock() const noexcept;
     /** @brief 发放本句柄的绑定代。 */
     std::uint64_t BindingGeneration() const noexcept { return m_binding_gen; }
+
     /**
      * @brief 借用句柄指向的组件。
-     * @return 成功时返回持有借用的对象。对象或绑定已失效、状态不允许借用时返回 Closed 或 Overloaded。
+     * @return 域外调用返回 InvalidContext；其余失败返回 Closed 或 Overloaded。
      */
     result<ComponentBorrow<C>> Borrow() const;
 
@@ -522,10 +666,9 @@ private:
 /**
  * @brief 观察订阅 token。
  *
- * 析构即逻辑 Revoke；不强杀在途回调（回调 lease 由 Registry 排空）。
- * Revoke 之后回调不再被新派发。移动语义。
+ * 析构和移动赋值只逻辑撤销，不等待在途回调。需要确认排空时显式调用 CoRevoke。
  */
-class ObserverToken {
+class ObserverToken : public bbt::co::CoRuntimeOnly {
 public:
     ObserverToken() = default;
     ObserverToken(ObserverToken&& o) noexcept
@@ -545,9 +688,17 @@ public:
     ObserverToken& operator=(const ObserverToken&) = delete;
 
     /**
-     * @brief 逻辑撤销订阅；在途回调不被强杀，Revoke 后不再新派发。
+     * @brief 停止派发新回调，不挂起、不等待在途回调；可从回调本身调用。
      */
     void Revoke() noexcept;
+
+    /**
+     * @brief 逻辑撤销并等已接纳的回调退出，直到同一绝对 deadline。
+     *
+     * 超时不恢复订阅；保留本 token 即可再次等待。域外或从本订阅的在途回调
+     * 调用返回 InvalidContext，不撤销订阅。
+     */
+    bbt_co_async result<void> CoRevoke(bbt::co::Deadline deadline = bbt::co::Deadline::max());
     /**
      * @brief 订阅是否仍生效（Revoke 或 observer/target 卸载后为 false）。
      */
@@ -598,7 +749,7 @@ private:
 };
 
 /**
- * @brief 组件归属选项：scope 与（Service/Actor scope 必需的）owner。
+ * @brief 组件归属选项：scope 与（Service scope 必需的）owner。
  */
 class ComponentOptions {
 public:
@@ -609,12 +760,25 @@ public:
         m_scope = s;
         return *this;
     }
+
     /**
-     * @brief 设置宿主对象（Service/Actor scope 必须；App scope 禁止）。
+     * @brief 设置宿主对象（Service scope 必须；App scope 禁止）。
      */
     ComponentOptions& SetOwner(ObjectHandle owner) {
         m_owner = std::move(owner);
         return *this;
+    }
+
+    /**
+     * @brief 设置是否随 owner 收口。私有组件默认随 owner；App 组件没有 owner。
+     */
+    ComponentOptions& SetCascadeLifecycle(bool enabled) {
+        m_cascade_lifecycle = enabled;
+        return *this;
+    }
+
+    bool CascadeLifecycle() const noexcept {
+        return m_scope != ComponentScope::App && m_cascade_lifecycle;
     }
     /**
      * @brief 归属范围。
@@ -628,6 +792,7 @@ public:
 private:
     ComponentScope m_scope = ComponentScope::App;
     std::optional<ObjectHandle> m_owner;
+    bool m_cascade_lifecycle = true;
 };
 
 /**
@@ -646,14 +811,15 @@ struct ComponentBindingDecl {
      * 组件逻辑名
      */
     std::string name;
+    std::string role;
 };
-} // namespace detail
+}
 
 /**
  * @brief 接收端有序流授权的服务级上限（OrderedIngress 的装配来源）。
  *
  * enabled=false 时三项上限必须为 0；enabled=true 时三项必须为有限正值，
- * 且只允许 ActorSerial 服务（执行策略见 ServiceOptions::SetExecution）。
+ * 且只允许 SerialByKey 服务（执行策略见 ServiceOptions::SetExecution）。
  */
 struct OrderedIngressOptions {
     bool enabled = false;
@@ -674,13 +840,33 @@ struct OrderedIngressOptions {
 /**
  * @brief Service 安装选项。
  *
- * Validate 落实执行策略矩阵：Concurrent 要求 max_inflight > 0 且不创建
- * 串行队列；ActorSerial 要求 max_inflight > 0、MaxSerialKeys > 0 且
- * SerialQueueCapacity > 0；有序入口只允许 ActorSerial，启用时三项上限
+ * 有 RPC 方法才要求 max_inflight > 0；Concurrent 不创建串行队列，
+ * SerialByKey 要求 MaxSerialKeys > 0 且
+ * SerialQueueCapacity > 0；有序入口只允许 SerialByKey，启用时三项上限
  * 均为有限正值，禁用时均为 0。
  */
 class ServiceOptions {
 public:
+    /**
+     * @brief 设置服务构造配置；须精确匹配 S::Options，或由注册时的解析器解析文本。
+     */
+    ServiceOptions& SetConfig(std::any config) {
+        m_config = std::move(config);
+        return *this;
+    }
+
+    const std::any& Config() const noexcept { return m_config; }
+
+    /**
+     * @brief 设置 RPC 逻辑地址；空值使用服务实例名。
+     */
+    ServiceOptions& SetServiceAddress(std::string address) {
+        m_service_address = std::move(address);
+        return *this;
+    }
+
+    const std::string& ServiceAddress() const noexcept { return m_service_address; }
+
     /**
      * @brief 本服务安装/启动等生命周期步骤的时限选项。
      */
@@ -695,29 +881,33 @@ public:
         m_execution = p;
         return *this;
     }
+
     /**
-     * @brief 最大在途请求数（必须 >0，Install 校验）。
+     * @brief 最大在途请求数（服务声明 RPC 方法时必须为正）。
      */
     ServiceOptions& SetMaxInflight(std::size_t n) {
         m_max_inflight = n;
         return *this;
     }
+
     /**
-     * @brief 按 key 串行的最大 key 数（ActorSerial 必须为有限正值）。
+     * @brief 按 key 串行的最大 key 数（SerialByKey 必须为有限正值）。
      */
     ServiceOptions& SetMaxSerialKeys(std::size_t n) {
         m_max_serial_keys = n;
         return *this;
     }
+
     /**
-     * @brief 串行队列容量（ActorSerial 必须为有限正值）。
+     * @brief 串行队列容量（SerialByKey 必须为有限正值）。
      */
     ServiceOptions& SetSerialQueueCapacity(std::size_t n) {
         m_serial_queue_capacity = n;
         return *this;
     }
+
     /**
-     * @brief 接收端有序流授权上限（只允许 ActorSerial）。
+     * @brief 接收端有序流授权上限（只允许 SerialByKey）。
      */
     ServiceOptions& SetOrderedIngress(OrderedIngressOptions o) {
         m_ordered_ingress = o;
@@ -731,6 +921,12 @@ public:
      */
     template <class C>
     ServiceOptions& BindComponent(std::string name);
+
+    /**
+     * @brief 安装时将共享组件实例绑定到指定角色。
+     */
+    template <class C>
+    ServiceOptions& BindComponent(std::string role, std::string target_name);
 
     /**
      * @brief 生命周期选项。
@@ -774,6 +970,8 @@ public:
 private:
     LifecycleOptions m_life;
     ExecutionPolicy m_execution = ExecutionPolicy::Concurrent;
+    std::any m_config;
+    std::string m_service_address;
     /**
      * 0 = 未设；Install 校验 >0
      */
@@ -781,86 +979,6 @@ private:
     std::size_t m_max_serial_keys = 0;
     std::size_t m_serial_queue_capacity = 0;
     OrderedIngressOptions m_ordered_ingress;
-    std::vector<detail::ComponentBindingDecl> m_component_bindings;
-};
-
-/**
- * @brief Actor 类型登记选项。
- *
- * Validate 要求 max_actors/mailbox_capacity/aggregate_queue_capacity 均为有限正值。
- */
-class ActorOptions {
-public:
-    /**
-     * @brief 生命周期选项。
-     */
-    ActorOptions& SetLifecycleOptions(LifecycleOptions o) {
-        m_life = o;
-        return *this;
-    }
-    /**
-     * @brief 本类型最大实例数（必须 >0）。
-     */
-    ActorOptions& SetMaxActors(std::size_t n) {
-        m_max_actors = n;
-        return *this;
-    }
-    /**
-     * @brief 每实例邮箱容量（必须 >0）。
-     */
-    ActorOptions& SetMailboxCapacity(std::size_t n) {
-        m_mailbox_capacity = n;
-        return *this;
-    }
-    /**
-     * @brief 聚合队列容量（必须 >0）。
-     */
-    ActorOptions& SetAggregateQueueCapacity(std::size_t n) {
-        m_aggregate_queue_capacity = n;
-        return *this;
-    }
-    /**
-     * @brief 声明本 Actor 类型允许绑定组件 C。
-     * @tparam C 组件类型。
-     * @param name 目标组件逻辑名。
-     */
-    template <class C>
-    ActorOptions& BindComponent(std::string name);
-
-    /**
-     * @brief 生命周期选项。
-     */
-    const LifecycleOptions& Life() const noexcept { return m_life; }
-    /**
-     * @brief 最大实例数。
-     */
-    std::size_t MaxActors() const noexcept { return m_max_actors; }
-    /**
-     * @brief 每实例邮箱容量。
-     */
-    std::size_t MailboxCapacity() const noexcept { return m_mailbox_capacity; }
-    /**
-     * @brief 聚合队列容量。
-     */
-    std::size_t AggregateQueueCapacity() const noexcept {
-        return m_aggregate_queue_capacity;
-    }
-    /**
-     * @brief 已声明的组件绑定列表。
-     */
-    const std::vector<detail::ComponentBindingDecl>& ComponentBindings()
-        const noexcept { return m_component_bindings; }
-
-    /**
-     * @brief 校验选项（三项额度必须为有限正值）。
-     */
-    result<void> Validate() const;
-
-private:
-    LifecycleOptions m_life;
-    std::size_t m_max_actors = 0;
-    std::size_t m_mailbox_capacity = 0;
-    std::size_t m_aggregate_queue_capacity = 0;
     std::vector<detail::ComponentBindingDecl> m_component_bindings;
 };
 
@@ -903,17 +1021,14 @@ struct CleanupInfo {
      * 收口相位。
      */
     std::string phase;
-    /**
-     * 未归还的 borrow 数。
-     */
+
+    /* 作为借用目标或发起方尚未归还的借用数，含退役绑定。 */
     std::size_t pending_borrows = 0;
-    /**
-     * 未完成任务数（本切片恒 0）。
-     */
+
+    /* 尚未退出的受管任务数。 */
     std::size_t pending_tasks = 0;
-    /**
-     * 未派发回调数。
-     */
+
+    /* 尚未收口的 hook、绑定通知、入站执行和观察回调（含闭包析构）。 */
     std::size_t pending_callbacks = 0;
     /**
      * 稳定错误码。
@@ -991,6 +1106,6 @@ struct BindingEvent {
     std::string slot;
 };
 
-} // namespace bbt::framework
+}
 
 #include <bbt/framework/__TObject.hpp>

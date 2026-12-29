@@ -1,135 +1,147 @@
 #include <bbt/framework/MongoDbResource.hpp>
-#include <bbt/framework/internal/MongoWriteResult.hpp>
-#include <bbt/framework/internal/PublishedResource.hpp>
 
-#include <chrono>
-
-#include <bbt/infra/mongo/Database.hpp>
+#include <boost/scope/scope_exit.hpp>
 
 namespace bbt::framework {
+namespace mongo = bbt::infra::mongo;
 namespace {
-constexpr auto kMongoShutdownBudget = std::chrono::seconds{5};
+Error NotOpen() {
+    return MakeError(ErrorCode::Closed, "Mongo component is not open");
 }
+}
+
+struct MongoDbResource::Handles {
+    std::shared_ptr<mongo::MongoClient> client;
+    std::shared_ptr<mongo::Database> db;
+    std::shared_ptr<mongo::Collection> coll;
+};
 
 MongoDbResource::MongoDbResource(detail::ConstructKey key, Options options)
     : CoComponent(std::move(key)), m_options(std::move(options)) {}
 
-bbt_co_async result<void> MongoDbResource::InsertOne(
-    const bbt::infra::mongo::Document& doc,
-    const bbt::infra::CallOptions& options) {
-    auto write = detail::WithPublishedResource(m_handles, [&](auto& h) { return bbt_co_await h.coll->InsertOne(doc, options); });
-    if (!write)
-        return result<void>::err(std::move(write.error()));
-    if (!write.value().acknowledged)
-        return result<void>::err(MakeError(ErrorCode::OutcomeUnknown, "mongo insert_one unacknowledged"));
-    return result<void>::ok();
+MongoDbResource::~MongoDbResource() noexcept {
+    if (auto handles = std::atomic_exchange(&m_handles, decltype(m_handles){})) {
+        if (handles->coll)
+            handles->coll->Close();
+        (void)handles->client->Close();
+    }
+    if (m_closing_client)
+        (void)m_closing_client->Close();
 }
 
-bbt_co_async bbt::infra::result<std::optional<bbt::infra::mongo::Document>> MongoDbResource::FindOne(const bbt::infra::mongo::Document& filter,
-                                                                                                     const bbt::infra::CallOptions& options) {
-    return detail::WithPublishedResource(m_handles, [&](auto& h) { return bbt_co_await h.coll->FindOne(filter, options); });
+result<std::shared_ptr<mongo::Database>> MongoDbResource::Database(std::string name) const {
+    auto handles = std::atomic_load(&m_handles);
+    if (!handles)
+        return result<std::shared_ptr<mongo::Database>>::err(NotOpen());
+    return handles->client->GetDatabase(std::move(name));
 }
 
-bbt_co_async bbt::infra::result<bbt::infra::mongo::WriteResult> MongoDbResource::UpdateOne(const bbt::infra::mongo::Document& filter,
-                                                                                           const bbt::infra::mongo::Document& update,
-                                                                                           const bbt::infra::CallOptions& options) {
-    return detail::WithPublishedResource(m_handles, [&](auto& h) { return bbt_co_await h.coll->UpdateOne(filter, update, options); });
+result<std::shared_ptr<mongo::Database>> MongoDbResource::DefaultDatabase() const {
+    using Result = result<std::shared_ptr<mongo::Database>>;
+    auto handles = std::atomic_load(&m_handles);
+    if (!handles)
+        return Result::err(NotOpen());
+    if (!handles->db)
+        return Result::err(MakeError(ErrorCode::NotFound, "no default Mongo database configured"));
+    return Result::ok(handles->db);
 }
 
-bbt_co_async result<std::uint64_t> MongoDbResource::DeleteOne(
-    const bbt::infra::mongo::Document& filter,
-    const bbt::infra::CallOptions& options) {
-    auto write = detail::WithPublishedResource(m_handles, [&](auto& h) { return bbt_co_await h.coll->DeleteOne(filter, options); });
-    return detail::DeletedCount(std::move(write));
+result<std::shared_ptr<mongo::Collection>> MongoDbResource::Collection(std::string database, std::string collection) const {
+    auto db = Database(std::move(database));
+    if (!db)
+        return result<std::shared_ptr<mongo::Collection>>::err(std::move(db.error()));
+    return db.value()->GetCollection(std::move(collection));
 }
 
-bbt_co_async bbt::infra::result<bbt::infra::mongo::WriteResult> MongoDbResource::InsertMany(const std::vector<bbt::infra::mongo::Document>& docs,
-                                                                                            const bbt::infra::CallOptions& options) {
-    return detail::WithPublishedResource(m_handles, [&](auto& h) { return bbt_co_await h.coll->InsertMany(docs, options); });
+result<std::shared_ptr<mongo::Collection>> MongoDbResource::DefaultCollection() const {
+    using Result = result<std::shared_ptr<mongo::Collection>>;
+    auto handles = std::atomic_load(&m_handles);
+    if (!handles)
+        return Result::err(NotOpen());
+    if (!handles->coll)
+        return Result::err(MakeError(ErrorCode::NotFound, "no default Mongo collection configured"));
+    return Result::ok(handles->coll);
 }
 
-bbt_co_async bbt::infra::result<std::vector<bbt::infra::mongo::Document>> MongoDbResource::Find(const bbt::infra::mongo::Document& filter,
-                                                                                                const bbt::infra::mongo::FindOptions& find_options,
-                                                                                                const bbt::infra::CallOptions& options) {
-    return detail::WithPublishedResource(m_handles, [&](auto& h) { return bbt_co_await h.coll->FindAll(filter, find_options, options); });
-}
-
-bbt_co_async bbt::infra::result<bbt::infra::mongo::WriteResult> MongoDbResource::UpdateMany(const bbt::infra::mongo::Document& filter,
-                                                                                            const bbt::infra::mongo::Document& update,
-                                                                                            const bbt::infra::CallOptions& options) {
-    return detail::WithPublishedResource(m_handles, [&](auto& h) { return bbt_co_await h.coll->UpdateMany(filter, update, options); });
-}
-
-bbt_co_async result<std::uint64_t> MongoDbResource::DeleteMany(
-    const bbt::infra::mongo::Document& filter,
-    const bbt::infra::CallOptions& options) {
-    auto write = detail::WithPublishedResource(m_handles, [&](auto& h) { return bbt_co_await h.coll->DeleteMany(filter, options); });
-    return detail::DeletedCount(std::move(write));
-}
-
-bbt_co_async bbt::infra::result<std::uint64_t> MongoDbResource::CountDocuments(
-    const bbt::infra::mongo::Document& filter,
-    const bbt::infra::CallOptions& options) {
-    return detail::WithPublishedResource(m_handles, [&](auto& h) { return bbt_co_await h.coll->CountDocuments(filter, options); });
+result<mongo::MongoStats> MongoDbResource::Stats() const {
+    auto handles = std::atomic_load(&m_handles);
+    if (!handles)
+        return result<mongo::MongoStats>::err(NotOpen());
+    return result<mongo::MongoStats>::ok(handles->client->Stats());
 }
 
 bool MongoDbResource::IsClosed() const noexcept {
-    return m_closure.load() != Closure::Open;
+    return !std::atomic_load(&m_handles);
 }
 
-bool MongoDbResource::coll_closed() const noexcept {
-    return m_closure.load() == Closure::CollectionClosed;
+bool MongoDbResource::IsReclaimed() const noexcept {
+    return m_closure.load() == Closure::Reclaimed;
 }
 
-bbt::infra::result<std::shared_ptr<bbt::infra::mongo::Collection>>
-MongoDbResource::SiblingCollection(std::string database, std::string collection) {
-    return detail::WithPublishedResource(m_handles, [&](auto& h) {
-        auto db = h.client->GetDatabase(std::move(database));
-        if (!db)
-            return result<std::shared_ptr<bbt::infra::mongo::Collection>>::err(std::move(db.error()));
-        return db.value()->GetCollection(std::move(collection));
-    });
-}
-
-MongoDbResource::~MongoDbResource() noexcept {
-    Close();
-}
-
-result<void> MongoDbResource::OnStart() {
-    auto created = bbt::infra::mongo::MongoClient::Create(m_options.Config());
+bbt_co_async result<void> MongoDbResource::OnStart() {
+    if (m_closure.load() == Closure::Closing || m_closing_client)
+        return result<void>::err(MakeError(
+            ErrorCode::Overloaded,
+            "Mongo component previous client has not been reclaimed"));
+    if (m_options.Database().empty() && !m_options.Collection().empty())
+        return result<void>::err(MakeError(ErrorCode::InvalidArgument, "default Mongo collection requires a database"));
+    auto created = mongo::MongoClient::Create(m_options.Config());
     if (!created)
         return result<void>::err(std::move(created.error()));
     auto client = std::move(created).value();
+
+    /**
+     * 未能发布的客户端也要保留到停止钩子确认回收，不能把启动失败当成已收口。
+     */
+    auto seal_on_failure = boost::scope::make_scope_exit([&] {
+        m_closing_client = std::move(client);
+        m_closure.store(Closure::Closing);
+        (void)m_closing_client->Close();
+    });
     if (auto started = client->Start(); !started)
         return started;
-    auto db = client->GetDatabase(m_options.Database());
-    if (!db)
-        return result<void>::err(std::move(db.error()));
-    auto coll = db.value()->GetCollection(m_options.Collection());
-    if (!coll)
-        return result<void>::err(std::move(coll.error()));
-    std::atomic_store(&m_handles, std::make_shared<Handles>(Handles{std::move(client), std::move(coll).value()}));
-    return result<void>::ok();
-}
-
-result<void> MongoDbResource::OnStop() {
-    Close();
-    return result<void>::ok();
-}
-
-void MongoDbResource::Close() noexcept {
-    if (IsClosed())
-        return;
-    auto handles = std::atomic_exchange(&m_handles, decltype(m_handles){});
-    if (!handles) {
-        m_closure.store(Closure::NoCollection);
-        return;
+    auto handles = std::make_shared<Handles>();
+    handles->client = client;
+    if (!m_options.Database().empty()) {
+        auto db = client->GetDatabase(m_options.Database());
+        if (!db)
+            return result<void>::err(std::move(db.error()));
+        handles->db = std::move(db).value();
+        if (!m_options.Collection().empty()) {
+            auto coll = handles->db->GetCollection(m_options.Collection());
+            if (!coll)
+                return result<void>::err(std::move(coll.error()));
+            handles->coll = std::move(coll).value();
+        }
     }
-    handles->coll->Close();
-    m_closure.store(Closure::CollectionClosed);
-    const auto deadline = std::chrono::steady_clock::now() + kMongoShutdownBudget;
-    if (auto stopped = handles->client->Shutdown(deadline); !stopped && stopped.error().code == ErrorCode::InvalidContext)
-        (void)handles->client->Close();
+    m_closure.store(Closure::Open);
+    std::atomic_store(&m_handles, std::move(handles));
+    seal_on_failure.set_active(false);
+    return result<void>::ok();
 }
 
-} // namespace bbt::framework
+bbt_co_async result<void> MongoDbResource::OnStop(bbt::co::Deadline deadline) {
+    if (m_closure.load() == Closure::Open) {
+        auto handles = std::atomic_exchange(&m_handles, decltype(m_handles){});
+        if (!handles)
+            return result<void>::ok();
+        m_closing_client = handles->client;
+        m_closure.store(Closure::Closing);
+        if (handles->coll)
+            handles->coll->Close();
+
+        /**
+         * 即使 Shutdown 拒绝非法期限，已借出的数据库和集合也不能再接纳新操作。
+         */
+        (void)m_closing_client->Close();
+    }
+    if (!m_closing_client)
+        return result<void>::ok();
+    auto stopped = m_closing_client->Shutdown(deadline);
+    if (!stopped)
+        return stopped;
+    m_closing_client.reset();
+    m_closure.store(Closure::Reclaimed);
+    return result<void>::ok();
+}
+}

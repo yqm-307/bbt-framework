@@ -14,12 +14,14 @@ add_library(bbt_framework STATIC
     host/CoAppNetwork.cc
     host/CoServiceCall.cc
     host/DynamicRouteTable.cc
+    host/HostRuntime.cc
     host/HttpProtocolOwner.cc
     host/RpcProtocolOwner.cc
     host/InboundDispatcher.cc
     host/InfraHttpHost.cc
     host/Object.cc
     host/Registry.cc
+    host/ObjectTasks.cc
     host/RequestScope.cc
     host/RpcBridge.cc
     host/Service.cc)

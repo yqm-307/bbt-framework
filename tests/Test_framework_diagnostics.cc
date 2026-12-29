@@ -47,7 +47,7 @@ BOOST_AUTO_TEST_CASE(diagnostics_not_compiled) {
 #include <bbt/framework/internal/ActorMailbox.hpp>
 #include <bbt/framework/internal/CoAppSeam.hpp>
 #include <bbt/framework/internal/InboundDispatcher.hpp>
-#include <bbt/framework/internal/NetworkHost.hpp>
+#include "TestNetworkHostStub.hpp"
 #include <bbt/framework/internal/Registry.hpp>
 #include <bbt/framework/internal/RequestScope.hpp>
 
@@ -164,20 +164,11 @@ diag::RelationSnapshot QueryAttempt(diag::RelationKind kind, std::uint64_t local
     return snapshot;
 }
 
-class StubNetHost final : public fw::INetworkHost {
-public:
-    fw::result<void> Create() override { return fw::result<void>::ok(); }
-    fw::result<void> Start() override { return fw::result<void>::ok(); }
-    void StopAccepting() noexcept override {}
-    fw::result<void> WaitHandlersDone(co::Deadline) override {
-        return fw::result<void>::ok();
-    }
-    void Close() noexcept override {}
-};
+using StubNetHost = framework_test::NetworkHostStub;
 
 std::shared_ptr<fw::CoApp> MakeTestApp() {
     auto options = fw::AppOptions{}
-                       .SetLimits(64, 64, 64, 64)
+                       .SetAppLimits({64, 64, 64})
                        .SetShutdownBudget(2000ms)
                        .SetLifecycleBudget(2000ms);
     return fw::CoApp::Create(std::move(options), "diagnostics-test");
@@ -233,7 +224,7 @@ public:
     }
 
     static constexpr auto kRpcMethods = fw::RpcMethods(
-        fw::ActorMethodAt<&GatedService::Hold, std::string>("hold"));
+        fw::KeyedMethodAt<&GatedService::Hold, std::string>("hold"));
     std::shared_ptr<DispatchGate> gate = std::make_shared<DispatchGate>();
 
 protected:
@@ -294,7 +285,7 @@ public:
     }
 
     static constexpr auto kRpcMethods = fw::RpcMethods(
-        fw::ActorMethodAt<&AttemptService::Hold, std::string>("hold"));
+        fw::KeyedMethodAt<&AttemptService::Hold, std::string>("hold"));
     std::shared_ptr<AttemptGate> gate = std::make_shared<AttemptGate>();
 
 protected:
@@ -479,6 +470,9 @@ BOOST_AUTO_TEST_CASE(component_reinstall_keeps_generations_distinct) {
         BOOST_REQUIRE(bbt_co_await app->CoUnbindComponent<SharedComponent>(borrower.value(), "shared"));
         BOOST_REQUIRE(bbt_co_await app->CoUninstallComponent<SharedComponent>("shared"));
         BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<SharedComponent>("shared", {}));
+        auto reinstalled = app->FindComponent<SharedComponent>("shared");
+        BOOST_REQUIRE(reinstalled);
+        BOOST_REQUIRE(bbt_co_await app->CoStartObject(reinstalled.value()));
         const auto second = bind_shared();
         BOOST_REQUIRE(second);
         {
@@ -511,7 +505,7 @@ BOOST_AUTO_TEST_CASE(actor_dispatch_timeout_keeps_running_relation_until_exit) {
     RunInManagedCoroutine([] {
         auto app = MakeTestApp();
         BOOST_REQUIRE(app);
-        const auto options = fw::ServiceOptions{}.SetExecution(fw::ExecutionPolicy::ActorSerial)
+        const auto options = fw::ServiceOptions{}.SetExecution(fw::ExecutionPolicy::SerialByKey)
                                  .SetMaxInflight(4).SetMaxSerialKeys(4).SetSerialQueueCapacity(4);
         BOOST_REQUIRE(bbt_co_await app->CoInstallService<GatedService>(options));
         auto registry = fw::RegistryForTest(*app);
@@ -527,21 +521,22 @@ BOOST_AUTO_TEST_CASE(actor_dispatch_timeout_keeps_running_relation_until_exit) {
         auto* service = static_cast<GatedService*>(owner.get());
         auto gate = service->gate;
         const auto release_on_exit = boost::scope::make_scope_exit([gate]() noexcept { gate->release.Notify(); });
-        fw::InboundDispatcher::ServiceEntry entry;
-        entry.options = options;
-        entry.instance = service;
-        entry.service_generation = service_generation;
-        entry.table = std::make_shared<const fw::RpcMethodTable>(fw::BuildMethodTable<GatedService>());
+        auto description = std::make_shared<const fw::InboundDispatcher::ServiceDescription>(
+            fw::InboundDispatcher::ServiceDescription{
+                options, std::make_shared<const fw::RpcMethodTable>(fw::BuildMethodTable<GatedService>()), {}});
+        fw::InboundDispatcher::ServiceTarget target{};
+        target.instance = service;
+        target.service_generation = service_generation;
 
         /**
          * 用执行租约的退出点确认关系已收口，并让超时后的任务继续持有受管实例。
          */
-        entry.lease_release = [owner, gate] {
+        target.lease_release = [owner, gate] {
             if (++gate->settled_count == 2)
                 gate->settled.Notify();
         };
-        std::map<std::string, fw::InboundDispatcher::ServiceEntry> services;
-        services.emplace(GatedService::kServiceName, std::move(entry));
+        std::map<std::string, fw::InboundDispatcher::ServiceBinding> services;
+        services.emplace(GatedService::kServiceName, fw::InboundDispatcher::ServiceBinding{std::move(description), std::move(target)});
         fw::InboundDispatcher dispatcher(std::move(services));
 
         const auto payload = fw::CoRpcReq::From(std::tuple{std::string("actor")});
@@ -610,7 +605,7 @@ BOOST_AUTO_TEST_CASE(dispatch_local_attempt_id_and_actor_serial_child_scope) {
     RunInManagedCoroutine([] {
         auto app = MakeTestApp();
         BOOST_REQUIRE(app);
-        const auto options = fw::ServiceOptions{}.SetExecution(fw::ExecutionPolicy::ActorSerial)
+        const auto options = fw::ServiceOptions{}.SetExecution(fw::ExecutionPolicy::SerialByKey)
                                  .SetMaxInflight(4).SetMaxSerialKeys(4).SetSerialQueueCapacity(4);
         BOOST_REQUIRE(bbt_co_await app->CoInstallService<AttemptService>(options));
         auto registry = fw::RegistryForTest(*app);
@@ -630,17 +625,18 @@ BOOST_AUTO_TEST_CASE(dispatch_local_attempt_id_and_actor_serial_child_scope) {
             gate->second_release.Notify();
             gate->child_finished.Notify();
         });
-        fw::InboundDispatcher::ServiceEntry entry;
-        entry.options = options;
-        entry.instance = service;
-        entry.service_generation = service_generation;
-        entry.table = std::make_shared<const fw::RpcMethodTable>(fw::BuildMethodTable<AttemptService>());
-        entry.lease_release = [owner, gate] {
+        auto description = std::make_shared<const fw::InboundDispatcher::ServiceDescription>(
+            fw::InboundDispatcher::ServiceDescription{
+                options, std::make_shared<const fw::RpcMethodTable>(fw::BuildMethodTable<AttemptService>()), {}});
+        fw::InboundDispatcher::ServiceTarget target{};
+        target.instance = service;
+        target.service_generation = service_generation;
+        target.lease_release = [owner, gate] {
             if (gate->released_leases.fetch_add(1, std::memory_order_relaxed) + 1 == 2)
                 gate->all_leases_released.Notify();
         };
-        std::map<std::string, fw::InboundDispatcher::ServiceEntry> services;
-        services.emplace(AttemptService::kServiceName, std::move(entry));
+        std::map<std::string, fw::InboundDispatcher::ServiceBinding> services;
+        services.emplace(AttemptService::kServiceName, fw::InboundDispatcher::ServiceBinding{std::move(description), std::move(target)});
         auto dispatcher = std::make_shared<fw::InboundDispatcher>(std::move(services));
 
         const auto payload = fw::CoRpcReq::From(std::tuple{std::string("actor")});

@@ -385,6 +385,7 @@ BOOST_AUTO_TEST_CASE(offline_shared_pool_is_grouped_and_truncation_preserves_cou
 #include <bbt/framework/Framework.hpp>
 #include <bbt/framework/internal/CoAppSeam.hpp>
 #include <bbt/framework/internal/InfraHttpHost.hpp>
+#include "TestEngineFixture.hpp"
 #include <bbt/framework/internal/Registry.hpp>
 #include <bbt/infra/http/Client.hpp>
 #include <bbt/infra/http/Server.hpp>
@@ -471,6 +472,8 @@ Service& InstalledService(fw::CoApp& app) {
 }
 
 struct LiveRpc {
+    framework_test::TestEngineFixture server_engine;
+    framework_test::TestEngineFixture client_engine;
     std::shared_ptr<fw::CoApp> app;
     std::shared_ptr<fw::InfraHttpHost> client;
     std::string target;
@@ -481,9 +484,9 @@ struct LiveRpc {
         AwaitLive(SubmitLive([&] {
             const inf::NetworkLimits limits{16, 16, 16 * 1024, 64 * 1024, kLiveBudget};
             auto options = fw::AppOptions{}.Listen("127.0.0.1:0").SetLocalIdentity("diag-server")
-                               .SetLimits(16, 16, 16, 16).SetNetworkLimits(limits)
+                               .SetAppLimits({16, 16, 16}).SetNetworkLimits(limits)
                                .SetLifecycleBudget(kLiveBudget).SetShutdownBudget(kLiveBudget);
-            app = fw::CoApp::Create(std::move(options), "diag-live");
+            app = fw::MakeCoAppWithHostGateForTest(std::move(options), "diag-live", server_engine.Gate());
             BOOST_REQUIRE(app);
             install(*app);
             BOOST_REQUIRE(bbt_co_await app->CoStart());
@@ -491,9 +494,9 @@ struct LiveRpc {
             BOOST_REQUIRE(!endpoint.empty());
             target = "tcp://" + endpoint;
 
-            client = std::make_shared<fw::InfraHttpHost>(limits, inf::ListenAddress{"127.0.0.1", 0}, "diag-client");
+            client = client_engine.MakeHost(limits, inf::ListenAddress{"127.0.0.1", 0}, "diag-client");
             BOOST_REQUIRE(client->Create());
-            BOOST_REQUIRE(client->Start());
+            BOOST_REQUIRE(bbt_co_await client->Start(Clock::now() + kLiveBudget));
             BOOST_REQUIRE(client->has_rpc_client());
         }));
     }
@@ -512,14 +515,12 @@ struct LiveRpc {
     ~LiveRpc() {
         if (!app)
             return;
+        if (client)
+            framework_test::CloseTestHost(*client);
         const auto stopped = AwaitLive(SubmitLive([&] {
-            if (client)
-                client->Close();
             return app->State() != fw::AppState::Running || static_cast<bool>(bbt_co_await app->CoStop());
         }));
         BOOST_CHECK(stopped);
-        if (client)
-            BOOST_CHECK(client->FinalizeNative(Clock::now() + kLiveBudget));
     }
 };
 
@@ -675,7 +676,7 @@ public:
 
     static constexpr auto kRpcMethods = [] {
         if constexpr (Actor)
-            return fw::RpcMethods(fw::ActorMethodAt<&PoolService::Run, std::string>("run"));
+            return fw::RpcMethods(fw::KeyedMethodAt<&PoolService::Run, std::string>("run"));
         else
             return fw::RpcMethods(fw::Method<&PoolService::Run>("run"));
     }();
@@ -816,7 +817,7 @@ BOOST_AUTO_TEST_CASE(live_shared_http_pool_and_actor_backlog_r9) {
         BOOST_REQUIRE(bbt_co_await app.CoInstallService<PoolService<false>>(fw::ServiceOptions{}
                           .SetExecution(fw::ExecutionPolicy::Concurrent).SetMaxInflight(4)));
         BOOST_REQUIRE(bbt_co_await app.CoInstallService<PoolService<true>>(fw::ServiceOptions{}
-                          .SetExecution(fw::ExecutionPolicy::ActorSerial).SetMaxInflight(4)
+                          .SetExecution(fw::ExecutionPolicy::SerialByKey).SetMaxInflight(4)
                           .SetMaxSerialKeys(4).SetSerialQueueCapacity(4)));
         InstalledService<PoolService<false>>(app).client = backend.client;
         InstalledService<PoolService<true>>(app).client = backend.client;

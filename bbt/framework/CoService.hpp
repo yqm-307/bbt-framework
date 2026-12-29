@@ -8,7 +8,6 @@
 #include <type_traits>
 #include <typeinfo>
 
-#include <bbt/framework/Actor.hpp>
 #include <bbt/framework/Address.hpp>
 #include <bbt/framework/Component.hpp>
 #include <bbt/framework/Object.hpp>

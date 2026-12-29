@@ -1,9 +1,7 @@
-#pragma once
-
 /**
  * 入站适配器（机器面，internal/）：把 infra 的入站调用事实
  * （rpc::Request + Request::Context()）落成受管请求上下文并分发到
- * 已托管 Service/Actor 实例。
+ * 已托管的服务实例。
  *
  * 字段来源纪律（不得伪造）：
  * - deadline/peer_principal 只取 infra 已换算/已验证的
@@ -18,12 +16,13 @@
  *
  * 绑定语义：RequestContext 随逻辑请求/协程绑定（RequestScope），
  * 不用 thread_local 跨挂起缓存；Service 并发处理多请求互不串扰——
- * Concurrent 在派发协程内联执行；ActorSerial 把任务交由该
+ * Concurrent 在派发协程内联执行；SerialByKey 把任务交由该
  * (service,actor-key) 的 ActorMailbox 串行执行（服务对象是 Registry
  * 受管的同一个实例，串行性由邮箱保证），派发协程以每请求
  * 一个 CoWaiter 等待业务结果（登记成功后再入队；等待期间让出 worker，
  * 执行资格仍由邮箱持有，不重入）。
  */
+#pragma once
 
 #include <atomic>
 #include <cstddef>
@@ -42,6 +41,8 @@
 #include <bbt/infra/rpc/Request.hpp>
 #include <bbt/infra/rpc/Response.hpp>
 
+#include <bbt/coroutine/object/CoRuntimeOnly.hpp>
+
 #include <bbt/framework/ExecutionPolicy.hpp>
 #include <bbt/framework/Result.hpp>
 #include <bbt/framework/Stats.hpp>
@@ -53,7 +54,7 @@ namespace bbt::framework {
 
 class OrderedIngress;
 
-class InboundDispatcher {
+class InboundDispatcher : public bbt::co::CoRuntimeOnly {
     struct RequestCounters {
         std::atomic_size_t executing{0};
         std::atomic_size_t peak_executing{0};
@@ -94,10 +95,15 @@ public:
     /**
      * @brief 安装簿与各次发布共享；有序入口随安装存活，保留流授权与序号状态。
      *
-     * 安装期一次写入：options/table 来自 CoInstallService，
-     * ordered_ingress 由首次网络装配在 m_net_mtx 下挂上，此后只读。
+     * options 安装后只读。table 由安装簿持有并在发布锁下替换；分发只读自己的快照。
+     * ordered_ingress 在本实例首次发布时设置，此后只读。
      */
-    struct ServiceDescription {
+    struct ServiceDescription : public bbt::co::CoRuntimeOnly {
+        ServiceDescription() = default;
+        ServiceDescription(ServiceOptions opts, std::shared_ptr<const RpcMethodTable> methods,
+                           std::shared_ptr<OrderedIngress> ingress = {})
+            : options(std::move(opts)), table(std::move(methods)), ordered_ingress(std::move(ingress)) {}
+
         ServiceOptions options;
         std::shared_ptr<const RpcMethodTable> table;
         std::shared_ptr<OrderedIngress> ordered_ingress;
@@ -106,27 +112,35 @@ public:
     /**
      * @brief 租约保护非拥有的 Registry 实例。测试直接构造时可省略租约。
      */
-    struct ServiceTarget {
+    struct ServiceTarget : public bbt::co::CoRuntimeOnly {
+        ServiceTarget() = default;
+        ServiceTarget(CoServiceBase* service_instance,
+                      std::function<bool()> acquire = {},
+                      std::function<void()> release = {},
+                      std::function<bool()> can_accept = {})
+            : instance(service_instance),
+              lease_acquire(std::move(acquire)),
+              lease_release(std::move(release)),
+              accepting(std::move(can_accept)) {}
+
         CoServiceBase* instance = nullptr;
+        ObjectHandle handle;
         std::function<bool()> lease_acquire;
         std::function<void()> lease_release;
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
         std::uint64_t service_generation{0};
 #endif
+        std::function<bool()> accepting{};
     };
 
-    struct ServiceBinding {
+    struct ServiceBinding : public bbt::co::CoRuntimeOnly {
+        ServiceBinding() = default;
+        ServiceBinding(std::shared_ptr<const ServiceDescription> desc, ServiceTarget tgt)
+            : description(std::move(desc)), target(std::move(tgt)) {}
+
         std::shared_ptr<const ServiceDescription> description;
         ServiceTarget target;
     };
-
-    /**
-     * @brief 兼容直接构造分发表的测试。
-     */
-    struct ServiceEntry : ServiceDescription, ServiceTarget {};
-
-    explicit InboundDispatcher(
-        std::map<std::string, ServiceEntry> services);
 
     /**
      * @brief 创建新发布的分发表与运行状态。
@@ -150,29 +164,31 @@ public:
      * 已经进入处理函数的请求由服务卸载流程等待，此处不等待。
      */
     void RemoveService(const std::string& service);
+    bool AddService(const std::string& service, ServiceBinding binding);
+    void UpdateServiceMethods(const std::string& service_addr, std::shared_ptr<const RpcMethodTable> table);
 
     /**
      * 在受管协程内调用（infra 派发的 handler 上下文）。完成 envelope
-     * 校验 → 上下文落地 → 执行策略分发 → 回复封包。ActorSerial 路径
-     * 的 CoWaiter::WaitWithCallback 要求协程上下文；非协程调用在 actor
-     * 路径返回 InvalidContext 错误而不是未定义行为。
+     * 校验 → 上下文落地 → 执行策略分发 → 回复封包。SerialByKey 路径
+     * 的 CoWaiter::WaitWithCallback 要求协程上下文。
      *
      * 执行租约：handler 执行前对服务对象取 Registry 分发租约
-     *（与 hook 收口共用计数），gate 已封（对象收口中）→ Closed 拒绝，
+     * （与 hook 收口共用计数），gate 已封（对象收口中）→ Closed 拒绝，
      * 不在收口窗口内进入业务。
      */
-    result<bbt::infra::rpc::Response> Dispatch(
+    bbt_co_async result<bbt::infra::rpc::Response> Dispatch(
         const bbt::infra::rpc::Request& request,
         const std::function<void()>& on_dispatched = {},
-        std::uint64_t local_attempt_id = 0);
+        std::uint64_t local_attempt_id = 0, bool local = false);
 
 private:
     /**
      * 在途运行记录。请求在表锁内取得 shared_ptr，跨锁持有本次发布的
      * 绑定与运行状态，因此重新发布或摘表都不会提前销毁它们。
      */
-    struct PerService {
-        explicit PerService(ServiceBinding service) : binding(std::move(service)) {}
+    struct PerService : public bbt::co::CoRuntimeOnly {
+        explicit PerService(ServiceBinding service)
+            : binding(std::move(service)), methods(binding.description->table) {}
 
         /**
          * 只为成功占到接纳位的请求更新在途峰值。
@@ -180,6 +196,9 @@ private:
         bool TryAdmit(std::size_t limit) noexcept;
 
         const ServiceBinding binding;
+
+        /* m_services_mtx 保护当前快照的替换和读取。 */
+        std::shared_ptr<const RpcMethodTable> methods;
         std::atomic_size_t inflight{0};
         std::atomic_size_t peak_inflight{0};
         RequestCounters counts;
@@ -194,18 +213,33 @@ private:
     };
 
     /**
-     * 服务级 max_inflight 接纳计数（RAII 递减）。
+     * 服务级 max_inflight 接纳计数（RAII 递减；支持将释放权移交子协程）。
      */
     struct InflightGuard {
-        explicit InflightGuard(std::atomic_size_t& c) : c_(c) {}
-        ~InflightGuard() { c_.fetch_sub(1, std::memory_order_acq_rel); }
-        std::atomic_size_t& c_;
+        explicit InflightGuard(std::atomic_size_t& c) : c_(&c) {}
+        InflightGuard(InflightGuard&& other) noexcept : c_(std::exchange(other.c_, nullptr)) {}
+        InflightGuard& operator=(InflightGuard&& other) noexcept {
+            if (this != &other) {
+                Reset();
+                c_ = std::exchange(other.c_, nullptr);
+            }
+            return *this;
+        }
+        InflightGuard(const InflightGuard&) = delete;
+        InflightGuard& operator=(const InflightGuard&) = delete;
+        void Release() noexcept { c_ = nullptr; }
+        void Reset() noexcept {
+            if (auto* counter = std::exchange(c_, nullptr))
+                counter->fetch_sub(1, std::memory_order_acq_rel);
+        }
+        ~InflightGuard() { Reset(); }
+        std::atomic_size_t* c_;
     };
 
     /**
      * 只覆盖 method.invoke；调用方须持有 App 与服务计数直至退出。
      */
-    struct ExecGuard {
+    struct ExecGuard : public bbt::co::CoRuntimeOnly {
         ExecGuard(Totals& totals, PerService& service) noexcept;
         ~ExecGuard() noexcept;
         ExecGuard(const ExecGuard&) = delete;

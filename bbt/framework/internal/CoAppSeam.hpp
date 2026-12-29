@@ -25,10 +25,17 @@
 #include <bbt/framework/OrderedSession.hpp>
 #include <bbt/framework/Result.hpp>
 
+namespace bbt::infra::net {
+class ISource;
+}
+
 namespace bbt::framework {
 
 class CoApp;
 class INetworkHost;
+namespace detail {
+class HostGate;
+}
 
 /**
  * 应用级出站发送注入点（测试缝）：经路由门解析出的目标地址 +
@@ -49,14 +56,21 @@ using RpcSendAppFn = std::function<result<bbt::infra::rpc::Response>(
 struct CoAppSeam {
     std::shared_ptr<INetworkHost> host;
     RpcSendAppFn rpc_send;
+    std::shared_ptr<bbt::infra::net::ISource> network_source{};
 };
 
 /**
  * 测试侧唯一构造口：把测试缝交给 CoApp。业务入口 CoApp::Create 在
  * CoApp.hpp；本工厂仅框架测试经本头获得。
  */
-std::shared_ptr<CoApp> MakeCoAppForTest(AppOptions options,
-                                        CoAppSeam seam);
+bbt_co_domain_only std::shared_ptr<CoApp> MakeCoAppForTest(AppOptions options,
+                                                           CoAppSeam seam);
+
+/**
+ * 保留默认接纳、出站与诊断装配，仅替换单次运行的宿主门。
+ */
+bbt_co_domain_only std::shared_ptr<CoApp> MakeCoAppWithHostGateForTest(AppOptions options, std::string name,
+                                                                       std::shared_ptr<detail::HostGate> gate);
 
 /**
  * 测试侧入站分发观察口：转发到 CoApp 的私有 dispatch_inbound（经
@@ -64,17 +78,19 @@ std::shared_ptr<CoApp> MakeCoAppForTest(AppOptions options,
  * 业务路径不直接调用 dispatch_inbound；本入口仅框架测试用于断言
  * envelope→Dispatcher→handler→reply 全链，不新增业务可见面。
  */
-result<bbt::infra::rpc::Response> DispatchInboundForTest(
+bbt_co_async result<bbt::infra::rpc::Response> DispatchInboundForTest(
     CoApp& app,
     const bbt::infra::rpc::Request& request);
 
-/// 访问真实 Registry，供测试在其锁内断言簿记不变量。
-std::shared_ptr<detail::Registry> RegistryForTest(const CoApp& app);
+/**
+ * 访问真实 Registry，供测试在其锁内断言簿记不变量。
+ */
+bbt_co_domain_only std::shared_ptr<detail::Registry> RegistryForTest(const CoApp& app);
 
-/// 指定首个待分配序号，以测试序号空间上界。
-inline result<OrderedSession::SPtr> OpenOrderedSessionForTest(
-    const OrderedGrant& grant, std::uint64_t first_sequence) {
-    return OrderedSession::OpenForTest(grant, first_sequence);
+/**
+ * 指定首个待分配序号（至少为 1），以测试序号空间上界。
+ */
+bbt_co_domain_only result<OrderedSession::SPtr> OpenOrderedSessionForTest(
+    const OrderedGrant& grant, std::uint64_t first_sequence);
+
 }
-
-} // namespace bbt::framework

@@ -1,0 +1,349 @@
+/**
+ * 框架公开面编译对照与已移除入口检查。
+ *
+ * 判据分两层，均不依赖「跑起来能连上」：
+ * 1) 编译层对照：编译公开聚合头 Framework.hpp 和宿主入口，验证保留的接线可用，
+ *    已移除的占位及测试入口不可调用，公开头不直接包含原生等待头；
+ * 2) 文本层缺席：扫描 bbt/framework/ 的产品源码与 CMake，断言旧面零命中：
+ *    旧 RPC 面（LegacyHeaders/x-bbt 信封头族/RpcEnvelope/RpcAddress/
+ *    RpcInboundBridge/RpcEgressProfile/HttpEgress/双桥安装入口/旧能力宏）
+ *    与旧 App/Service 对象模型（ICoService/CoAppOptions/add_service/
+ *    add_resource/ServiceContext/ShutdownState/HostLifecycle/v2 命名空间/
+ *    co_service_name/V2.hpp）。
+ *
+ * 扫描范围刻意排除除 CMake 注册清单外的 tests/：判据字符串本身必须
+ * 出现，否则无法表达「什么不该存在」。裸 RpcHandler 不是残留证据
+ * （CoRpcServer::RpcHandler 是保留的 V2 路由别名，见 ADR 0022 §5）。
+ */
+
+#define BOOST_TEST_MAIN
+#include <boost/test/included/unit_test.hpp>
+
+#include <algorithm>
+#include <cctype>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <regex>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+#include <bbt/framework/Framework.hpp>
+#include <bbt/framework/HostRuntime.hpp>
+#include <bbt/framework/internal/AppRuntimeState.hpp>
+#include <bbt/framework/internal/InboundDispatcher.hpp>
+#include <bbt/framework/internal/RpcBridge.hpp>
+#include <bbt/infra/rpc/Request.hpp>
+#include <bbt/infra/rpc/Response.hpp>
+
+#define FRAMEWORK_HEADER(name) <bbt/framework/name.hpp>
+#if __has_include(FRAMEWORK_HEADER(Actor)) || __has_include(FRAMEWORK_HEADER(__TActor))
+#error Removed object model headers must not be includable
+#endif
+#undef FRAMEWORK_HEADER
+
+namespace fw = bbt::framework;
+namespace inf = bbt::infra;
+namespace fs = std::filesystem;
+
+namespace {
+
+template <typename T, typename = void> struct HasCoBindObject : std::false_type {};
+template <typename T> struct HasCoBindObject<T, std::void_t<decltype(std::declval<T&>().CoBindObject(
+                                                    std::declval<const fw::ObjectHandle&>(), std::declval<const fw::ObjectHandle&>()))>> : std::true_type {};
+template <typename T, typename = void> struct HasCoUnbindObject : std::false_type {};
+template <typename T> struct HasCoUnbindObject<T, std::void_t<decltype(std::declval<T&>().CoUnbindObject(
+                                                      std::declval<const fw::ObjectHandle&>(), std::declval<const fw::ObjectHandle&>()))>> : std::true_type {};
+static_assert(!HasCoBindObject<fw::CoApp>::value);
+static_assert(!HasCoUnbindObject<fw::CoApp>::value);
+
+#define REMOVED_NAME(prefix, suffix) prefix##suffix
+#define CHECK_REMOVED_MEMBER(Type, Label, Member)                            \
+    template <class T, class = void>                                         \
+    struct Has##Label : std::false_type {};                                  \
+    template <class T>                                                       \
+    struct Has##Label<T, std::void_t<decltype(Member)>> : std::true_type {}; \
+    static_assert(!Has##Label<Type>::value)
+
+CHECK_REMOVED_MEMBER(fw::ObjectHandle, HandleAddress, &T::REMOVED_NAME(GetMail, Box));
+CHECK_REMOVED_MEMBER(fw::CoApp, EntityLookup, &T::REMOVED_NAME(Find, Actor));
+CHECK_REMOVED_MEMBER(fw::CoApp, EntityInstall, &T::template REMOVED_NAME(CoInstall, Actor) < int >);
+CHECK_REMOVED_MEMBER(fw::CoApp, EntityRegister, &T::template REMOVED_NAME(CoRegister, ActorType) < int >);
+CHECK_REMOVED_MEMBER(fw::CoApp, EntityUninstall, &T::template REMOVED_NAME(CoUninstall, Actor) < int >);
+CHECK_REMOVED_MEMBER(fw::AppObjectAddress, EntityAddress, T::Actor(std::string{}, std::string{}));
+CHECK_REMOVED_MEMBER(fw::AppObjectAddress, EntityAddressWithApp, T::Actor(std::string{}, std::string{}, std::string{}));
+CHECK_REMOVED_MEMBER(fw::CoApp, LegacyRegistry, std::declval<const T&>().RegistryForTest());
+CHECK_REMOVED_MEMBER(fw::CoApp, MutableLegacyRegistry, std::declval<T&>().RegistryForTest());
+CHECK_REMOVED_MEMBER(fw::OrderedSession, LegacyOpen, T::OpenForTest(std::declval<const fw::OrderedGrant&>(), std::uint64_t{}));
+CHECK_REMOVED_MEMBER(fw::InboundDispatcher, LegacyServiceEntry, typename T::ServiceEntry{});
+CHECK_REMOVED_MEMBER(fw::InboundDispatcher, LegacyDispatch, T(std::declval<std::map<std::string, typename T::ServiceEntry>>()));
+CHECK_REMOVED_MEMBER(fw::ExecutionPolicy, LegacySerialPolicy, T::REMOVED_NAME(Actor, Serial));
+#undef CHECK_REMOVED_MEMBER
+#undef REMOVED_NAME
+
+static_assert(fw::ExecutionPolicy::SerialByKey != fw::ExecutionPolicy::Concurrent);
+
+static_assert(std::string_view(BBT_FRAMEWORK_NATIVE_WAIT_HEADERS).empty(),
+              "public headers directly including native wait primitives:" BBT_FRAMEWORK_NATIVE_WAIT_HEADERS);
+
+template <class... T>
+constexpr bool AllCoOnly = ((!bbt::co::IsCrossDomainSafe_v<T>) && ...);
+
+static_assert(AllCoOnly<fw::ComponentHandle<fw::CoComponent>, fw::ComponentBorrow<fw::CoComponent>,
+                        fw::ObserverToken, fw::OrderedSession, fw::OrderedTicket, fw::OrderedStamp,
+                        fw::ServiceCaller, fw::CallOptions>);
+static_assert(bbt::co::IsCrossDomainSafe_v<fw::ObjectHandle, fw::ObjectInfo, fw::TypeId, fw::TypeInfo,
+                                           fw::PublishedMethodInfo, fw::CleanupInfo, fw::LifecycleFailure,
+                                           fw::RegistryStats, fw::DispatcherStats, fw::RequestScopeStats,
+                                           fw::DynamicRouteSnapshot, fw::OrderedGrant, fw::BindingSnapshot,
+                                           fw::ObjectRuntimeSnapshot, fw::AppSnapshot, fw::CallTarget>);
+static_assert(std::is_constructible_v<fw::InboundDispatcher, std::map<std::string, fw::InboundDispatcher::ServiceBinding>>);
+
+template <class T, class = void> struct HasSetLimits4 : std::false_type {};
+template <class T>
+struct HasSetLimits4<T, std::void_t<decltype(std::declval<T&>().SetLimits(
+                            std::size_t{}, std::size_t{}, std::size_t{}, std::size_t{}))>> : std::true_type {};
+
+template <class T, class = void> struct HasObserverQueueCapacity : std::false_type {};
+template <class T>
+struct HasObserverQueueCapacity<T, std::void_t<decltype(std::declval<const T&>().ObserverQueueCapacity())>> : std::true_type {};
+
+template <class T, class = void> struct HasObserverQueueCapacityField : std::false_type {};
+template <class T>
+struct HasObserverQueueCapacityField<T, std::void_t<decltype(std::declval<T&>().observer_queue_capacity)>> : std::true_type {};
+
+static_assert(!HasSetLimits4<fw::AppOptions>::value);
+static_assert(!HasObserverQueueCapacity<fw::AppOptions>::value);
+static_assert(!HasObserverQueueCapacityField<fw::AppLimits>::value);
+static_assert(std::is_same_v<decltype(std::declval<fw::AppOptions&>().SetAppLimits(fw::AppLimits{})), fw::AppOptions&>);
+
+/*
+ * 产品源码根：由 tests/CMakeLists.txt 以编译定义注入（绝对路径）。
+ */
+constexpr const char* kSourceRoot = BBT_FRAMEWORK_SOURCE_DIR;
+constexpr const char* kRemovedHostSymbols[] = {
+    "NativeNetworkControl",
+    "NativeEngineReaper",
+    "RunEngine",
+    "CoBindObject",
+    "CoUnbindObject",
+    "Actor"
+    ".hpp",
+    "Mail"
+    "Box",
+    "CoInstall"
+    "Actor",
+    "CoRegister"
+    "ActorType",
+    "CoUninstall"
+    "Actor",
+    "Find"
+    "Actor",
+    "Actor"
+    "Id",
+    "Actor"
+    "Info",
+    "Actor"
+    "Options",
+    "OnActor"
+    "Created",
+    "OnActor"
+    "Destroyed",
+    "ComponentScope::"
+    "Actor",
+    "ObjectKind::"
+    "Actor",
+    "AppTrafficClass::"
+    "Actor",
+};
+
+struct Forbidden {
+    const char* label;
+    const char* needle;
+};
+
+/**
+ * 旧面文本指纹。只列「出现即证明旧面仍在」的精确 token：
+ * - x-bbt 信封头族（x-bbt-err-* 是 HTTP 错误映射，保留，故不列）；
+ * - 旧值类型/旧桥/旧 profile 枚举/旧能力宏；
+ * - 旧 App/Service 对象模型符号与 v2 命名空间壳（用户裁决：唯一
+ *   bbt::framework 公开命名空间，不保留 v2 别名/聚合壳）。
+ */
+constexpr Forbidden kForbidden[] = {
+    {"x-bbt-service", "x-bbt-service"},
+    {"x-bbt-method", "x-bbt-method"},
+    {"x-bbt-request-id", "x-bbt-request-id"},
+    {"x-bbt-request-schema", "x-bbt-request-schema"},
+    {"x-bbt-response-schema", "x-bbt-response-schema"},
+    {"x-bbt-meta-", "x-bbt-meta-"},
+    {"RpcEnvelope", "RpcEnvelope"},
+    {"RpcAddress", "RpcAddress"},
+    {"RpcWireEnvelope", "RpcWireEnvelope"},
+    {"IRpcTransport", "IRpcTransport"},
+    {"IRpcInboundTransport", "IRpcInboundTransport"},
+    {"RpcInboundBridge", "RpcInboundBridge"},
+    {"RpcEgressProfile", "RpcEgressProfile"},
+    {"HttpEgress", "HttpEgress"},
+    {"InstallRpcHttpBridge", "InstallRpcHttpBridge"},
+    {"InstallRpcWireBridge", "InstallRpcWireBridge"},
+    {"RpcHttpBridge.hpp", "RpcHttpBridge.hpp"},
+    {"RpcWireBridge.hpp", "RpcWireBridge.hpp"},
+    {"RpcWire.hpp", "rpc/RpcWire.hpp"},
+    {"HttpTransport.hpp", "rpc/HttpTransport.hpp"},
+    {"BBT_FRAMEWORK_HAS_RPC_WIRE", "BBT_FRAMEWORK_HAS_RPC_WIRE"},
+    {"BBT_FRAMEWORK_HAS_RPC_TCP", "BBT_FRAMEWORK_HAS_RPC_TCP"},
+    {"ICoService", "ICoService"},
+    {"CoAppOptions", "CoAppOptions"},
+    {"add_service", "add_service"},
+    {"add_resource", "add_resource"},
+    {"ServiceContext", "ServiceContext"},
+    {"ShutdownState", "ShutdownState"},
+    {"HostLifecycle", "HostLifecycle"},
+    {"namespace v2", "namespace v2"},
+    {"v2::", "v2::"},
+    {"co_service_name", "co_service_name"},
+    {"V2.hpp", "V2.hpp"},
+};
+
+bool IsScannedFile(const fs::path& p) {
+    const auto ext = p.extension().string();
+    if (ext == ".hpp" || ext == ".h" || ext == ".cc" || ext == ".cpp")
+        return true;
+    return p.filename() == "CMakeLists.txt";
+}
+
+std::vector<fs::path> CollectFiles() {
+    std::vector<fs::path> files;
+    const fs::path root = fs::path(kSourceRoot) / "bbt" / "framework";
+    if (fs::exists(root)) {
+        for (const auto& entry : fs::recursive_directory_iterator(root)) {
+            if (entry.is_regular_file() && IsScannedFile(entry.path()))
+                files.push_back(entry.path());
+        }
+    }
+    return files;
+}
+
+std::string ReadAll(const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    BOOST_REQUIRE_MESSAGE(in.is_open(), "cannot open " << p);
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    BOOST_REQUIRE_MESSAGE(!in.bad() && !ss.fail(), "cannot read " << p);
+    return ss.str();
+}
+
+}
+
+BOOST_AUTO_TEST_SUITE(framework_public_surface_clean)
+
+BOOST_AUTO_TEST_CASE(legacy_keyed_method_is_absent_from_public_headers) {
+    const auto root = fs::path(kSourceRoot) / "bbt/framework";
+    const std::regex old_name(R"(\bActorMethodAt\b)");
+    for (const auto& file : fs::directory_iterator(root)) {
+        if (file.is_regular_file() && file.path().extension() == ".hpp")
+            BOOST_CHECK_MESSAGE(!std::regex_search(ReadAll(file.path()), old_name), file.path());
+    }
+}
+
+BOOST_AUTO_TEST_CASE(public_headers_do_not_name_native_sync_types) {
+    const auto root = fs::path(kSourceRoot) / "bbt/framework";
+    const std::regex native(R"(\bstd\s*::\s*(mutex|shared_mutex|condition_variable|thread|future)\b)");
+    std::size_t scanned = 0;
+    for (const auto& dir : {root, root / "ext"}) {
+        for (const auto& file : fs::directory_iterator(dir)) {
+            if (!file.is_regular_file() || file.path().extension() != ".hpp")
+                continue;
+            ++scanned;
+            BOOST_CHECK_MESSAGE(!std::regex_search(ReadAll(file.path()), native), file.path());
+        }
+    }
+    BOOST_REQUIRE_GT(scanned, 0u);
+}
+
+/**
+ * 正向对照：唯一 bbt::framework 公开面可编译、可用（本 TU 已 include
+ * Framework.hpp 并实例化）。
+ */
+BOOST_AUTO_TEST_CASE(single_api_surface_compiles_and_is_usable) {
+    inf::rpc::Request request("svc.echo", "Echo");
+    request.SetRequestId("rid-1")
+        .SetReply(inf::rpc::ReplyMode::Required)
+        .SetTraffic(inf::rpc::TrafficClass::Service)
+        .SetRequestSchema("bbt.echo.EchoReq/v1")
+        .SetResponseSchema("bbt.echo.EchoResp/v1")
+        .SetPayload({0x08, 0x01});
+    auto response = inf::rpc::Response::FromRequest(request);
+    BOOST_CHECK_EQUAL(response.RequestId(), "rid-1");
+    BOOST_CHECK_EQUAL(response.Service(), "svc.echo");
+    BOOST_CHECK(response.Payload().empty());
+
+    /**
+     * 安装入口与出站入口都是唯一 API 名字（类型可用即证明头已就位）。
+     */
+    using AdmissionFn = void (*)(fw::InfraHttpHost&,
+                                 std::shared_ptr<fw::AppRuntimeState>);
+    AdmissionFn admission = static_cast<AdmissionFn>(&fw::InstallRpcAdmission);
+    BOOST_CHECK(admission != nullptr);
+    BOOST_CHECK(sizeof(fw::RpcEgress) > 0);
+}
+
+/**
+ * 旧桥/旧宿主/旧对象模型文件必须已删除（存在即失败）；唯一聚合头与新
+ * 接线在场。
+ */
+BOOST_AUTO_TEST_CASE(legacy_bridge_headers_are_gone) {
+    const fs::path root(kSourceRoot);
+    BOOST_CHECK(!fs::exists(root / "bbt/framework/internal/RpcHttpBridge.hpp"));
+    BOOST_CHECK(!fs::exists(root / "bbt/framework/internal/RpcWireBridge.hpp"));
+    BOOST_CHECK(!fs::exists(root / "bbt/framework/host/RpcHttpBridge.cc"));
+    BOOST_CHECK(!fs::exists(root / "bbt/framework/host/RpcWireBridge.cc"));
+
+    /**
+     * 旧 App/Service 对象模型面已删（聚合壳 V2.hpp 与旧生命周期宿主同）。
+     */
+    BOOST_CHECK(!fs::exists(root / "bbt/framework/App.hpp"));
+    BOOST_CHECK(!fs::exists(root / "bbt/framework/Service.hpp"));
+    BOOST_CHECK(!fs::exists(root / "bbt/framework/V2.hpp"));
+    BOOST_CHECK(!fs::exists(root / "bbt/framework/ICoService.hpp"));
+    BOOST_CHECK(!fs::exists(root / "bbt/framework/ServiceContext.hpp"));
+    BOOST_CHECK(!fs::exists(root / "bbt/framework/ShutdownState.hpp"));
+    BOOST_CHECK(!fs::exists(root / "bbt/framework/host/HostLifecycle.cc"));
+    BOOST_CHECK(!fs::exists(root / "bbt/framework/host/App.cc"));
+
+    /**
+     * 唯一聚合头与新接线在场。
+     */
+    BOOST_CHECK(fs::exists(root / "bbt/framework/Framework.hpp"));
+    BOOST_CHECK(fs::exists(root / "bbt/framework/internal/NetworkHost.hpp"));
+    BOOST_CHECK(fs::exists(root / "bbt/framework/internal/RpcBridge.hpp"));
+    BOOST_CHECK(fs::exists(root / "bbt/framework/host/RpcBridge.cc"));
+}
+
+/**
+ * 产品源码/CMake 里不得再出现旧 RPC 面 token。
+ */
+BOOST_AUTO_TEST_CASE(legacy_tokens_absent_from_product_sources) {
+    auto files = CollectFiles();
+    BOOST_REQUIRE_MESSAGE(!files.empty(),
+                          "no framework sources collected under " << kSourceRoot);
+    files.push_back(fs::path(kSourceRoot) / "CMakeLists.txt");
+    files.push_back(fs::path(kSourceRoot) / "tests/CMakeLists.txt");
+    for (const auto& file : files) {
+        const std::string text = ReadAll(file);
+        for (const auto* symbol : kRemovedHostSymbols)
+            BOOST_CHECK_MESSAGE(text.find(symbol) == std::string::npos, file << " still contains " << symbol);
+        for (const auto& f : kForbidden) {
+            const auto hit = text.find(f.needle);
+            BOOST_CHECK_MESSAGE(hit == std::string::npos,
+                                file.string() << " still contains " << f.label);
+        }
+    }
+}
+
+BOOST_AUTO_TEST_SUITE_END()

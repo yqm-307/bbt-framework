@@ -2,19 +2,10 @@
  * examples/dual_service/storage_main.cc — svc_a：存储服务进程。
  *
  * 业务形态：单进程托管一个 Concurrent 服务 "storage"，真实后端经
- * CoApp::CoInstallComponent 装配为受管组件——Redis（"cache"，新 net 入口
- * bbt::infra::redis::CoRedisCli，经框架 RedisNetResource 适配进受管组件
- * 生命周期：OnStart 拉起自有 Engine Run 线程并装配 client，OnStop 同步
- * 物理收口到 Engine Phase==Stopped）与 MongoDB（"docs"，新 owner/句柄入口
- * bbt::infra::mongo::MongoClient + Collection，经框架 MongoDbResource 适配
- * 进同一收口序列；owner Close() 请求封口、不等待，Shutdown(deadline) 限时等 worker 退出），handler 经
- * GetComponent + Borrow 取用。不再使用进程内 KvStore 替身：put/get/del 落
- * 到真实后端往返，两端地址由命令行显式传入（Redis 不可达 →
- * StorageSvc::OnStart 显式 Connect 失败 → 服务 Failed 并参与启动失败
- * 回退；Mongo 装配失败 → 组件 OnStart 失败同一回退路径）。Redis 侧只接受
- * 数值 IPv4/IPv6（net::Address::Ip 不解析主机名，非法地址在装配期如实
- * 失败）。跨进程对端（gateway 经 static_routes 指向本进程）与 driver 都按
- * V2 会话（SessionFrame + u32be + Hello/HelloAck）真实接入。
+ * CoApp::CoInstallComponent 装配为 RedisNetResource（"cache"）和
+ * MongoDbResource（"docs"），handler 经 GetComponent + Borrow 取用。
+ * Redis 与 RPC 共用 App 宿主网络；网络就绪后显式启动服务，Redis Connect
+ * 失败时不发布服务。Redis 只接受数值 IPv4/IPv6，两端地址均由 CLI 传入。
  *
  * 方法表：
  * put(key, value)   写 Redis SET + Mongo 更新或插入；空 key → InvalidArgument。
@@ -25,26 +16,19 @@
  * 取自入站上下文——调用方预算到期时如实 TimedOut）。
  *
  * 资源预算：put/get/del 的 Redis/Mongo 出站 deadline 取本请求入站上下文
- * deadline（V2 入站已按 min(传输硬看门, now+budget) 收敛），不使用无限
+ * deadline（入站已按 min(传输硬看门, now+budget) 收敛），不使用无限
  * deadline——调用方预算耗尽时后端调用随之受限，不悬挂在无界等待上。
  *
- * 优雅关闭：SIGINT/SIGTERM → watcher 线程调用 RequestShutdown（幂等
- * noexcept，可任意线程）→ 主协程 CoWaitShutdownRequest 返回后亲自
- * CoStop 收口；退出码 0 = CoStop 成功且 AppState==Stopped，4 = 装配/收口
- * 未竟（沿用 getvalue 口径），64 = 用法错误。
+ * 优雅关闭：SIGINT/SIGTERM → watcher 协程调用 RequestShutdown → 主协程
+ * CoWaitShutdownRequest 返回后 CoStop。退出码 0 = 已收口，2 = 安装/启动
+ * 失败，4 = App 创建或收口失败，64 = 用法错误。
  */
 
-#include <atomic>
 #include <chrono>
-#include <csignal>
 #include <cstdint>
 #include <cstdio>
-#include <future>
-#include <memory>
-#include <mutex>
 #include <string>
 #include <system_error>
-#include <thread>
 #include <vector>
 
 #include <bbt/coroutine/coroutine.hpp>
@@ -56,8 +40,11 @@
 
 #include <bbt/framework/Framework.hpp>
 #include <bbt/framework/CoApp.hpp>
+#include <bbt/framework/HostRuntime.hpp>
 #include <bbt/framework/MongoDbResource.hpp>
 #include <bbt/framework/RedisNetResource.hpp>
+
+#include "SignalShutdown.hpp"
 
 namespace fw = bbt::framework;
 namespace co = bbt::co;
@@ -152,13 +139,7 @@ inf::mongo::Document DocValue(std::string_view key, std::string_view val) {
     return inf::mongo::Document{std::move(bytes)};
 }
 
-/**
- * Redis 建连预算：OnStart 内在受管协程经组件命令面显式 Connect
- * （新入口要求 Connect 只在协程上下文调用）。预算只给 Connect 本身；
- * 本步外层还有服务 OnStart 的生命周期期限兜底，失败如实返回让服务
- * Failed 并参与启动失败回退——旧工厂「Connected 才交付」语义由
- * 「Connect 不过即启动失败」等价表达。
- */
+/* Redis 建连有独立预算；外层服务启动仍受生命周期期限约束。 */
 constexpr auto kRedisConnectBudget = std::chrono::milliseconds{5000};
 
 /**
@@ -179,7 +160,7 @@ public:
      * ——只有建连成功本服务才算启动；失败原错误透出（组件随启动失败
      * 回退收口，不留半装配句柄）。
      */
-    fw::result<void> OnStart() override {
+    bbt_co_async fw::result<void> OnStart() override {
         auto h = GetComponent<fw::RedisNetResource>("cache");
         if (!h)
             return fw::result<void>::err(std::move(h.error()));
@@ -188,7 +169,8 @@ public:
             return fw::result<void>::err(std::move(b.error()));
         const inf::CallOptions o{
             std::chrono::steady_clock::now() + kRedisConnectBudget};
-        auto connected = bbt_co_await b.value().Get().Connect(o);
+        auto connected = bbt_co_await b.value().Get().WithClient(
+            [&](auto& cli) { return bbt_co_await cli.Connect(o); });
         if (!connected)
             return fw::result<void>::err(std::move(connected.error()));
         return fw::result<void>::ok();
@@ -232,17 +214,24 @@ public:
         /**
          * 真实双写：Redis SET 与 Mongo 写入都确认才回复成功；两者不具备原子性。
          */
-        if (auto r = bbt_co_await cache_b.value().Get().Set(key, value, o); !r)
+        if (auto r = bbt_co_await cache_b.value().Get().WithClient(
+                [&](auto& cli) { return bbt_co_await cli.Set(key, value, o); });
+            !r)
             return fw::CoRpcResp::Error(r.error());
-        auto& mongo = docs_b.value().Get();
-        auto changed = bbt_co_await mongo.UpdateOne(DocKey(key), DocSet(value), o);
+        auto coll = docs_b.value().Get().DefaultCollection();
+        if (!coll)
+            return fw::CoRpcResp::Error(coll.error());
+        auto changed = bbt_co_await coll.value()->UpdateOne(DocKey(key), DocSet(value), o);
         if (!changed)
             return fw::CoRpcResp::Error(changed.error());
         if (!changed.value().acknowledged || !changed.value().matched_count.has_value())
             return fw::CoRpcResp::Error(fw::MakeError(fw::ErrorCode::OutcomeUnknown, "storage.put: mongo match count unknown"));
         if (*changed.value().matched_count == 0) {
-            if (auto inserted = bbt_co_await mongo.InsertOne(DocValue(key, value), o); !inserted)
+            auto inserted = bbt_co_await coll.value()->InsertOne(DocValue(key, value), o);
+            if (!inserted)
                 return fw::CoRpcResp::Error(inserted.error());
+            if (!inserted.value().acknowledged)
+                return fw::CoRpcResp::Error(fw::MakeError(fw::ErrorCode::OutcomeUnknown, "storage.put: mongo insert unacknowledged"));
         }
         std::printf("[svc_a] put key=%s (redis+mongo)\n", key.c_str());
         return fw::CoRpcResp::From(value);
@@ -273,13 +262,16 @@ public:
         /**
          * 真实读路径：Redis GET 命中即回；miss 回退 Mongo FindOne。
          */
-        auto hit = bbt_co_await cache_b.value().Get().Get(args.value(), o);
+        auto hit = bbt_co_await cache_b.value().Get().WithClient(
+            [&](auto& cli) { return bbt_co_await cli.Get(args.value(), o); });
         if (!hit)
             return fw::CoRpcResp::Error(hit.error());
         if (hit.value().has_value())
             return fw::CoRpcResp::From(hit.value().value());
-        auto doc = bbt_co_await docs_b.value().Get().FindOne(
-            DocKey(args.value()), o);
+        auto coll = docs_b.value().Get().DefaultCollection();
+        if (!coll)
+            return fw::CoRpcResp::Error(coll.error());
+        auto doc = bbt_co_await coll.value()->FindOne(DocKey(args.value()), o);
         if (!doc)
             return fw::CoRpcResp::Error(doc.error());
         if (doc.value().has_value()) {
@@ -317,14 +309,19 @@ public:
         if (!budget)
             return fw::CoRpcResp::Error(budget.error());
         const inf::CallOptions& o = budget.value();
-        auto rn = bbt_co_await cache_b.value().Get().Delete({args.value()}, o);
+        auto rn = bbt_co_await cache_b.value().Get().WithClient(
+            [&](auto& cli) { return bbt_co_await cli.Delete({args.value()}, o); });
         if (!rn)
             return fw::CoRpcResp::Error(rn.error());
-        auto mn = bbt_co_await docs_b.value().Get().DeleteOne(
-            DocKey(args.value()), o);
+        auto coll = docs_b.value().Get().DefaultCollection();
+        if (!coll)
+            return fw::CoRpcResp::Error(coll.error());
+        auto mn = bbt_co_await coll.value()->DeleteOne(DocKey(args.value()), o);
         if (!mn)
             return fw::CoRpcResp::Error(mn.error());
-        const bool removed = rn.value() > 0 || mn.value() > 0;
+        if (!mn.value().acknowledged || !mn.value().deleted_count.has_value())
+            return fw::CoRpcResp::Error(fw::MakeError(fw::ErrorCode::OutcomeUnknown, "storage.del: mongo delete count unknown"));
+        const bool removed = rn.value() > 0 || *mn.value().deleted_count > 0;
         return fw::CoRpcResp::From(static_cast<std::int32_t>(removed ? 1 : 0));
     }
 
@@ -369,18 +366,6 @@ private:
 };
 
 /**
- * signal → flag：handler 只做 async-signal-safe 的 atomic store；
- * watcher 线程轮询后调用 RequestShutdown（避免在信号上下文里
- * 触碰 condition_variable）。
- */
-std::atomic_bool g_stop{false};
-
-void InstallSignals() {
-    std::signal(SIGINT, [](int) { g_stop.store(true); });
-    std::signal(SIGTERM, [](int) { g_stop.store(true); });
-}
-
-/**
  * 十进制端口解析：只接受 1..65535 的数字串。刻意不走 std::stoi——异常未捕获
  * 会让进程 terminate，而非法端口是普通用法错误，应给诊断后正常退出。
  */
@@ -416,12 +401,14 @@ std::pair<std::string, std::uint16_t> SplitAddr(const std::string& addr) {
     return {addr.substr(0, pos), port};
 }
 
-} // namespace
+}
 
-int main(int argc, char** argv) {
-    /**
-     * 用法: svc_a <listen_port> <redis_addr host:port> <mongo_uri>
-     */
+void setup_runtime() {
+    g_bbt_coroutine_config->m_cfg_static_thread_num = 4;
+    g_bbt_coroutine_config->m_cfg_stack_size = 64 * 1024;
+}
+
+int bbtco_main(int argc, char* argv[]) {
     if (argc != 4) {
         std::fprintf(stderr,
                      "usage: svc_a <listen_port> <redis_addr host:port> <mongo_uri>\n");
@@ -451,17 +438,6 @@ int main(int argc, char** argv) {
         return 64;
     }
     const std::string mongo_uri = argv[3];
-
-    /**
-     * 嵌套出站链的协程栈需求见实测记录：默认 12KB 触底，
-     * 本进程 handler 经组件借用发起真实 Redis/Mongo 出站，与对端保持同一配置。
-     * static worker 槽位 = 4：RedisNetResource 的 client-only Engine 1 槽 +
-     * RPC server Engine 2 槽（1 sub + 1 main）+ 主协程 1 槽——旧 run() 时代
-     * 资源工厂在 on_scheduler_started 相位装配，现组件 OnStart 与主协程都在
-     * 受管协程内，仍需要同等余量（2 worker 时 bind 报 no_buffer_space）。
-     */
-    g_bbt_coroutine_config->m_cfg_static_thread_num = 4;
-    g_bbt_coroutine_config->m_cfg_stack_size = 64 * 1024;
 
     /**
      * Redis 地址只接受数值 IPv4/IPv6：host:port 注入若含主机名/非法段在
@@ -494,14 +470,12 @@ int main(int argc, char** argv) {
     mcfg.socket_timeout = std::chrono::milliseconds{5000};
     mcfg.wait_queue_timeout = std::chrono::milliseconds{5000};
 
-    InstallSignals();
-    g_scheduler->Start();
+    dual_service::InstallSignals();
 
     fw::AppLimits limits;
     limits.max_objects = 128;
     limits.max_bindings = 128;
     limits.max_observers = 64;
-    limits.observer_queue_capacity = 64;
     auto options = fw::AppOptions{}
                        .SetAppLimits(limits)
                        .SetNetworkLimits(inf::NetworkLimits{
@@ -512,143 +486,67 @@ int main(int argc, char** argv) {
                            /*incoming_timeout*/ std::chrono::milliseconds{30000}})
                        .Listen("127.0.0.1:" + std::to_string(port))
                        .SetLocalIdentity("dual-storage")
-                       /**
-         * 纯被调方：无出站 RPC 路由
-         */
                        .SetShutdownBudget(std::chrono::milliseconds{2000})
                        .SetLifecycleBudget(std::chrono::milliseconds{30000});
 
-    /**
-     * 装配/启动/等待关闭/收口全部在受管协程内（Co* 入口的 CoRuntimeOnly
-     * 强约束）；App 指针发布给 watcher 线程只做 RequestShutdown；退出码经
-     * promise 回传（0 = CoStop 成功且 Stopped，2 = 安装/启动失败，
-     * 4 = 收口未竟）。app_done 让 watcher 在「主协程未发布 app 就结束」
-     * 时也能退出。
-     */
-    std::promise<int> rc_slot;
-    std::shared_ptr<fw::CoApp> app_handle;
-    std::mutex app_mtx;
-    std::atomic_bool app_done{false};
-    const std::string redis_desc =
-        rhost + ":" + std::to_string(rport);
-
-    bool submitted = false;
-    g_scheduler->RegistCoroutineTask(
-        [options = std::move(options), redis_address, mcfg,
-         redis_desc, &rc_slot, &app_handle, &app_mtx, &app_done]() mutable {
-            auto finish = [&](int rc) {
-                app_done.store(true, std::memory_order_release);
-                rc_slot.set_value(rc);
-            };
-            auto app = fw::CoApp::Create(std::move(options), "dual-storage");
-            if (!app) {
-                std::fprintf(stderr, "[svc_a] CoApp::Create failed\n");
-                finish(4);
-                return;
-            }
-            {
-                std::lock_guard<std::mutex> lk(app_mtx);
-                app_handle = app;
-            }
-            auto cache_install =
-                bbt_co_await app->CoInstallComponent<fw::RedisNetResource>(
-                    "cache", fw::RedisNetResource::Options{}
-                                 .SetAddress(redis_address));
-            if (!cache_install) {
-                std::fprintf(stderr,
-                             "[svc_a] CoInstallComponent(cache) failed: %s\n",
-                             cache_install.error().message.c_str());
-                finish(2);
-                return;
-            }
-            auto docs_install =
-                bbt_co_await app->CoInstallComponent<fw::MongoDbResource>(
-                    "docs", fw::MongoDbResource::Options{}
-                                .SetConfig(mcfg)
-                                .SetDatabase("bbt_dual_service")
-                                .SetCollection("kv"));
-            if (!docs_install) {
-                std::fprintf(stderr,
-                             "[svc_a] CoInstallComponent(docs) failed: %s\n",
-                             docs_install.error().message.c_str());
-                finish(2);
-                return;
-            }
-            auto svc_install = bbt_co_await app->CoInstallService<StorageSvc>(
-                fw::ServiceOptions{}
-                    .SetExecution(fw::ExecutionPolicy::Concurrent)
-                    .SetMaxInflight(64)
-                    .BindComponent<fw::RedisNetResource>("cache")
-                    .BindComponent<fw::MongoDbResource>("docs"));
-            if (!svc_install) {
-                std::fprintf(stderr, "[svc_a] CoInstallService failed: %s\n",
-                             svc_install.error().message.c_str());
-                finish(2);
-                return;
-            }
-            auto started = bbt_co_await app->CoStart(
-                fw::LifecycleOptions{}.SetDeadline(
-                    std::chrono::steady_clock::now() +
-                    std::chrono::seconds{30}));
-            if (!started) {
-                std::fprintf(stderr, "[svc_a] CoStart failed: %s\n",
-                             started.error().message.c_str());
-                for (const auto& f : app->LifecycleFailures())
-                    std::fprintf(stderr,
-                                 "[svc_a] lifecycle_failure: %s\n",
-                                 f.message.c_str());
-                finish(2);
-                return;
-            }
-            std::printf("[svc_a] storage service on %s "
-                        "(redis=%s mongo=%s)\n",
-                        app->BoundEndpoint().c_str(),
-                        redis_desc.c_str(), mcfg.uri.c_str());
-            std::fflush(stdout);
-            const auto waited = bbt_co_await app->CoWaitShutdownRequest();
-            (void)waited;
-            auto stopped = bbt_co_await app->CoStop(
-                fw::LifecycleOptions{}.SetDeadline(
-                    std::chrono::steady_clock::now() +
-                    std::chrono::seconds{5}));
-            for (const auto& f : app->LifecycleFailures())
-                std::fprintf(stderr, "[svc_a] lifecycle_failure: %s\n",
-                             f.message.c_str());
-            finish(stopped && app->State() == fw::AppState::Stopped ? 0 : 4);
-        },
-        submitted);
-    if (!submitted) {
-        std::fprintf(stderr, "[svc_a] coroutine task rejected\n");
+    auto app = fw::CoApp::Create(std::move(options), "dual-storage");
+    if (!app) {
+        std::fprintf(stderr, "[svc_a] CoApp::Create failed\n");
         return 4;
     }
-
-    /**
-     * watcher 等两件事实：app 已发布 且 stop flag 已置位——两者齐备才发一次
-     * RequestShutdown（请求标志在 App 内持久，主协程到达
-     * CoWaitShutdownRequest 时照常生效）。主协程任一终止路径先置
-     * app_done，覆盖「Create/安装失败、app 未发布或已结束」的退出。
-     */
-    std::thread watcher([&] {
-        for (;;) {
-            std::shared_ptr<fw::CoApp> h;
-            {
-                std::lock_guard<std::mutex> lk(app_mtx);
-                h = app_handle;
-            }
-            if (h && g_stop.load(std::memory_order_acquire)) {
-                h->RequestShutdown();
-                return;
-            }
-            if (app_done.load(std::memory_order_acquire))
-                return;
-            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    const int rc = [&]() bbt_co_async {
+        auto cache = bbt_co_await app->CoInstallComponent<fw::RedisNetResource>(
+            "cache", fw::RedisNetResource::Options{}.SetAddress(redis_address));
+        if (!cache) {
+            std::fprintf(stderr, "[svc_a] CoInstallComponent(cache) failed: %s\n", cache.error().message.c_str());
+            return 2;
         }
-    });
+        auto docs = bbt_co_await app->CoInstallComponent<fw::MongoDbResource>(
+            "docs", fw::MongoDbResource::Options{}
+                        .SetConfig(mcfg)
+                        .SetDatabase("bbt_dual_service")
+                        .SetCollection("kv"));
+        if (!docs) {
+            std::fprintf(stderr, "[svc_a] CoInstallComponent(docs) failed: %s\n", docs.error().message.c_str());
+            return 2;
+        }
+        const auto startup = fw::LifecycleOptions{}.SetDeadline(
+            std::chrono::steady_clock::now() + std::chrono::seconds{30});
+        auto started = bbt_co_await app->CoStart(startup);
+        if (!started) {
+            std::fprintf(stderr, "[svc_a] CoStart failed: %s\n", started.error().message.c_str());
+            return 2;
+        }
 
-    const int rc = rc_slot.get_future().get();
-    g_stop.store(true, std::memory_order_release);
-    watcher.join();
-    std::printf("[svc_a] exit rc=%d\n", rc);
+        /**
+         * Redis 的拨号源在 CoStart 完成后才可用；服务 OnStart 仍须建连成功才发布。
+         */
+        auto installed = bbt_co_await app->CoInstallService<StorageSvc>(
+            fw::ServiceOptions{}.SetExecution(fw::ExecutionPolicy::Concurrent).SetMaxInflight(64).BindComponent<fw::RedisNetResource>("cache").BindComponent<fw::MongoDbResource>("docs"));
+        if (!installed) {
+            std::fprintf(stderr, "[svc_a] CoInstallService failed: %s\n", installed.error().message.c_str());
+            return 2;
+        }
+        auto service = app->FindService(StorageSvc::kServiceName);
+        auto activated = service ? bbt_co_await app->CoStartObject(service.value(), startup)
+                                 : fw::result<void>::err(std::move(service.error()));
+        if (!activated) {
+            std::fprintf(stderr, "[svc_a] storage start failed: %s\n", activated.error().message.c_str());
+            return 2;
+        }
+        std::printf("[svc_a] storage service on %s (redis=%s:%u)\n",
+                    app->BoundEndpoint().c_str(), rhost.c_str(), static_cast<unsigned>(rport));
+        std::fflush(stdout);
+        return bbt_co_await dual_service::CoWaitForSignalShutdown(app) ? 0 : 4;
+    }();
+    const auto stopped = bbt_co_await app->CoStop(fw::LifecycleOptions{}.SetDeadline(
+        std::chrono::steady_clock::now() + std::chrono::seconds{5}));
+    for (const auto& f : app->LifecycleFailures())
+        std::fprintf(stderr, "[svc_a] lifecycle_failure: %s\n", f.message.c_str());
+    const int exit_code = rc != 0 || (stopped && app->State() == fw::AppState::Stopped) ? rc : 4;
+    std::printf("[svc_a] exit rc=%d\n", exit_code);
     std::fflush(stdout);
-    return rc;
+    return exit_code;
 }
+
+BBT_FRAMEWORK_MAIN_WITH_SETUP_AND_ARGS()

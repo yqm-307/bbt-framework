@@ -16,10 +16,10 @@
 
 namespace bbt::framework {
 
-class CoServiceBase;
 class OrderedSession;
+class ServiceCaller;
 
-class OrderedStamp {
+class OrderedStamp : public bbt::co::CoRuntimeOnly {
 public:
     OrderedStamp(const OrderedStamp&) noexcept = default;
     OrderedStamp& operator=(const OrderedStamp&) noexcept = default;
@@ -31,12 +31,40 @@ private:
     std::shared_ptr<State> state_;
     explicit OrderedStamp(std::shared_ptr<State> state) noexcept;
     friend class OrderedSession;
-    friend class CoServiceBase;
+    friend class ServiceCaller;
 };
 
-struct CallOptions {
+enum class CallTargetKind {
+    Route,
+    Local,
+    Remote
+};
+
+/**
+ * @brief 显式选择逻辑路由、本进程分发或远端 TCP；远端失败不回落到本地。
+ */
+struct CallTarget {
+    CallTargetKind kind = CallTargetKind::Route;
+    std::string endpoint;
+
+    static CallTarget Route() { return {CallTargetKind::Route, {}}; }
+    static CallTarget Local() { return {CallTargetKind::Local, {}}; }
+    static CallTarget Remote(std::string target_endpoint = {}) {
+        return {CallTargetKind::Remote, std::move(target_endpoint)};
+    }
+};
+
+namespace detail {
+struct OrderedSessionState;
+}
+
+/**
+ * @brief 单次协程调用的选项；若包含票据，副本仍只能留在受管协程域。
+ */
+struct CallOptions : public bbt::co::CoRuntimeOnly {
     std::optional<bbt::co::Deadline> deadline;
     std::optional<OrderedStamp> ordered;
+    CallTarget target = CallTarget::Route();
 };
 
 /**
@@ -44,15 +72,15 @@ struct CallOptions {
  * 外部代码无法命名或构造，票据字段不可由业务修改。
  * 拷贝 OrderedStamp 共享同一票据，保证重发校验使用首次绑定的内容。
  */
-struct OrderedStamp::State {
+struct OrderedStamp::State : public bbt::co::CoRuntimeOnly {
     State(std::uint64_t sequence, std::string request_id,
-          std::weak_ptr<OrderedSession> issuer)
+          std::weak_ptr<detail::OrderedSessionState> issuer)
         : ticket(sequence, std::move(request_id)), session(std::move(issuer)) {}
 
     OrderedTicket ticket;
 
     /* 核对签发关系，同时允许会话析构释放 grant 占位。 */
-    const std::weak_ptr<OrderedSession> session;
+    const std::weak_ptr<detail::OrderedSessionState> session;
 };
 
 inline OrderedStamp::OrderedStamp(std::shared_ptr<State> state) noexcept
@@ -66,4 +94,4 @@ inline std::uint64_t OrderedStamp::sequence() const {
     return state_ ? state_->ticket.sequence() : 0;
 }
 
-} // namespace bbt::framework
+}

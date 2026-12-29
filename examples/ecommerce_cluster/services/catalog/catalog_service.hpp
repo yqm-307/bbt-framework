@@ -45,7 +45,7 @@ public:
      * 存储模式启动连接：cache 组件已绑定后显式建连，Redis 不可达即启动
      * 失败（fail-closed，等价旧工厂「Connected 才交付」语义）。
      */
-    bbt::framework::result<void> OnStart() override;
+    bbt_co_async bbt::framework::result<void> OnStart() override;
 #else
     : public CoService<> {
 public:

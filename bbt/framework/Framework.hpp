@@ -9,9 +9,10 @@
 #include <bbt/framework/Stats.hpp>
 #include <bbt/framework/Diagnostics.hpp>
 #include <bbt/framework/Component.hpp>
-#include <bbt/framework/Actor.hpp>
 #include <bbt/framework/CoService.hpp>
 #include <bbt/framework/CoApp.hpp>
+#include <bbt/framework/ServiceCaller.hpp>
+#include <bbt/framework/HostRuntime.hpp>
 #include <bbt/framework/Route.hpp>
 #include <bbt/framework/CallOptions.hpp>
 #include <bbt/framework/OrderedTypes.hpp>

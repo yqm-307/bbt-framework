@@ -1,5 +1,6 @@
 /**
- * OrderedIngress 真实 V2 会话接线验收。
+ * AC25：OrderedIngress 真实 V2 会话接线验收；不验证本地队列调度。
+ * 使用 SerialByKey 和 KeyedMethodAt 搭建有序入站接线。
  * 覆盖无票拒绝、grant、成功执行、重复重放、内容冲突与序号缺口；
  * 入站经真实 InfraHttpHost + V2 Call（SessionFrame），出站客户端是互异身份
  * 的第二个会话 owner；不直接调用业务 handler。
@@ -33,6 +34,7 @@
 
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/framework/internal/InfraHttpHost.hpp>
+#include "TestEngineFixture.hpp"
 #include <bbt/framework/internal/RpcBridge.hpp>
 #include <bbt/framework/CoApp.hpp>
 #include <bbt/framework/Framework.hpp>
@@ -84,7 +86,7 @@ public:
     }
 
     static constexpr auto kRpcMethods = fw::RpcMethods(
-        fw::ActorMethodAt<&OrderedSvc::Echo, std::string>("echo"));
+        fw::KeyedMethodAt<&OrderedSvc::Echo, std::string>("echo"));
 
 protected:
     ~OrderedSvc() noexcept override = default;
@@ -191,6 +193,8 @@ struct ServerState {
 };
 
 struct Fixture {
+    framework_test::TestEngineFixture server_engine;
+    framework_test::TestEngineFixture client_engine;
     inf::NetworkLimits limits{64, 64, 16384, 65536,
                               std::chrono::milliseconds{30000}};
     std::shared_ptr<fw::InfraHttpHost> host;
@@ -203,7 +207,7 @@ struct Fixture {
 
     void Start(std::atomic<int>& hits) {
         g_hits = &hits;
-        host = std::make_shared<fw::InfraHttpHost>(
+        host = server_engine.MakeHost(
             limits, inf::ListenAddress{"127.0.0.1", 0}, "ordered-server");
         InstallAdmissionForTest(host, server->app_slot);
 
@@ -227,7 +231,7 @@ struct Fixture {
                     };
                     try {
                         fw::AppOptions options;
-                        options.SetLimits(64, 64, 64, 64)
+                        options.SetAppLimits({64, 64, 64})
                             .SetShutdownBudget(
                                 std::chrono::milliseconds{2000})
                             .SetLifecycleBudget(
@@ -238,28 +242,32 @@ struct Fixture {
                             options, fw::CoAppSeam{host, {}});
                         auto& app = *st->app_slot;
 
+
+                        /**
+                         * 5.3 随整服务执行模式退役的安装边界，不属于 AC25。
+                         */
                         const fw::ServiceOptions invalid_concurrent =
                             fw::ServiceOptions{}
                                 .SetExecution(fw::ExecutionPolicy::Concurrent)
                                 .SetMaxInflight(64)
                                 .SetOrderedIngress(fw::OrderedIngressOptions{
-                                    /*enabled*/ true, 8, 64, 65536});
+                                    true, 8, 64, 65536});
                         const auto invalid_registration = bbt_co_await
                                                               app->CoInstallService<OrderedSvc>(
                                                                   invalid_concurrent);
                         st->invalid_rejected = !invalid_registration;
-                        if (invalid_registration)
+                        if (!invalid_registration)
                             st->invalid_code =
                                 invalid_registration.error().code;
 
                         const fw::ServiceOptions service_options =
                             fw::ServiceOptions{}
-                                .SetExecution(fw::ExecutionPolicy::ActorSerial)
+                                .SetExecution(fw::ExecutionPolicy::SerialByKey)
                                 .SetMaxInflight(64)
                                 .SetMaxSerialKeys(8)
                                 .SetSerialQueueCapacity(16)
                                 .SetOrderedIngress(fw::OrderedIngressOptions{
-                                    /*enabled*/ true, 8, 64, 65536});
+                                    true, 8, 64, 65536});
                         auto r = bbt_co_await
                                      app->CoInstallService<OrderedSvc>(service_options);
                         if (!r) {
@@ -335,12 +343,11 @@ struct Fixture {
             static_cast<int>(server->invalid_code),
             static_cast<int>(fw::ErrorCode::InvalidArgument));
 
-        auto runtime = std::make_shared<fw::InfraHttpHost>(
+        auto runtime = client_engine.MakeHost(
             limits, inf::ListenAddress{"127.0.0.1", 0}, "ordered-client");
         BOOST_REQUIRE(runtime);
         client_runtime = runtime;
-        BOOST_REQUIRE(client_runtime->Create());
-        BOOST_REQUIRE(client_runtime->Start());
+        BOOST_REQUIRE(framework_test::StartTestHost(*client_runtime));
         BOOST_REQUIRE(client_runtime->has_rpc_client());
         egress = std::make_shared<fw::RpcEgress>(client_runtime);
     }
@@ -392,19 +399,16 @@ struct Fixture {
     }
 
     ~Fixture() {
-        /**
-         * infra 关闭是同步契约：Close() 返回即物理释放。
-         */
         if (client_runtime)
-            client_runtime->Close();
+            framework_test::CloseTestHost(*client_runtime);
         if (App())
             App()->RequestShutdown();
         const auto until = Clock::now() + std::chrono::seconds{10};
         while (!server->done.load(std::memory_order_acquire) &&
                Clock::now() < until)
             std::this_thread::yield();
-        if (host)
-            host->Close();
+        if (host && server->done.load(std::memory_order_acquire))
+            framework_test::CloseTestHost(*host);
         g_hits = nullptr;
     }
 };
@@ -429,7 +433,7 @@ BOOST_AUTO_TEST_CASE(ordered_ingress_loopback_replays_and_rejects_conflicts) {
     BOOST_REQUIRE(accepted);
     BOOST_CHECK_EQUAL(hits.load(), 1);
 
-    /* 邮箱先通知回复，再归还执行租约；等待租约收口后再取重放基线。 */
+    /* 重放基线：回复送出后还要等执行租约归还。 */
     const auto until = Clock::now() + std::chrono::seconds{10};
     while (fixture.App()->GetRegistryStats().active_exec_leases != 0 && Clock::now() < until)
         std::this_thread::yield();
@@ -505,19 +509,18 @@ BOOST_AUTO_TEST_CASE(ordered_direct_error_boundary_matches_replay) {
     BOOST_REQUIRE(ingress->GrantStream(grant));
     const fw::ServiceOptions opts =
         fw::ServiceOptions{}
-            .SetExecution(fw::ExecutionPolicy::ActorSerial)
+            .SetExecution(fw::ExecutionPolicy::SerialByKey)
             .SetMaxInflight(64)
             .SetMaxSerialKeys(8)
             .SetSerialQueueCapacity(16)
             .SetOrderedIngress(fw::OrderedIngressOptions{
-                /*enabled*/ true, 8, 64, 65536});
-    std::map<std::string, fw::InboundDispatcher::ServiceEntry> services;
-    fw::InboundDispatcher::ServiceEntry entry;
-    entry.options = opts;
-    entry.table = std::move(table);
-    entry.instance = instance;
-    entry.ordered_ingress = ingress;
-    services.emplace("ordered", std::move(entry));
+                true, 8, 64, 65536});
+    auto description = std::make_shared<const fw::InboundDispatcher::ServiceDescription>(
+        fw::InboundDispatcher::ServiceDescription{opts, std::move(table), std::move(ingress)});
+    fw::InboundDispatcher::ServiceTarget target{};
+    target.instance = instance;
+    std::map<std::string, fw::InboundDispatcher::ServiceBinding> services;
+    services.emplace("ordered", fw::InboundDispatcher::ServiceBinding{std::move(description), std::move(target)});
     fw::InboundDispatcher dispatcher(std::move(services));
 
     const auto invalid = MakeEnvelope("invalid-1", "acct-1", -2, 1);
@@ -556,17 +559,100 @@ BOOST_AUTO_TEST_CASE(ordered_direct_error_boundary_matches_replay) {
     BOOST_CHECK_EQUAL(hits.load(), 3);
 }
 
-BOOST_AUTO_TEST_CASE(ordered_ingress_rejects_concurrent_service_options) {
-    const fw::ServiceOptions invalid =
-        fw::ServiceOptions{}
-            .SetExecution(fw::ExecutionPolicy::Concurrent)
-            .SetMaxInflight(64)
-            .SetOrderedIngress(fw::OrderedIngressOptions{
-                /*enabled*/ true, 8, 64, 65536});
-    const auto validated = invalid.Validate();
-    BOOST_REQUIRE(!validated);
-    BOOST_CHECK_EQUAL(static_cast<int>(validated.error().code),
-                      static_cast<int>(fw::ErrorCode::InvalidArgument));
-    BOOST_CHECK(validated.error().message.find("ordered_ingress") !=
-                std::string::npos);
+/**
+ * P0-03：有序授权绑定到目标服务实例身份与代次；同逻辑地址卸载重装后，新实例
+ * 拥有全新的空 OrderedIngress，绝不继承旧实例授权并重置序号历史。
+ */
+BOOST_AUTO_TEST_CASE(ordered_uninstall_reinstall_same_address_rejects_old_grant) {
+    if (!g_scheduler->IsInitialized()) {
+        g_bbt_coroutine_config->m_cfg_static_thread_num = 4;
+        g_bbt_coroutine_config->m_cfg_stack_size = 64 * 1024;
+        g_scheduler->Start();
+    }
+    std::atomic<int> hits{0};
+    auto ok = std::make_shared<std::promise<void>>();
+    auto done = ok->get_future();
+    bool submitted = false;
+    g_scheduler->RegistCoroutineTask(
+        [&hits, ok] {
+            try {
+                g_hits = &hits;
+                auto app = fw::CoApp::Create(
+                    fw::AppOptions{}.SetAppLimits({64, 64, 64}).SetLifecycleBudget(std::chrono::seconds{2}).SetShutdownBudget(std::chrono::seconds{2}));
+                const fw::ServiceOptions opts =
+                    fw::ServiceOptions{}
+                        .SetExecution(fw::ExecutionPolicy::SerialByKey)
+                        .SetMaxInflight(64)
+                        .SetMaxSerialKeys(8)
+                        .SetSerialQueueCapacity(16)
+                        .SetOrderedIngress(fw::OrderedIngressOptions{true, 8, 64, 65536});
+
+                /**
+                 * 路径 1：CoStart 前卸载重装同地址，旧暂存授权随实例销毁，不遗传给新实例。
+                 */
+                BOOST_REQUIRE(bbt_co_await app->CoInstallService<OrderedSvc>(opts));
+                fw::OrderedGrant grant;
+                grant.service = "ordered";
+                grant.actor_key = "acct-1";
+                grant.producer_id = "producer.test";
+                grant.producer_epoch = "producer-epoch-1";
+                grant.receiver_epoch = "receiver-epoch-1";
+                grant.peer_principal.clear();
+                BOOST_REQUIRE(app->grant_ordered_stream(grant));
+                BOOST_REQUIRE(bbt_co_await app->CoUninstallService<OrderedSvc>());
+                BOOST_REQUIRE(bbt_co_await app->CoInstallService<OrderedSvc>(opts));
+                BOOST_REQUIRE(bbt_co_await app->CoStart());
+                {
+                    auto req = MakeEnvelope("prestart-reinstall-1", "acct-1", 1, 1);
+                    inf::rpc::detail::RequestContextAccess::Set(
+                        req, {Clock::now() + std::chrono::seconds{2}, {}, {}});
+                    auto rejected = bbt_co_await fw::DispatchInboundForTest(*app, req);
+                    BOOST_REQUIRE(!rejected);
+                    BOOST_CHECK_EQUAL(rejected.error().domain, "framework.actor");
+                    BOOST_CHECK_EQUAL(rejected.error().domain_code, "StreamRejected");
+                    BOOST_CHECK_EQUAL(hits.load(), 0);
+                }
+                BOOST_REQUIRE(bbt_co_await app->CoStop());
+
+                /**
+                 * 路径 2：CoStart 后先执行 seq 1，卸载重装同地址再发 seq 1，必须拒绝而非重置序号。
+                 */
+                auto app2 = fw::CoApp::Create(
+                    fw::AppOptions{}.SetAppLimits({64, 64, 64}).SetLifecycleBudget(std::chrono::seconds{2}).SetShutdownBudget(std::chrono::seconds{2}));
+                BOOST_REQUIRE(bbt_co_await app2->CoInstallService<OrderedSvc>(opts));
+                BOOST_REQUIRE(app2->grant_ordered_stream(grant));
+                BOOST_REQUIRE(bbt_co_await app2->CoStart());
+                {
+                    auto req = MakeEnvelope("gen1-seq-1", "acct-1", 10, 1);
+                    inf::rpc::detail::RequestContextAccess::Set(
+                        req, {Clock::now() + std::chrono::seconds{2}, {}, {}});
+                    auto first = bbt_co_await fw::DispatchInboundForTest(*app2, req);
+                    BOOST_REQUIRE(first);
+                    BOOST_CHECK_EQUAL(hits.load(), 1);
+                }
+                BOOST_REQUIRE(bbt_co_await app2->CoUninstallService<OrderedSvc>());
+                BOOST_REQUIRE(bbt_co_await app2->CoInstallService<OrderedSvc>(opts));
+                auto reinstalled = app2->FindService("ordered");
+                BOOST_REQUIRE(reinstalled);
+                BOOST_REQUIRE(bbt_co_await app2->CoStartObject(reinstalled.value()));
+                {
+                    auto req = MakeEnvelope("gen2-seq-1-old-grant", "acct-1", 10, 1);
+                    inf::rpc::detail::RequestContextAccess::Set(
+                        req, {Clock::now() + std::chrono::seconds{2}, {}, {}});
+                    auto rejected = bbt_co_await fw::DispatchInboundForTest(*app2, req);
+                    BOOST_REQUIRE(!rejected);
+                    BOOST_CHECK_EQUAL(rejected.error().domain, "framework.actor");
+                    BOOST_CHECK_EQUAL(rejected.error().domain_code, "StreamRejected");
+                    BOOST_CHECK_EQUAL(hits.load(), 1);
+                }
+                BOOST_REQUIRE(bbt_co_await app2->CoStop());
+                ok->set_value();
+            } catch (...) {
+                ok->set_exception(std::current_exception());
+            }
+        },
+        submitted);
+    BOOST_REQUIRE(submitted);
+    BOOST_REQUIRE(done.wait_for(std::chrono::seconds{15}) == std::future_status::ready);
+    done.get();
 }

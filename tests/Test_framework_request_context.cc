@@ -6,7 +6,7 @@
  * 测试缝上断言：缝发送计数与票据观测点（IsTicketSent / 下一次有效绑定
  * 可否成功）证明绑定水位。缺发送入口按层区分：宿主传输空（缝 rpc_send
  * 为空）失败在票据绑定之后；服务级发送入口未接线（Running App 热安装的
- * OnStart 窗口，早于 _BindEgressToService）失败在票据绑定之前。业务取消
+ * OnInstall 窗口，早于出站接线）失败在票据绑定之前。业务取消
  * 由流程按 CoXxx 返回值决定，框架不提供
  * 单操作业务取消；协程等待结果按 coroutine 契约处理。
  * 全部确定性可测：不用 sleep 凑时序、无空断言。
@@ -25,6 +25,7 @@
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <utility>
 
 #include <bbt/coroutine/coroutine.hpp>
 
@@ -35,7 +36,7 @@
 #include <bbt/framework/RequestContext.hpp>
 #include <bbt/framework/internal/CallOptionsAdapter.hpp>
 #include <bbt/framework/internal/CoAppSeam.hpp>
-#include <bbt/framework/internal/NetworkHost.hpp>
+#include "TestNetworkHostStub.hpp"
 #include <bbt/framework/internal/RequestScope.hpp>
 
 namespace fw = bbt::framework;
@@ -85,16 +86,7 @@ std::shared_ptr<const fw::RequestContext> MakeCtx(
 /**
  * 不接纳请求也不启动的宿主桩：出站断言走缝发送，不需要真实 I/O。
  */
-class StubNetHost final : public fw::INetworkHost {
-public:
-    fw::result<void> Create() override { return fw::result<void>::ok(); }
-    fw::result<void> Start() override { return fw::result<void>::ok(); }
-    void StopAccepting() noexcept override {}
-    fw::result<void> WaitHandlersDone(co::Deadline) override {
-        return fw::result<void>::ok();
-    }
-    void Close() noexcept override {}
-};
+using StubNetHost = framework_test::NetworkHostStub;
 
 /**
  * 缝发送的如实回信：回显 envelope 全部受校验字段，载荷为哑字节。
@@ -143,21 +135,17 @@ struct SendProbe {
 constexpr std::string_view kEchoTarget = "svc.echo";
 
 /**
- * OnStart 热安装观察记录：Running App 上 CoInstallService 在
- * _InstallServiceImpl 内先执行 OnStart，之后才绑服务级出站注入点。
- * armed 时 OnStart 经真实出站入口发起一次带有效上下文与有序票据的调用，
- * 结果记入本结构——预期失败如实记录、不上抛，不作为启动失败。
- * 记录只在 OnStart 协程写、安装返回后宿主侧读（安装等待 hook 完成，顺序
- * 经 await 成立），与 SendProbe 同口径不加锁。
+ * 热安装探针在 OnInstall（出站接线前）发送一次带有序票据的调用；
+ * OnStart 只记录是否执行，供调用方区分安装与显式激活。
  */
-struct OnStartObservation {
-    bool armed = false;
+struct InstallObservation {
     SendProbe* seam = nullptr;
     fw::OrderedSession* session = nullptr;
     std::optional<fw::OrderedStamp> stamp;
     fw::CoRpcReq request;
 
-    bool observed = false;
+    bool install_observed = false;
+    bool start_observed = false;
     bool call_ok = false;
     fw::ErrorCode error_code{};
     bool ticket_sent = false;
@@ -173,14 +161,14 @@ class EgressProbeSvc final : public fw::CoService<> {
 public:
     static constexpr std::string_view kServiceName = "egress-probe";
     explicit EgressProbeSvc(fw::detail::ConstructKey k)
-        : fw::CoService<>(k), obs_(s_pending_onstart) {}
+        : fw::CoService<>(k), obs_(s_pending_install) {}
 
     /**
      * 观察挂载：实例由 Registry 在安装内构造，构造参数只有 ConstructKey，
      * 用安装前挂载、安装后取下的槽位传入（同一时刻至多一个用例安装探针）。
      */
-    static void ArmOnStartObservation(OnStartObservation* obs) {
-        s_pending_onstart = obs;
+    static void ArmInstallObservation(InstallObservation* obs) {
+        s_pending_install = obs;
     }
 
     fw::result<fw::CoRpcResp> CallTo(std::string_view service,
@@ -194,22 +182,19 @@ protected:
     ~EgressProbeSvc() noexcept override = default;
 
     /**
-     * armed 时执行一次真实出站观察：服务已构造、出站注入点尚未绑定
-     * （_BindEgressToService 在 _InstallServiceImpl 返回后才执行），
-     * 调用命中 _CallSend 首道缺入口检查。错误码、票据标记与缝发送计数
-     * 如实记录后返回 ok；未 armed 时与基类同为 no-op。
+     * OnInstall 返回后才绑定服务级出站。记录接线前的失败，不令安装失败。
      */
-    fw::result<void> OnStart() override {
-        if (!obs_ || !obs_->armed)
+    fw::result<void> OnInstall() override {
+        if (!obs_)
             return fw::result<void>::ok();
         fw::CallOptions opt;
         opt.ordered = obs_->stamp;
         auto out = [&] {
-            fw::RequestScope scope(MakeCtx("prewire-onstart",
+            fw::RequestScope scope(MakeCtx("prewire-oninstall",
                                            Clock::now() + std::chrono::seconds{30}));
             return CallTo(kEchoTarget, obs_->request, opt);
         }();
-        obs_->observed = true;
+        obs_->install_observed = true;
         obs_->call_ok = static_cast<bool>(out);
         if (!out)
             obs_->error_code = out.error().code;
@@ -218,10 +203,16 @@ protected:
         return fw::result<void>::ok();
     }
 
+    bbt_co_async fw::result<void> OnStart() override {
+        if (auto* obs = std::exchange(obs_, nullptr))
+            obs->start_observed = true;
+        return fw::result<void>::ok();
+    }
+
 private:
     friend class fw::detail::Registry;
-    static inline OnStartObservation* s_pending_onstart = nullptr;
-    OnStartObservation* obs_ = nullptr;
+    static inline InstallObservation* s_pending_install = nullptr;
+    InstallObservation* obs_ = nullptr;
 };
 
 /**
@@ -252,7 +243,14 @@ struct ProbeApp {
 ProbeApp InstallProbeApp(fw::RpcSendAppFn send) {
     ProbeApp out;
     fw::AppOptions opts;
-    opts.SetLimits(64, 64, 64, 64)
+    opts.SetAppLimits({64, 64, 64, 64})
+        .SetNetworkLimits(bbt::infra::NetworkLimits{
+            64,
+            64,
+            8192,
+            65536,
+            std::chrono::milliseconds{30000}})
+        .SetLocalIdentity(std::string{"egress-probe-test"})
         .AddRoute(std::string{kEchoTarget}, "127.0.0.1:9");
     out.app = fw::MakeCoAppForTest(
         std::move(opts),
@@ -262,6 +260,9 @@ ProbeApp InstallProbeApp(fw::RpcSendAppFn send) {
     auto installed = bbt_co_await out.app->CoInstallService<EgressProbeSvc>(
         fw::ServiceOptions{}.SetMaxInflight(4));
     if (!installed)
+        return out;
+    auto started = bbt_co_await out.app->CoStart();
+    if (!started)
         return out;
     out.svc = ManagedService<EgressProbeSvc>(*out.app, out.owner);
     return out;
@@ -719,20 +720,15 @@ CO_TEST_CASE(missing_egress_entry_fails_after_ticket_binding) {
 }
 
 /**
- * 两层对照的「服务发送器未接线」层：宿主传输记录仪在位（SendProbe 在缝上、
- * 路由有效），缺的是服务级出站注入点——Running App 热安装窗口内 OnStart
- * 先于 _BindEgressToService 执行。OnStart 内带有效上下文与有序票据的真实
- * 调用命中 _CallSend 首道缺入口检查：RuntimeUnavailable、票据未绑定、
- * 发送计数 0——上下文与票据俱全仍不绑定，证明未接线检查先于绑定水位。
- * 安装返回后注入点已接：同一票据（同序号）按序绑定发送成功——序号 "1"
- * 说明接线前的失败没有推进水位。与
+ * 热装时只有 OnInstall 在服务级出站接线前执行；此时发送失败且不消耗票据。
+ * 安装完成、显式启动后用同一张票据发送成功，证明接线前失败未推进水位。与
  * missing_egress_entry_fails_after_ticket_binding（宿主传输空、绑定后
  * 失败）构成相反对照。
  */
 CO_TEST_CASE(unwired_service_sender_fails_before_ticket_binding) {
     auto probe = std::make_shared<SendProbe>();
     fw::AppOptions opts;
-    opts.SetLimits(64, 64, 64, 64)
+    opts.SetAppLimits({64, 64, 64, 64})
         .SetShutdownBudget(std::chrono::milliseconds{2000})
         .SetLifecycleBudget(std::chrono::milliseconds{2000})
         .SetNetworkLimits(bbt::infra::NetworkLimits{
@@ -742,7 +738,7 @@ CO_TEST_CASE(unwired_service_sender_fails_before_ticket_binding) {
             /*max_body_bytes*/ 65536,
             /*incoming_timeout*/ std::chrono::milliseconds{30000}})
         .AddRoute(std::string{kEchoTarget}, "127.0.0.1:9")
-        .SetLocalIdentity(std::string{"egress-prewire-onstart-test"});
+        .SetLocalIdentity(std::string{"egress-prewire-oninstall-test"});
     auto app = fw::MakeCoAppForTest(
         std::move(opts),
         fw::CoAppSeam{std::make_shared<StubNetHost>(), probe->Fn()});
@@ -760,26 +756,33 @@ CO_TEST_CASE(unwired_service_sender_fails_before_ticket_binding) {
     auto req_r = fw::CoRpcReq::From(std::string{"probe"});
     BOOST_REQUIRE(req_r);
 
-    OnStartObservation obs;
-    obs.armed = true;
+    InstallObservation obs;
     obs.seam = probe.get();
     obs.session = session.get();
     obs.stamp = stamp_r.value();
     obs.request = req_r.value();
 
     /**
-     * 接线前（OnStart 窗口）：RuntimeUnavailable、票据未绑定、发送计数 0。
+     * 接线前（OnInstall 窗口）：RuntimeUnavailable、票据未绑定、发送计数 0。
      */
-    EgressProbeSvc::ArmOnStartObservation(&obs);
+    EgressProbeSvc::ArmInstallObservation(&obs);
     auto installed = bbt_co_await app->CoInstallService<EgressProbeSvc>(
-        fw::ServiceOptions{}.SetMaxInflight(4));
-    EgressProbeSvc::ArmOnStartObservation(nullptr);
+        fw::ServiceOptions{}.SetMaxInflight(0));
+    EgressProbeSvc::ArmInstallObservation(nullptr);
     BOOST_REQUIRE(installed);
-    BOOST_REQUIRE(obs.observed);
+    auto installed_handle = app->FindService(EgressProbeSvc::kServiceName);
+    BOOST_REQUIRE(installed_handle);
+    BOOST_CHECK(installed_handle.value().Info().value().state == fw::ObjectState::Installed);
+    BOOST_REQUIRE(!obs.start_observed);
+    BOOST_REQUIRE(obs.install_observed);
     BOOST_CHECK(!obs.call_ok);
     BOOST_CHECK(obs.error_code == fw::ErrorCode::RuntimeUnavailable);
     BOOST_CHECK(!obs.ticket_sent);
     BOOST_CHECK(obs.sends == 0);
+
+    BOOST_REQUIRE(bbt_co_await app->CoStartObject(installed_handle.value()));
+    BOOST_CHECK(obs.start_observed);
+    BOOST_CHECK(installed_handle.value().Info().value().state == fw::ObjectState::Running);
 
     /**
      * 接线后：同一票据（同序号）按序绑定并发送成功。

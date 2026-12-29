@@ -4,7 +4,7 @@
 
 ## 注册新的 framework 用例
 
-目前框架测试集中在 `tests/`。按 `tests/Test_framework_<行为>.cc` 命名，在 `tests/CMakeLists.txt` 定义相应目标并注册 `framework.<行为>`。例如 `Test_framework_v2_core` 对应 `framework.v2_core`。Boost.Test 用例使用 `<boost/test/included/unit_test.hpp>`，由测试程序内嵌实现，不再链接 Boost.Test 动态库。跨进程示例由 `examples/<name>/CMakeLists.txt` 注册为 `examples.*`。
+目前框架测试集中在 `tests/`。按 `tests/Test_framework_<行为>.cc` 命名，在 `tests/CMakeLists.txt` 定义相应目标并注册 `framework.<行为>`。例如 `Test_framework_core_assembly` 对应 `framework.core_assembly`。Boost.Test 用例使用 `<boost/test/included/unit_test.hpp>`，由测试程序内嵌实现，不再链接 Boost.Test 动态库。跨进程示例由 `examples/<name>/CMakeLists.txt` 注册为 `examples.*`。
 
 ## 1. 测试分层
 
@@ -20,15 +20,21 @@
 
 注册面以 `tests/CMakeLists.txt` 与 `examples/*/CMakeLists.txt` 为准（不在本文复制计数，避免与源码漂移）：
 
-- `smoke` 包含快速单元和集成用例。例如 `framework.v2_core` 标为 `smoke;unit`，`framework.inbound_http` 标为 `smoke;integration`。
+- `smoke` 包含快速单元和集成用例。`framework.core_assembly`、`framework.public_surface_clean` 标为 `smoke;unit`，`framework.inbound_http`、`framework.host_runtime` 标为 `smoke;integration`。
+- `framework.host_runtime` 用独立子进程执行公开宿主入口，在同一 TCP 会话验证双服务 RPC、单服务暂停／恢复／停止／卸载，以及热装服务显式激活和局部启动失败后的请求；同时核对退出码与物理回收。父进程分配并持有冲突端口；故障注入仅链接到探测目标，不使用外部服务。
+- `framework.managed_tasks` 为 focused 单元测试：不配置监听、RPC 或观察队列，检查服务和组件的任务额度、异常归属、停止信号和未完成关闭的续等。`examples.component_services` 用同一示例程序与两份装配输入验证不同目标及共享／私有组件寿命。
+- `Test_framework_domain_and_observability` 注册 `framework.domain_*` 与 `framework.observability_*` 聚焦测试。各用例独立启动运行时；域边界、排空和基础观测用一名工作线程，竞争用一名及四名分别运行。不安装监控服务；基础观测在 `BBT_FRAMEWORK_ENABLE_DIAGNOSTICS=OFF` 和 `ON` 两种配置下运行。构建该目标后用 `--profile focused --regex '^framework\.(domain_|observability_)'` 运行。
+- `framework.component_resource` 保留不依赖后端的 Redis 组件寿命用例。若 `/usr/bin/redis-server` 可执行，同一入口还会启动独占的本地 Redis，验证两服务经独立借用读写同一客户端，以及卸载 Redis 后同一 App 仍能接纳新的 V2 RPC 连接。缺少该二进制时，日志明确标记真实 Redis 部分未执行；组件寿命用例通过不代表 AC4 通过。
+- `framework.mongo_resource` 仅在 `bbt::infra_mongo` 目标存在时注册。它等待真实驱动向进程内静默 TCP 对端发起握手，并观测实际在途操作，再验证短期限封口、未回收和续等原实例。此测试不需要 `mongod`，不替代真实 Mongo 命令往返。使用非系统 Mongo 驱动前缀时，须确保动态加载器能找到所配置的 C/C++ 驱动库（包括 C++ 驱动的间接依赖）。
 - `framework.shutdown` 的真实排空和 `examples.*` 的跨进程协作标为 `integration`，由 full 或命中的 focused 选择。
+- `tests/rpc_wire.py` 是跨语言 RPC 测试和示例共用的编解码模块。运行 `python3 tests/rpc_wire.py` 可独立自检；端到端互通由 `framework.rpc_xlang` 和相应示例验证。
 - `live` 条件注册：`framework.resource_live_{redis,mongo,combined}` 仅在 `bbt::infra_redis_net` /
   `bbt::infra_mongo` 目标在场时注册；`BBT_REQUIRE_RESOURCE_LIVE_TESTS=ON` 时缺模块即 configure 失败。
   环境缺后端时进程以 77 退出配合 `SKIP_RETURN_CODE` 标 Skipped，不伪装通过。
   **注意**：`Test_framework_resource_live.cc` 与 `Test_framework_resource_combined.cc`
   已迁移到当前公共 API（受管组件 `CoInstallComponent` + 声明式 `BindComponent` +
-  `Borrow()`，`CoStart/CoWaitShutdownRequest/CoStop` 生命周期）；live 目标可构建
-  但未经真实后端运行验证，不能作为通过证据。
+  `Borrow()`，`CoStart/CoWaitShutdownRequest/CoStop` 生命周期）；仅构建 live 目标
+  不能作为真实后端通过的证据。
 - `examples.ecommerce_cluster` 仅在 `bbt::infra_consul` 存在且 `BBT_CONSUL_BINARY` 指向可执行文件时注册。
 
 ## 2. 执行契约（统一入口）
@@ -70,7 +76,7 @@ live 这类主动 SKIP 在选集阶段（`-LE live`）就排除，不靠事后�
   ```
 
 - **完整回归**使用 `--profile full`。现行 `ci.yml` 执行 smoke 与必要的 focused，`manual.yml` 提供工具链核验和双服务资源验收。需要全量结果时，须单列 full 的执行证据，普通 PR 的绿灯只覆盖该次实际选集。
-- **真实资源**需要独立环境。`--profile full --include-labels live` 将当前已注册的 live 用例纳入选集。`manual.yml` 的双服务资源验收使用真实 Redis/Mongo 容器，其覆盖范围以该任务为准。
+- **真实资源**需要独立环境。`--profile full --include-labels live` 将当前已注册的 live 用例纳入选集。仅验收本机 Redis 时可用 `python3 -B tests/test_redis_component.py --live build`，由 runner 自管 Redis 进程、临时目录和 `BBT_TEST_REDIS_ADDR`。`manual.yml` 的双服务资源验收使用真实 Redis/Mongo 容器，其覆盖范围以该任务为准。
 
 ## 4. 改动测试选择时
 
@@ -80,7 +86,7 @@ live 这类主动 SKIP 在选集阶段（`-LE live`）就排除，不靠事后�
 
 普通 CI 收敛为 smoke 后，以下高风险行为的 smoke/focused 覆盖不下降：
 公共 API 面（`framework.rpc_surface`/`rpc_codec`）、生命周期与关闭门
-（`framework.coapp_lifecycle`/`close_gate`）、并发与邮箱语义
+（`framework.coapp_lifecycle`/`close_gate`）、按键串行的并发、容量与关闭
 （`framework.actor_mailbox`）、真实 loopback 接线（`framework.inbound_http`/
 `ordered_ingress_rpc`/`rpc_xlang`/`rpc_matrix`）、资源装配与关闭收束
 （`framework.resource_lifecycle`）。`framework.shutdown` 的长时排空语义

@@ -3,6 +3,8 @@
 #include <chrono>
 #include <utility>
 
+#include <bbt/framework/internal/CallOptionsAdapter.hpp>
+#include <bbt/framework/internal/ErrorDomainRule.hpp>
 #include <bbt/framework/internal/InboundDispatcher.hpp>
 #include <bbt/framework/internal/RpcBridge.hpp>
 
@@ -24,12 +26,27 @@ result<std::string> AppRuntimeState::FindRoute(
 
 bbt_co_async result<bbt::infra::rpc::Response> AppRuntimeState::Send(
     const bbt::infra::rpc::Request& env,
-    const bbt::infra::CallOptions& options) const {
-    auto endpoint = FindRoute(env.Service());
-    if (!endpoint)
-        return result<bbt::infra::rpc::Response>::err(std::move(endpoint.error()));
+    const bbt::infra::CallOptions& options, const CallTarget& selection) const {
+    using Reply = result<bbt::infra::rpc::Response>;
+    if (!bbt::co::IsInCoroutineContext())
+        return Reply::err(MakeError(ErrorCode::InvalidContext, "rpc send requires a managed coroutine"));
+    if (IsRpcCoroutineCancelled())
+        return Reply::err(MakeError(ErrorCode::Cancelled, "rpc send cancelled before routing"));
+    if (options.deadline <= std::chrono::steady_clock::now())
+        return Reply::err(MakeError(ErrorCode::TimedOut, "rpc send budget expired before routing"));
 
-    const std::string target = "tcp://" + endpoint.value();
+    const bool local = selection.kind == CallTargetKind::Local;
+    std::string target;
+    if (local) {
+        target = "local://" + env.Service();
+    } else if (selection.kind == CallTargetKind::Remote && !selection.endpoint.empty()) {
+        target = "tcp://" + selection.endpoint;
+    } else {
+        auto endpoint = FindRoute(env.Service());
+        if (!endpoint)
+            return Reply::err(std::move(endpoint.error()));
+        target = "tcp://" + endpoint.value();
+    }
 
     /**
      * 公开出站策略在路由授权之后、发送之前调用一次。策略只见只读事实
@@ -53,15 +70,15 @@ bbt_co_async result<bbt::infra::rpc::Response> AppRuntimeState::Send(
         if (decision.tightened_deadline.has_value() &&
             *decision.tightened_deadline < opt.deadline)
             opt.deadline = *decision.tightened_deadline;
-
-        /**
-         * 收紧到已过期（或不晚于 now）→ 发起任何 I/O 之前按 TimedOut 拒绝，
-         * 此处复查的是策略生效后的期限。
-         */
-        if (opt.deadline <= std::chrono::steady_clock::now())
-            return result<bbt::infra::rpc::Response>::err(
-                MakeError(ErrorCode::TimedOut,
-                          "rpc policy tightened deadline already expired"));
+    }
+    if (IsRpcCoroutineCancelled())
+        return Reply::err(MakeError(ErrorCode::Cancelled, "rpc send cancelled before dispatch"));
+    if (opt.deadline <= std::chrono::steady_clock::now())
+        return Reply::err(MakeError(ErrorCode::TimedOut, "rpc send budget expired before dispatch"));
+    if (local) {
+        auto request = std::make_unique<bbt::infra::rpc::Request>(env);
+        bbt::infra::rpc::detail::RequestContextAccess::Set(*request, {opt.deadline, local_identity, {}});
+        return bbt_co_await Dispatch(*request, {}, 0, true);
     }
     if (default_egress)
         return bbt_co_await default_egress->Call(target, env, opt);
@@ -88,29 +105,30 @@ void AppRuntimeState::Release() noexcept {
     dispatcher.reset();
 }
 
+std::shared_ptr<InboundDispatcher> AppRuntimeState::GetDispatcher() const {
+    std::lock_guard lock(mtx);
+    return dispatcher;
+}
+
 void AppRuntimeState::RemoveDispatch(const std::string& service) noexcept {
-    std::shared_ptr<InboundDispatcher> dispatcher;
-    {
-        std::lock_guard<std::mutex> lock(mtx);
-        dispatcher = this->dispatcher;
-    }
-    if (dispatcher)
+    if (auto dispatcher = GetDispatcher())
         dispatcher->RemoveService(service);
 }
 
-result<bbt::infra::rpc::Response> AppRuntimeState::Dispatch(
+bbt_co_async result<bbt::infra::rpc::Response> AppRuntimeState::Dispatch(
     const bbt::infra::rpc::Request& request, const std::function<void()>& on_dispatched,
-    std::uint64_t local_attempt_id) {
-    std::shared_ptr<InboundDispatcher> dispatcher;
-    {
-        std::lock_guard<std::mutex> lock(mtx);
-        dispatcher = this->dispatcher;
-    }
+    std::uint64_t local_attempt_id, bool local) const {
+    auto dispatcher = GetDispatcher();
     if (!dispatcher)
         return result<bbt::infra::rpc::Response>::err(MakeError(
             ErrorCode::RuntimeUnavailable,
             "dispatch runtime not published or already released"));
-    return dispatcher->Dispatch(request, on_dispatched, local_attempt_id);
+    auto reply = bbt_co_await dispatcher->Dispatch(request, on_dispatched, local_attempt_id, local);
+    if (!reply) {
+        if (auto valid = ValidateErrorAtBoundary(reply.error()); !valid)
+            return result<bbt::infra::rpc::Response>::err(std::move(valid.error()));
+    }
+    return reply;
 }
 
 }

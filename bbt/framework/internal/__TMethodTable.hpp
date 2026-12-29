@@ -26,20 +26,20 @@ struct rpc_traits<CoRpcResp (Service::*)(const CoRpcReq&)> {
     static constexpr bool kCoRpc = true;
 };
 
-namespace detail {
+template <class T>
+struct rpc_traits<CoRpcResp (T::*)(CoRpcReq) const> : rpc_traits<CoRpcResp (T::*)(CoRpcReq)> {};
 
-/**
- * 声明条目类型（MethodDecl/PositionalActorMethodDecl/MethodList）在公共头
- * RpcMethods.hpp 定义——业务经 fw::Method/fw::ActorMethodAt/fw::RpcMethods
- * 构造，本头只消费已声明的清单。
- */
+template <class T>
+struct rpc_traits<CoRpcResp (T::*)(const CoRpcReq&) const> : rpc_traits<CoRpcResp (T::*)(const CoRpcReq&)> {};
+
+namespace detail {
 
 /**
  * ---- key 字段值 → 字符串（声明式 key 的换算规则） ----
  */
 
 template <class K>
-result<std::string> ActorKeyToString(const K& key) {
+result<std::string> SerialKeyToString(const K& key) {
     using D = std::decay_t<K>;
     std::string s;
     if constexpr (std::is_same_v<D, std::string>) {
@@ -52,11 +52,11 @@ result<std::string> ActorKeyToString(const K& key) {
         s = std::to_string(key);
     } else {
         static_assert(sizeof(D) == 0,
-                      "ActorMethod: key field type must be std::string, string_view, or an integer type");
+                      "KeyedMethodAt: key field type must be std::string, string_view, or an integer type");
     }
     if (s.empty())
         return result<std::string>::err(MakeError(
-            ErrorCode::InvalidArgument, "actor key field is empty"));
+            ErrorCode::InvalidArgument, "serial key field is empty"));
     return result<std::string>::ok(std::move(s));
 }
 
@@ -88,6 +88,36 @@ RpcMethod::Invoker MakeCoRpcInvoker(MemberPtr handler) {
     };
 }
 
+template <auto Ptr>
+bbt_co_domain_only result<std::vector<std::uint8_t>> InvokeComponent(CoComponent& component,
+                                                                     const std::vector<std::uint8_t>& payload) {
+    using Comp = typename rpc_traits<decltype(Ptr)>::service_type;
+    static_assert(std::is_base_of_v<CoComponent, Comp>, "RoleMethod: handler must belong to a CoComponent");
+    using Reply = result<std::vector<std::uint8_t>>;
+    try {
+        auto response = (static_cast<Comp&>(component).*Ptr)(CoRpcReq{payload});
+        if (!response.ok())
+            return Reply::err(response.error());
+        return Reply::ok(response.payload());
+    } catch (...) {
+        return Reply::err(MakeError(ErrorCode::InternalError, "component rpc handler threw"));
+    }
+}
+
+template <auto Ptr, class Req = void, class Resp = void>
+bbt_co_domain_only RpcMethod MakeRoleMethod(std::string_view role, std::string name) {
+    using Comp = typename rpc_traits<decltype(Ptr)>::service_type;
+    std::string_view request_schema = kCoRpcPositionalSchema;
+    std::string_view response_schema = kCoRpcPositionalSchema;
+    if constexpr (!std::is_void_v<Req>) {
+        request_schema = Req::descriptor()->full_name();
+        response_schema = Resp::descriptor()->full_name();
+    }
+    RpcMethod method{std::move(name), std::string(request_schema), std::string(response_schema), {}, {}, std::string(role), &typeid(Comp)};
+    method.invoke_component = &InvokeComponent<Ptr>;
+    return method;
+}
+
 template <class Key, std::size_t Index>
 RpcMethod::KeyExtractor MakePositionalKeyExtractor() {
     return [](const std::vector<std::uint8_t>& payload)
@@ -96,10 +126,10 @@ RpcMethod::KeyExtractor MakePositionalKeyExtractor() {
         if (!decoded)
             return result<std::string>::err(std::move(decoded.error()));
         try {
-            return ActorKeyToString(decoded.value());
+            return SerialKeyToString(decoded.value());
         } catch (...) {
             return result<std::string>::err(MakeError(
-                ErrorCode::InternalError, "actor key extraction threw"));
+                ErrorCode::InternalError, "serial key extraction threw"));
         }
     };
 }
@@ -109,20 +139,19 @@ RpcMethod::KeyExtractor MakePositionalKeyExtractor() {
  */
 
 template <class MemberPtr>
-RpcMethod MakeRpcMethod(const char* name, MemberPtr handler,
-                        std::string_view request_schema, std::string_view response_schema,
-                        RpcMethod::KeyExtractor extract_key = {}) {
-    return {name, std::string(request_schema), std::string(response_schema),
-            MakeCoRpcInvoker(handler), std::move(extract_key)};
+bbt_co_domain_only RpcMethod MakeRpcMethod(const char* name, MemberPtr handler,
+                                           std::string_view request_schema, std::string_view response_schema,
+                                           RpcMethod::KeyExtractor extract_key = {}) {
+    return {name, std::string(request_schema), std::string(response_schema), MakeCoRpcInvoker(handler), std::move(extract_key), {}, nullptr};
 }
 
 template <auto Ptr>
-RpcMethod BuildMethod(const MethodDecl<Ptr>& decl) {
+bbt_co_domain_only RpcMethod BuildMethod(const MethodDecl<Ptr>& decl) {
     return MakeRpcMethod(decl.name, Ptr, kCoRpcPositionalSchema, kCoRpcPositionalSchema);
 }
 
 template <auto Ptr, class Key, std::size_t Index>
-RpcMethod BuildMethod(const PositionalActorMethodDecl<Ptr, Key, Index>& decl) {
+bbt_co_domain_only RpcMethod BuildMethod(const PositionalKeyedMethodDecl<Ptr, Key, Index>& decl) {
     return MakeRpcMethod(decl.name, Ptr, kCoRpcPositionalSchema, kCoRpcPositionalSchema,
                          MakePositionalKeyExtractor<Key, Index>());
 }
@@ -134,19 +163,24 @@ RpcMethod BuildMethod(const PositionalActorMethodDecl<Ptr, Key, Index>& decl) {
  * protobuf 头。
  */
 template <auto Ptr, class Req, class Resp>
-RpcMethod BuildMethod(const ProtoMethodDecl<Ptr, Req, Resp>& decl) {
+bbt_co_domain_only RpcMethod BuildMethod(const ProtoMethodDecl<Ptr, Req, Resp>& decl) {
     const auto& request_schema = Req::descriptor()->full_name();
     const auto& response_schema = Resp::descriptor()->full_name();
     return MakeRpcMethod(decl.name, Ptr, request_schema, response_schema);
 }
 
-} // namespace detail
+template <auto Ptr, class Req, class Resp>
+bbt_co_domain_only RpcMethod BuildMethod(const RoleMethodDecl<Ptr, Req, Resp>& decl) {
+    return MakeRoleMethod<Ptr, Req, Resp>(decl.role ? decl.role : "", decl.name ? decl.name : "");
+}
+
+}
 
 /**
  * 声明清单 → 方法表；重名/空名在构建期抛 std::invalid_argument。
  */
 template <class... D>
-RpcMethodTable BuildMethodTable(const detail::MethodList<D...>& list) {
+bbt_co_domain_only RpcMethodTable BuildMethodTable(const detail::MethodList<D...>& list) {
     RpcMethodTable table;
     std::apply(
         [&](const auto&... d) {
@@ -157,11 +191,11 @@ RpcMethodTable BuildMethodTable(const detail::MethodList<D...>& list) {
 }
 
 template <class T>
-RpcMethodTable BuildMethodTable() {
+bbt_co_domain_only RpcMethodTable BuildMethodTable() {
     if constexpr (has_rpc_methods_v<T>)
         return BuildMethodTable(T::kRpcMethods);
     else
         return RpcMethodTable{};
 }
 
-} // namespace bbt::framework
+}

@@ -11,10 +11,9 @@
  * callee 进程（local_identity=rpc-policy-callee）
  * 受管 CoApp 宿主 PolicyCalleeService；入站经真实 V2 会话分发
  *
- * 生命周期口径与 getvalue 样板一致：普通 main 启动 runtime 后把装配/启动/
- * 等待关闭/收口投递进受管协程（CoApp::Create → CoInstall* → CoStart →
- * CoWaitShutdownRequest → CoStop），native 侧只做 RequestShutdown 与文件/journal
- * 观测。**不** include internal/、**不**用 CoAppSeam/MakeCoAppForTest/
+ * 生命周期口径与 getvalue 样板一致：框架宿主入口在原生 main 运行 Engine，
+ * 主协程执行 CoApp::Create → CoInstall* → CoStart，等 stdin EOF 后执行 CoStop。
+ * **不** include internal/、**不**用 CoAppSeam/MakeCoAppForTest/
  * DispatchInboundForTest/INetworkHost 桩/发送注入——编译期即证明「不依赖
  * internal 测试缝」。
  *
@@ -38,7 +37,7 @@
  * listener_probe phase=after_stop_before_exit port=<n>
  * result=refused|connected|error errno=<n> / callee_shutdown rc=..
  *
- * 关闭后验收（B1）：CoStop 已返回、rc 已发布、进程与 `CoApp` 对象均仍
+ * 关闭后验收（B1）：CoStop 已返回，进程与 `CoApp` 对象均仍
  * 存活时，由本进程对自己的 bound 端口做一次**有界** nonblocking connect 并入
  * journal。只有 ECONNREFUSED 记 result=refused（唯一判绿值）；超时或其它 errno
  * 记 result=error（不算绿）。该探针只证明「存活期 listener 已关」——它不证明
@@ -52,13 +51,10 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
-#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
-#include <thread>
-#include <vector>
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -78,10 +74,13 @@
 #include <bbt/framework/CoRpc.hpp>
 #include <bbt/framework/CoService.hpp>
 #include <bbt/framework/Component.hpp>
+#include <bbt/framework/HostRuntime.hpp>
 #include <bbt/framework/RequestContext.hpp>
 #include <bbt/framework/Result.hpp>
 #include <bbt/framework/RpcMethods.hpp>
 #include <bbt/framework/RpcPolicy.hpp>
+
+#include "../FixtureStdin.hpp"
 
 /**
  * ProtoCodec<GetValueRequest/Response>（公开面）
@@ -215,7 +214,7 @@ enum class ListenerProbeResult {
  * 有界 nonblocking connect：只有 ECONNREFUSED 判「listener 已关」；connect
  * 超时（poll 超时）或任何其它 errno 一律 kError，绝不判绿。
  */
-ListenerProbeResult ProbeListenerBoundPort(std::uint16_t port, int* out_errno) {
+bbt_co_async ListenerProbeResult ProbeListenerBoundPort(std::uint16_t port, int* out_errno) {
     *out_errno = 0;
     const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
@@ -247,7 +246,10 @@ ListenerProbeResult ProbeListenerBoundPort(std::uint16_t port, int* out_errno) {
         /**
          * 有界：最多 2s
          */
-        const int n = ::poll(&pfd, 1, 2000);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+        int n;
+        while ((n = ::poll(&pfd, 1, 0)) == 0 && std::chrono::steady_clock::now() < deadline)
+            bbt_co_await bbtco_sleep(10);
         if (n == 1) {
             int soerr = 0;
             socklen_t slen = sizeof(soerr);
@@ -420,26 +422,7 @@ std::uint16_t PortOf(const std::string& endpoint) {
     return static_cast<std::uint16_t>(std::stoi(endpoint.substr(colon + 1)));
 }
 
-void WaitForStdinEof() {
-    char buf[8];
-    while (::read(STDIN_FILENO, buf, sizeof(buf)) > 0) {
-    }
-}
-
-void RequestShutdownLocked(const std::shared_ptr<fw::CoApp>& app_handle,
-                           std::mutex& app_mtx) {
-    std::lock_guard<std::mutex> lk(app_mtx);
-    if (app_handle)
-        app_handle->RequestShutdown();
-}
-
-/**
- * 绑定等待的统一失败收口：native 侧触发关闭请求后退出码 5（对应旧 bind
- * 未就绪语义）；promise 全部由协程侧单次写入，宿主侧不二次写入。
- */
-int BindFailure(const std::shared_ptr<fw::CoApp>& app_handle,
-                std::mutex& app_mtx, const char* what) {
-    RequestShutdownLocked(app_handle, app_mtx);
+int BindFailure(const char* what) {
     std::fprintf(stderr, "rpc_policy: %s did not become ready\n", what);
     return 5;
 }
@@ -452,7 +435,6 @@ fw::AppOptions BaseOptions(const char* identity) {
     limits.max_objects = 64;
     limits.max_bindings = 64;
     limits.max_observers = 64;
-    limits.observer_queue_capacity = 64;
     return fw::AppOptions{}
         .SetAppLimits(limits)
         .SetNetworkLimits(inf::NetworkLimits{/*max_connections*/ 64, /*max_inflight*/ 64,
@@ -467,81 +449,25 @@ fw::AppOptions BaseOptions(const char* identity) {
 /**
  * —— callee 进程：由 caller 派生，独立受管 CoApp（互异 identity） ——
  */
-int RunCallee(const std::string& port_file, const std::string& meta_file) {
-    fw::AppOptions options = BaseOptions(kCalleeIdentity);
-
-    g_scheduler->Start();
-
-    /**
-     * 装配结果跨协程/线程交接：endpoint 经 promise 交给宿主线程写端口文件；
-     * App 指针发布后宿主线程只做 RequestShutdown（幂等 noexcept）；退出码经
-     * promise 回传（0=按期优雅收口，2=启动失败，4=收口未竟）。promise 全部
-     * 由协程侧单次写入。
-     */
-    std::promise<std::string> bound_ep;
-    std::promise<int> rc_slot;
-    std::shared_ptr<fw::CoApp> app_handle;
-    std::mutex app_mtx;
-
-    bool submitted = false;
-    g_scheduler->RegistCoroutineTask(
-        [options = std::move(options), &bound_ep, &rc_slot,
-         &app_handle, &app_mtx]() mutable {
-            auto app = fw::CoApp::Create(std::move(options), kCalleeIdentity);
-            if (!app) {
-                std::fprintf(stderr, "callee: CoApp::Create failed\n");
-                bound_ep.set_value("");
-                rc_slot.set_value(4);
-                return;
-            }
-            {
-                std::lock_guard<std::mutex> lk(app_mtx);
-                app_handle = app;
-            }
-            auto install = bbt_co_await app->CoInstallService<PolicyCalleeService>(ConcurrentOpts());
-            if (!install) {
-                std::fprintf(stderr, "callee: CoInstallService failed: %s\n",
-                             install.error().message.c_str());
-                bound_ep.set_value("");
-                rc_slot.set_value(2);
-                return;
-            }
-            auto started = bbt_co_await app->CoStart(
-                fw::LifecycleOptions{}.SetDeadline(
-                    std::chrono::steady_clock::now() + std::chrono::seconds{5}));
-            if (!started) {
-                std::fprintf(stderr, "callee: CoStart failed: %s\n",
-                             started.error().message.c_str());
-                bound_ep.set_value("");
-                rc_slot.set_value(2);
-                return;
-            }
-            bound_ep.set_value(app->BoundEndpoint());
-            const auto waited = bbt_co_await app->CoWaitShutdownRequest();
-            (void)waited;
-            auto stopped = bbt_co_await app->CoStop(
-                fw::LifecycleOptions{}.SetDeadline(
-                    std::chrono::steady_clock::now() + std::chrono::seconds{3}));
-            if (!stopped)
-                std::fprintf(stderr, "callee: CoStop failed: %s\n",
-                             stopped.error().message.c_str());
-            rc_slot.set_value(stopped && app->State() == fw::AppState::Stopped
-                                  ? 0
-                                  : 4);
-        },
-        submitted);
-    if (!submitted) {
-        std::fprintf(stderr, "callee: coroutine task rejected\n");
-        return 4;
+bbt_co_async int RunCallee(const std::string& port_file, const std::string& meta_file) {
+    auto app = fw::CoApp::Create(BaseOptions(kCalleeIdentity), kCalleeIdentity);
+    if (!app) {
+        std::fprintf(stderr, "callee: CoApp::Create failed\n");
+        return BindFailure("callee");
+    }
+    auto install = bbt_co_await app->CoInstallService<PolicyCalleeService>(ConcurrentOpts());
+    if (!install) {
+        std::fprintf(stderr, "callee: CoInstallService failed: %s\n", install.error().message.c_str());
+        return BindFailure("callee");
+    }
+    auto started = bbt_co_await app->CoStart(fw::LifecycleOptions{}.SetDeadline(
+        std::chrono::steady_clock::now() + std::chrono::seconds{5}));
+    if (!started) {
+        std::fprintf(stderr, "callee: CoStart failed: %s\n", started.error().message.c_str());
+        return BindFailure("callee");
     }
 
-    auto bound = bound_ep.get_future();
-    std::string endpoint;
-    if (bound.wait_for(std::chrono::seconds{10}) == std::future_status::ready)
-        endpoint = bound.get();
-    if (endpoint.empty())
-        return BindFailure(app_handle, app_mtx, "callee");
-
+    const std::string endpoint = app->BoundEndpoint();
     const std::uint16_t port = PortOf(endpoint);
     WriteTextFile(port_file, std::to_string(port), "callee port");
     WriteTextFile(meta_file,
@@ -552,13 +478,12 @@ int RunCallee(const std::string& port_file, const std::string& meta_file) {
                   "callee meta");
     std::fprintf(stderr, "rpc_policy callee up endpoint=%s\n", endpoint.c_str());
 
-    WaitForStdinEof();
-    /**
-     * stdin EOF：native 线程发关闭请求（仅置位并唤醒唯一 waiter；主协程
-     * 亲自 CoStop 收口）。
-     */
-    RequestShutdownLocked(app_handle, app_mtx);
-    const int rc = rc_slot.get_future().get();
+    (void)bbt_co_await framework_example::CoWaitForFixtureEof();
+    const auto stopped = bbt_co_await app->CoStop(fw::LifecycleOptions{}.SetDeadline(
+        std::chrono::steady_clock::now() + std::chrono::seconds{3}));
+    if (!stopped)
+        std::fprintf(stderr, "callee: CoStop failed: %s\n", stopped.error().message.c_str());
+    const int rc = stopped && app->State() == fw::AppState::Stopped ? 0 : 4;
     Journal(std::string("event=callee_shutdown rc=") + std::to_string(rc) +
             " auth_state=" + kAuthState);
     return rc;
@@ -575,30 +500,35 @@ bool SpawnCallee(const std::string& dir, const std::string& journal_path,
                  CalleeProcess& out) {
     out.port_file = dir + "/callee.port";
     out.meta_file = dir + "/callee.meta";
+    const char* port_arg = out.port_file.c_str();
+    const char* meta_arg = out.meta_file.c_str();
+    const char* journal_arg = journal_path.c_str();
     int in_pipe[2] = {-1, -1};
-    if (::pipe(in_pipe) != 0)
+    if (::pipe2(in_pipe, O_CLOEXEC) != 0)
         return false;
+    const pid_t parent = ::getpid();
     const pid_t pid = ::fork();
     if (pid < 0) {
         ::close(in_pipe[0]);
         ::close(in_pipe[1]);
         return false;
     }
+
+    /**
+     * Runtime 已多线程化；子进程 exec 前不做内存分配或运行时操作。
+     */
     if (pid == 0) {
         ::close(in_pipe[1]);
-        /**
-         * 父进程异常消失时子进程随之终止，避免验收失败后遗留 callee。
-         */
-        ::prctl(PR_SET_PDEATHSIG, SIGTERM);
-        ::dup2(in_pipe[0], STDIN_FILENO);
-        ::close(in_pipe[0]);
-        std::vector<char> exe(4096);
-        const ssize_t n = ::readlink("/proc/self/exe", exe.data(), exe.size() - 1);
-        if (n <= 0)
+        if (::prctl(PR_SET_PDEATHSIG, SIGTERM) != 0 || ::getppid() != parent)
             ::_exit(127);
-        exe[static_cast<std::size_t>(n)] = '\0';
-        ::execl(exe.data(), exe.data(), "--callee", out.port_file.c_str(),
-                out.meta_file.c_str(), journal_path.c_str(),
+        if (in_pipe[0] != STDIN_FILENO) {
+            if (::dup2(in_pipe[0], STDIN_FILENO) < 0)
+                ::_exit(127);
+            ::close(in_pipe[0]);
+        } else if (::fcntl(STDIN_FILENO, F_SETFD, 0) < 0) {
+            ::_exit(127);
+        }
+        ::execl("/proc/self/exe", "/proc/self/exe", "--callee", port_arg, meta_arg, journal_arg,
                 static_cast<char*>(nullptr));
         ::_exit(127);
     }
@@ -608,15 +538,25 @@ bool SpawnCallee(const std::string& dir, const std::string& journal_path,
     return true;
 }
 
+bool CalleeExited(CalleeProcess& callee) {
+    if (callee.pid < 0)
+        return true;
+    const auto done = ::waitpid(callee.pid, nullptr, WNOHANG);
+    if (done == callee.pid || (done < 0 && errno == ECHILD)) {
+        callee.pid = -1;
+        return true;
+    }
+    return false;
+}
+
 /**
- * 有界等待 callee 就绪；子进程提前退出即失败（不静默继续）。
+ * 有界等待 callee 就绪；子进程提前退出即失败。
  */
-bool WaitCalleePort(CalleeProcess& callee, std::uint16_t& port, int timeout_ms) {
+bbt_co_async bool WaitCalleePort(CalleeProcess& callee, std::uint16_t& port, int timeout_ms) {
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds{timeout_ms};
     while (std::chrono::steady_clock::now() < deadline) {
-        int status = 0;
-        if (::waitpid(callee.pid, &status, WNOHANG) == callee.pid)
+        if (CalleeExited(callee))
             return false;
         std::ifstream f(callee.port_file);
         int value = 0;
@@ -624,7 +564,7 @@ bool WaitCalleePort(CalleeProcess& callee, std::uint16_t& port, int timeout_ms) 
             port = static_cast<std::uint16_t>(value);
             return true;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds{25});
+        bbt_co_await bbtco_sleep(25);
     }
     return false;
 }
@@ -632,32 +572,25 @@ bool WaitCalleePort(CalleeProcess& callee, std::uint16_t& port, int timeout_ms) 
 /**
  * 关 stdin 触发 callee 优雅关闭；有界等待后强杀（异常路径也要回收）。
  */
-void ReapCallee(CalleeProcess& callee) {
-    if (callee.pid < 0)
-        return;
+bbt_co_async void ReapCallee(CalleeProcess& callee) {
     if (callee.stdin_fd >= 0) {
         ::close(callee.stdin_fd);
         callee.stdin_fd = -1;
     }
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds{15};
-    int status = 0;
-    while (std::chrono::steady_clock::now() < deadline) {
-        const pid_t done = ::waitpid(callee.pid, &status, WNOHANG);
-        if (done == callee.pid) {
-            callee.pid = -1;
-            return;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    while (!CalleeExited(callee) && std::chrono::steady_clock::now() < deadline)
+        bbt_co_await bbtco_sleep(20);
+    if (callee.pid >= 0) {
+        ::kill(callee.pid, SIGKILL);
+        while (!CalleeExited(callee))
+            bbt_co_await bbtco_sleep(20);
     }
-    ::kill(callee.pid, SIGKILL);
-    ::waitpid(callee.pid, &status, 0);
-    callee.pid = -1;
 }
 
-/**
+/*
  * 资源记账组件：CoStop 收口相位 OnStop 恰一次 → journal resource_close；
- * owner_closed 计数同源，供宿主线程在 rc 发布后读取。
+ * owner_closed 计数同源，供主协程在 CoStop 后读取。
  */
 std::atomic<unsigned> g_resource_close_count{0};
 
@@ -675,15 +608,17 @@ private:
     friend class bbt::framework::detail::Registry;
 
 protected:
-    fw::result<void> OnStop() override {
+    bbt_co_async fw::result<void> OnStop(bbt::co::Deadline) override {
         g_resource_close_count.fetch_add(1);
         Journal(std::string("event=resource_close auth_state=") + kAuthState);
         return fw::result<void>::ok();
     }
 };
 
-int RunCaller(const std::string& mode, const std::string& port_file,
-              const std::string& meta_file, const std::string& journal_path) {
+std::atomic<std::uint16_t> g_caller_bound_port{0};
+
+bbt_co_async int RunCaller(const std::string& mode, const std::string& port_file,
+                           const std::string& meta_file, const std::string& journal_path) {
     const auto slash = port_file.rfind('/');
     const std::string dir = slash == std::string::npos ? "." : port_file.substr(0, slash);
 
@@ -708,91 +643,43 @@ int RunCaller(const std::string& mode, const std::string& port_file,
      */
     options.SetRpcPolicy(MakePolicy(mode));
 
-    g_scheduler->Start();
-
-    std::promise<std::string> bound_ep;
-    std::promise<int> rc_slot;
-    std::shared_ptr<fw::CoApp> app_handle;
-    std::mutex app_mtx;
-
-    bool submitted = false;
-    g_scheduler->RegistCoroutineTask(
-        [options = std::move(options), mode, &bound_ep, &rc_slot,
-         &app_handle, &app_mtx]() mutable {
-            auto app = fw::CoApp::Create(std::move(options), kCallerIdentity);
-            if (!app) {
-                std::fprintf(stderr, "fixture: CoApp::Create failed\n");
-                bound_ep.set_value("");
-                rc_slot.set_value(4);
-                return;
-            }
-            {
-                std::lock_guard<std::mutex> lk(app_mtx);
-                app_handle = app;
-            }
-            auto resource = bbt_co_await app->CoInstallComponent<CloseJournalComponent>(
-                "close-journal", CloseJournalComponent::Options{});
-            if (!resource) {
-                std::fprintf(stderr, "fixture: CoInstallComponent failed: %s\n",
-                             resource.error().message.c_str());
-                bound_ep.set_value("");
-                rc_slot.set_value(2);
-                return;
-            }
-            auto install = bbt_co_await app->CoInstallService<PolicyCallerService>(ConcurrentOpts());
-            if (!install) {
-                std::fprintf(stderr, "fixture: CoInstallService failed: %s\n",
-                             install.error().message.c_str());
-                bound_ep.set_value("");
-                rc_slot.set_value(2);
-                return;
-            }
-            auto started = bbt_co_await app->CoStart(
-                fw::LifecycleOptions{}.SetDeadline(
-                    std::chrono::steady_clock::now() + std::chrono::seconds{5}));
-            if (!started) {
-                std::fprintf(stderr, "fixture: CoStart failed: %s\n",
-                             started.error().message.c_str());
-                bound_ep.set_value("");
-                rc_slot.set_value(2);
-                return;
-            }
-            bound_ep.set_value(app->BoundEndpoint());
-            const auto waited = bbt_co_await app->CoWaitShutdownRequest();
-            (void)waited;
-            auto stopped = bbt_co_await app->CoStop(
-                fw::LifecycleOptions{}.SetDeadline(
-                    std::chrono::steady_clock::now() + std::chrono::seconds{3}));
-            if (!stopped)
-                std::fprintf(stderr, "fixture: CoStop failed: %s\n",
-                             stopped.error().message.c_str());
-            const int rc = stopped && app->State() == fw::AppState::Stopped
-                               ? 0
-                               : 4;
-            Journal(std::string("event=shutdown mode=") + mode + " rc=" +
-                    std::to_string(rc) + " state=" + AppStateName(app->State()) +
-                    " owner_closed=" +
-                    std::to_string(g_resource_close_count.load()) +
-                    " auth_state=" + kAuthState);
-            rc_slot.set_value(rc);
-        },
-        submitted);
-    if (!submitted) {
-        std::fprintf(stderr, "fixture: coroutine task rejected\n");
+    auto app = fw::CoApp::Create(std::move(options), kCallerIdentity);
+    if (!app) {
+        std::fprintf(stderr, "fixture: CoApp::Create failed\n");
         ReapCallee(callee);
         return 4;
     }
-
-    auto bound = bound_ep.get_future();
-    std::string endpoint;
-    if (bound.wait_for(std::chrono::seconds{10}) == std::future_status::ready)
-        endpoint = bound.get();
-    if (endpoint.empty()) {
-        BindFailure(app_handle, app_mtx, "fixture");
+    auto resource = bbt_co_await app->CoInstallComponent<CloseJournalComponent>(
+        "close-journal", CloseJournalComponent::Options{});
+    if (!resource) {
+        std::fprintf(stderr, "fixture: CoInstallComponent failed: %s\n",
+                     resource.error().message.c_str());
         ReapCallee(callee);
-        return 5;
+        return BindFailure("fixture");
+    }
+    auto install = bbt_co_await app->CoInstallService<PolicyCallerService>(ConcurrentOpts());
+    if (!install) {
+        std::fprintf(stderr, "fixture: CoInstallService failed: %s\n",
+                     install.error().message.c_str());
+        ReapCallee(callee);
+        return BindFailure("fixture");
+    }
+    auto started = bbt_co_await app->CoStart(
+        fw::LifecycleOptions{}.SetDeadline(
+            std::chrono::steady_clock::now() + std::chrono::seconds{5}));
+    if (!started) {
+        std::fprintf(stderr, "fixture: CoStart failed: %s\n",
+                     started.error().message.c_str());
+        ReapCallee(callee);
+        return BindFailure("fixture");
+    }
+    const std::string endpoint = app->BoundEndpoint();
+    if (endpoint.empty()) {
+        ReapCallee(callee);
+        return BindFailure("fixture");
     }
     const std::uint16_t port = PortOf(endpoint);
+    g_caller_bound_port.store(port);
 
     WriteTextFile(port_file, std::to_string(port), "port");
     WriteTextFile(meta_file,
@@ -807,47 +694,46 @@ int RunCaller(const std::string& mode, const std::string& port_file,
     std::fprintf(stderr, "rpc_policy fixture up mode=%s endpoint=%s callee=%s\n",
                  mode.c_str(), endpoint.c_str(), callee_endpoint.c_str());
 
-    WaitForStdinEof();
-    /**
-     * stdin EOF：native 线程发关闭请求（仅置位并唤醒唯一 waiter；主协程
-     * 亲自 CoStop 收口）。
-     */
-    RequestShutdownLocked(app_handle, app_mtx);
-    const int rc = rc_slot.get_future().get();
-
-    /**
-     * B1：CoStop 已返回、rc 已发布，而本进程与 app 对象仍存活——此刻对 bound
-     * 端口做有界探针才可能区分「框架关掉了 listener」与「进程回收后被内核顺带
-     * 释放」。端口取自已服务过真实 RPC 的同一个值（driver 核 port 字段一致）。
-     */
-    int probe_errno = 0;
-    const ListenerProbeResult probe = ProbeListenerBoundPort(port, &probe_errno);
-    Journal(std::string("event=listener_probe phase=after_stop_before_exit port=") + std::to_string(port) + " result=" + ProbeResultName(probe) + " errno=" + std::to_string(probe_errno) + " auth_state=" + kAuthState);
+    (void)bbt_co_await framework_example::CoWaitForFixtureEof();
+    auto stopped = bbt_co_await app->CoStop(
+        fw::LifecycleOptions{}.SetDeadline(
+            std::chrono::steady_clock::now() + std::chrono::seconds{3}));
+    if (!stopped)
+        std::fprintf(stderr, "fixture: CoStop failed: %s\n",
+                     stopped.error().message.c_str());
+    const int rc = stopped && app->State() == fw::AppState::Stopped ? 0 : 4;
+    Journal(std::string("event=shutdown mode=") + mode + " rc=" +
+            std::to_string(rc) + " state=" + AppStateName(app->State()) +
+            " owner_closed=" +
+            std::to_string(g_resource_close_count.load()) +
+            " auth_state=" + kAuthState);
 
     /**
      * caller 已收束后再关 callee；异常路径也被有界回收。
      */
     ReapCallee(callee);
-    std::fprintf(stderr,
-                 "rpc_policy fixture rc=%d listener_probe=%s errno=%d\n",
-                 rc, ProbeResultName(probe), probe_errno);
     return rc;
 }
 
 } // namespace
 
-int main(int argc, char* argv[]) {
+/**
+ * Protobuf 编解码与框架分发需要比默认更大的栈。
+ */
+void setup_runtime() {
+    g_bbt_coroutine_config->m_cfg_static_thread_num = 4;
+    g_bbt_coroutine_config->m_cfg_stack_size = 512 * 1024;
+}
+
+int bbtco_main(int argc, char* argv[]) {
     if (argc < 5)
         /**
          * EX_USAGE
          */
         return 90;
 
-    g_bbt_coroutine_config->m_cfg_static_thread_num = 4;
-    g_bbt_coroutine_config->m_cfg_stack_size = 512 * 1024;
-
     /**
-     * 内部 callee 模式：先于 caller 打开 journal（append），不截断。
+     * 内部 callee 模式：与 caller 共用 journal，只 append，不截断。
      */
     if (std::strcmp(argv[1], "--callee") == 0) {
         const std::string port_file = argv[2];
@@ -858,7 +744,7 @@ int main(int argc, char* argv[]) {
             std::fprintf(stderr, "callee: cannot open journal %s\n", journal_path.c_str());
             return 6;
         }
-        return RunCallee(port_file, meta_file);
+        return bbt_co_await RunCallee(port_file, meta_file);
     }
 
     const std::string mode = argv[1];
@@ -876,5 +762,33 @@ int main(int argc, char* argv[]) {
         return 6;
     }
 
-    return RunCaller(mode, port_file, meta_file, journal_path);
+    return bbt_co_await RunCaller(mode, port_file, meta_file, journal_path);
+}
+
+int main(int argc, char** argv) {
+    const int rc = bbt::co::RuntimeMain::RunWithSetupArgsAndHostHook(
+                       argc, argv,
+                       +[] {
+                           setup_runtime();
+                           bbt::framework::PrepareHostRuntime();
+                       },
+                       &bbtco_main, &bbt::framework::HostHook)
+                       .exit_code;
+
+    /*
+     * B1：CoStop 与 HostHook 已确认物理收口（Engine 到达 Stopped），此时进程仍存活；
+     * 探针结果 refused/ECONNREFUSED 证明框架与宿主已关闭监听，而非依赖进程退出由内核回收。
+     */
+    const std::uint16_t port = g_caller_bound_port.load();
+    if (port != 0) {
+        int probe_errno = 0;
+        const ListenerProbeResult probe = ProbeListenerBoundPort(port, &probe_errno);
+        Journal(std::string("event=listener_probe phase=after_stop_before_exit port=") +
+                std::to_string(port) + " result=" + ProbeResultName(probe) +
+                " errno=" + std::to_string(probe_errno) + " auth_state=" + kAuthState);
+        std::fprintf(stderr,
+                     "rpc_policy fixture rc=%d listener_probe=%s errno=%d\n",
+                     rc, ProbeResultName(probe), probe_errno);
+    }
+    return rc;
 }

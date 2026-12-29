@@ -16,6 +16,7 @@
 | `scripts/ci/prepare_boost.sh` | 按锁定版本/sha256 源码构建 Boost 1.90 `context` 到工作区私有前缀；可选 `BOOST_SOURCE_CACHE` 只复用已校验的原始 tar.gz（不缓存 prefix） |
 | `scripts/ci/run_framework_gate.sh` | `build` 子命令承载 build_test 的「构建+门禁+provenance+封包」；`verify-archive` 接收侧子命令仍在仓内（sha256 校验+闭集/穿越/symlink 门禁+安全解包），当前普通 workflow 无跨 runner 传递，不由其调用 |
 | `scripts/ci/check_docs.py` | docs-check：相对链接有效、docs 文件名无过程编号、README 行数上限 |
+| `scripts/ci/check_co_safety.sh` | 协程语义与执行域检查封装：归档可信 `bbt_check.py` 与匹配 `bbtco` 插件，独立核对预期框架编译单元并按编译标志分组扫描，严格保留上游退出码语义（`0` 零违规零缺口 / `1` 规则违规 / `2` 任何分析缺口含 `A07`/`D06` 或不完整覆盖），支持 `--verify-negatives` 三反例自证 |
 | `scripts/ci/check_format_diff.sh` | 只检查本 PR 改动行的 clang-format 违规（changes 内 `continue-on-error`，告警不阻断） |
 | `scripts/ci/run_test_profile.sh` | 统一测试执行入口：按 profile 选集（`smoke`/`focused`/`full`）→ 注册集=实跑集校验 → skipped/Not Run/failure/error 一律失败；build_test 经其跑 `--profile smoke`，`focused_regex` 非空时追加 `--profile focused` |
 | `scripts/ci/test_changed_files.py` | 分类规则 + result 契约单测（仅标准库） |
@@ -192,4 +193,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts/ci/test_test_profile.py
 
 # docs-check 本仓自检
 python3 -I scripts/ci/check_docs.py --root . --readme-max 200
+
+# 协程语义与执行域检查（需已生成 build/compile_commands.json 与 clangd）
+bash scripts/ci/check_co_safety.sh --build-dir build --verify-negatives
 ```

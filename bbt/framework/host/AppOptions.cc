@@ -26,15 +26,14 @@ AppOptions& AppOptions::SetAppLimits(AppLimits limits) {
     m_max_objects = limits.max_objects;
     m_max_bindings = limits.max_bindings;
     m_max_observers = limits.max_observers;
-    m_observer_queue_capacity = limits.observer_queue_capacity;
+    m_max_tasks = limits.max_tasks;
     return *this;
 }
 
 result<void> AppOptions::Validate() const {
-    if (m_max_objects == 0 || m_max_bindings == 0 || m_max_observers == 0 ||
-        m_observer_queue_capacity == 0)
+    if (m_max_objects == 0)
         return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                           "AppOptions: SetLimits requires all four limits to be positive"));
+                                           "AppOptions: max_objects must be positive"));
     if (m_shutdown_budget.count() <= 0)
         return result<void>::err(MakeError(ErrorCode::InvalidArgument,
                                            "AppOptions: SetShutdownBudget must be a finite positive value"));

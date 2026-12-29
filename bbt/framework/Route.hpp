@@ -1,8 +1,8 @@
-#pragma once
 /**
  * @brief 用服务名和方法名指定调用目标，用 custom 传递有大小限制的路由字段。
  * 不支持的路由策略或字段由路由层以 UnsupportedRoute 拒绝。
  */
+#pragma once
 
 #include <string>
 #include <utility>
@@ -20,7 +20,7 @@ struct RouteFields {
 };
 
 /**
- * @brief 用服务名、方法名和可选的路由字段指定目标。Actor 的 key 从请求中提取，不是地址字段。
+ * @brief 用服务名、方法名和可选的路由字段指定目标。串行执行键取自请求，不是寻址字段。
  */
 struct RpcRoute {
     std::string service_name;
@@ -36,4 +36,4 @@ struct RpcRoute {
 template <class T>
 struct RouteTraits;
 
-} // namespace bbt::framework
+}

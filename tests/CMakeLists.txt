@@ -14,14 +14,14 @@
 #               与 examples.* 不标 smoke，归 full/focused 入口。
 #               profile/分层契约见 docs/guides/testing.md。
 
-# framework v2 最小核心切片：CoApp 唯一根与生命周期、Service/Component/
+# 核心对象装配：CoApp 唯一根与生命周期、Service/Component/
 # Actor 受控构造与 Install/Uninstall、BindComponent/Borrow/Unbind 与
 # handle 失效、Observe 事件、placement 校验；无网络依赖，真实受管协程公共面。
-add_executable(Test_framework_v2_core Test_framework_v2_core.cc)
-target_link_libraries(Test_framework_v2_core PRIVATE bbt::framework)
-target_compile_options(Test_framework_v2_core PRIVATE -Wall -Wextra)
-add_test(NAME framework.v2_core COMMAND Test_framework_v2_core)
-set_tests_properties(framework.v2_core PROPERTIES
+add_executable(Test_framework_core_assembly Test_framework_core_assembly.cc)
+target_link_libraries(Test_framework_core_assembly PRIVATE bbt::framework)
+target_compile_options(Test_framework_core_assembly PRIVATE -Wall -Wextra)
+add_test(NAME framework.core_assembly COMMAND Test_framework_core_assembly)
+set_tests_properties(framework.core_assembly PROPERTIES
     TIMEOUT 30 LABELS "smoke;unit")
 
 # 动态路由表：完整替换/round-robin/去重/空视图/陈旧边界/revision 回退与
@@ -43,9 +43,8 @@ add_test(NAME framework.rpc_surface COMMAND Test_framework_rpc_surface)
 set_tests_properties(framework.rpc_surface PROPERTIES
     TIMEOUT 15 LABELS "smoke;unit")
 
-# 执行策略校验矩阵、ActorSerial 缺 key 提取器启动失败、Actor 邮箱
-# 保序/非重入/容量/异常续跑/Close、跨 Actor 并发、ActorRegistry 至多
-# 一次与上限。真实协程调度 + 屏障构造并发窗口；与端口无关。
+# 执行策略校验、按键串行的保序/非重入/容量/异常续跑/关闭及跨键并发。
+# 真实协程调度 + 屏障构造并发窗口；与端口无关。
 add_executable(Test_framework_actor_mailbox Test_framework_actor_mailbox.cc)
 target_link_libraries(Test_framework_actor_mailbox PRIVATE bbt::framework)
 target_compile_options(Test_framework_actor_mailbox PRIVATE -Wall -Wextra)
@@ -81,17 +80,48 @@ add_test(NAME framework.ordered_ingress_rpc
 set_tests_properties(framework.ordered_ingress_rpc PROPERTIES
     TIMEOUT 60 LABELS "smoke;integration")
 
-# framework v2 公开面编译对照 + 文本层扫描 bbt/framework/（含 CMake），
+# 框架公开面编译对照 + 文本层扫描 bbt/framework/（含 CMake），
 # 断言旧桥/旧值类型/x-bbt 信封头族/旧能力宏零命中。源码根以编译定义注入，
 # 不靠相对 cwd。
-add_executable(Test_framework_v1_absent Test_framework_v1_absent.cc)
-target_link_libraries(Test_framework_v1_absent PRIVATE bbt::framework)
-target_compile_options(Test_framework_v1_absent PRIVATE -Wall -Wextra)
-target_compile_definitions(Test_framework_v1_absent PRIVATE
-    BBT_FRAMEWORK_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/..")
-add_test(NAME framework.v1_absent COMMAND Test_framework_v1_absent)
-set_tests_properties(framework.v1_absent PROPERTIES
+add_executable(Test_framework_public_surface_clean Test_framework_public_surface_clean.cc)
+target_link_libraries(Test_framework_public_surface_clean PRIVATE bbt::framework)
+target_compile_options(Test_framework_public_surface_clean PRIVATE -Wall -Wextra)
+
+# 检查源文件中的直接 include，不把上游头的传递依赖判成框架公开面。
+file(GLOB _framework_public_headers CONFIGURE_DEPENDS
+    "${PROJECT_SOURCE_DIR}/bbt/framework/*.hpp" "${PROJECT_SOURCE_DIR}/bbt/framework/ext/*.hpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_framework_public_headers})
+set(_framework_native_wait_headers "")
+foreach(_header IN LISTS _framework_public_headers)
+    file(STRINGS "${_header}" _native_wait_includes
+        REGEX "^[ \t]*#[ \t]*include[ \t]*[<\"][ \t]*(mutex|shared_mutex|condition_variable|thread|future)[ \t]*[>\"]")
+    if(_native_wait_includes)
+        get_filename_component(_header_name "${_header}" NAME)
+        string(APPEND _framework_native_wait_headers " ${_header_name}")
+    endif()
+endforeach()
+target_compile_definitions(Test_framework_public_surface_clean PRIVATE
+    BBT_FRAMEWORK_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/.."
+    BBT_FRAMEWORK_NATIVE_WAIT_HEADERS="${_framework_native_wait_headers}")
+add_test(NAME framework.public_surface_clean COMMAND Test_framework_public_surface_clean)
+set_tests_properties(framework.public_surface_clean PROPERTIES
     TIMEOUT 30 LABELS "smoke;unit")
+
+add_executable(Test_framework_domain_and_observability Test_framework_domain_and_observability.cc)
+target_link_libraries(Test_framework_domain_and_observability PRIVATE bbt::framework)
+target_compile_options(Test_framework_domain_and_observability PRIVATE -Wall -Wextra)
+add_test(NAME framework.domain_and_observability COMMAND Test_framework_domain_and_observability domain 1)
+add_test(NAME framework.domain_drain_stop COMMAND Test_framework_domain_and_observability stop 1)
+add_test(NAME framework.domain_drain_uninstall COMMAND Test_framework_domain_and_observability uninstall 1)
+add_test(NAME framework.domain_competition_single COMMAND Test_framework_domain_and_observability competition 1)
+add_test(NAME framework.domain_competition_multiple COMMAND Test_framework_domain_and_observability competition 4)
+add_test(NAME framework.observability_blockers COMMAND Test_framework_domain_and_observability blockers 1)
+add_test(NAME framework.observability_redaction COMMAND Test_framework_domain_and_observability redaction 1)
+add_test(NAME framework.observability_slow_observer COMMAND Test_framework_domain_and_observability slow-observer 1)
+set_tests_properties(framework.domain_and_observability framework.domain_drain_stop framework.domain_drain_uninstall
+    framework.domain_competition_single framework.domain_competition_multiple
+    framework.observability_blockers framework.observability_redaction framework.observability_slow_observer
+    PROPERTIES TIMEOUT 15 LABELS "unit")
 
 # deadline 继承与受管请求上下文（RequestContext/RequestScope/
 # ResolveCallDeadline）；真实协程调度器 + 注入点断言。
@@ -123,6 +153,13 @@ target_compile_options(Test_framework_coapp_lifecycle PRIVATE -Wall -Wextra)
 add_test(NAME framework.coapp_lifecycle COMMAND Test_framework_coapp_lifecycle)
 set_tests_properties(framework.coapp_lifecycle PROPERTIES
     TIMEOUT 30 LABELS "smoke;unit")
+
+add_executable(Test_framework_managed_tasks Test_framework_managed_tasks.cc)
+target_link_libraries(Test_framework_managed_tasks PRIVATE bbt::framework)
+target_compile_options(Test_framework_managed_tasks PRIVATE -Wall -Wextra)
+add_test(NAME framework.managed_tasks COMMAND Test_framework_managed_tasks)
+set_tests_properties(framework.managed_tasks PROPERTIES
+    TIMEOUT 30 LABELS "unit")
 
 # 真实 V2 会话入站→上下文落地→分发→回复；
 # InvalidContext 端到端、同步 Close、跨 worker 不串扰。
@@ -156,7 +193,7 @@ set_tests_properties(framework.close_gate PROPERTIES
     TIMEOUT 30 LABELS "smoke;integration")
 
 # CoRpcReq/CoRpcResp 公共面：位置参数、尾部协议错误、业务错误原样
-# 传递、protobuf codec seam 与 ActorMethodAt 位置 key。
+# 传递、protobuf codec seam 与 KeyedMethodAt 位置 key。
 add_executable(Test_framework_rpc_codec Test_framework_rpc_codec.cc)
 target_link_libraries(Test_framework_rpc_codec PRIVATE bbt::framework)
 target_compile_options(Test_framework_rpc_codec PRIVATE -Wall -Wextra)
@@ -180,20 +217,39 @@ add_test(NAME framework.resource_lifecycle
 set_tests_properties(framework.resource_lifecycle PROPERTIES
     TIMEOUT 30 LABELS "smoke;unit")
 
-# 内置资源组件的关闭收口与强引用寿命：真实 RedisNetResource 经 CoApp
-# 装配/启动/绑定；lock() 强引用不阻塞成功关闭，关闭后经同一强引用发起
-# 命令返回 Closed（Closed 判定不依赖真实后端；真实往返见 resource_live_*，
-# 仅在 bbt::infra_redis_net 在场时注册）。
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+
+# Redis 组件寿命，以及在本机 redis-server 可用时同一宿主上的真实
+# 双借用读写与独立 RPC；runner 独占 Redis 子进程和临时目录。
 if(TARGET bbt::infra_redis_net)
     add_executable(Test_framework_component_resource
         Test_framework_component_resource.cc)
     target_link_libraries(Test_framework_component_resource PRIVATE
         bbt::framework bbt::infra_redis_net)
     target_compile_options(Test_framework_component_resource PRIVATE -Wall -Wextra)
+    add_executable(redis_component_probe redis_component_probe.cc)
+    target_link_libraries(redis_component_probe PRIVATE bbt::framework bbt::infra_redis_net)
+    target_compile_options(redis_component_probe PRIVATE -Wall -Wextra)
     add_test(NAME framework.component_resource
-        COMMAND Test_framework_component_resource)
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/test_redis_component.py"
+                --component "$<TARGET_FILE:Test_framework_component_resource>" "$<TARGET_FILE:redis_component_probe>")
     set_tests_properties(framework.component_resource PROPERTIES
-        TIMEOUT 30 LABELS "smoke;integration")
+        TIMEOUT 45 LABELS "smoke;integration")
+endif()
+
+# 真实 Mongo driver + 静默 loopback；仅本目标观测客户端实例和物理收口结果。
+if(TARGET bbt::infra_mongo)
+    add_executable(Test_framework_mongo_resource Test_framework_mongo_resource.cc)
+    target_link_libraries(Test_framework_mongo_resource PRIVATE bbt::framework bbt::infra_mongo)
+    target_compile_options(Test_framework_mongo_resource PRIVATE -Wall -Wextra)
+    set(mongo_probe_create _ZN3bbt5infra5mongo11MongoClient6CreateENS1_18MongoClientOptionsE)
+    set(mongo_probe_shutdown _ZN3bbt5infra5mongo11MongoClient8ShutdownENSt6chrono10time_pointINS3_3_V212steady_clockENS3_8durationIlSt5ratioILl1ELl1000000000EEEEEESt8optionalINS0_5ErrorEE)
+    target_compile_definitions(Test_framework_mongo_resource PRIVATE
+        MONGO_CREATE=${mongo_probe_create} MONGO_SHUTDOWN=${mongo_probe_shutdown})
+    target_link_options(Test_framework_mongo_resource PRIVATE
+        "LINKER:--wrap=${mongo_probe_create}" "LINKER:--wrap=${mongo_probe_shutdown}")
+    add_test(NAME framework.mongo_resource COMMAND Test_framework_mongo_resource)
+    set_tests_properties(framework.mongo_resource PROPERTIES TIMEOUT 20 LABELS "smoke;integration")
 endif()
 
 # 强制 live 验收开关（默认 OFF）：live runner/CI 显式
@@ -296,7 +352,7 @@ else()
 endif()
 
 # V2 SessionFrame 的跨语言互通验证：C++ 服务端消费 bbt::infra_rpc_net +
-# bbt::infra_http_net；Python 客户端经 tests/rpc_v2_wire.py（唯一 codec）
+# bbt::infra_http_net；Python 客户端经 tests/rpc_wire.py（唯一 codec）
 # 走真实 TCP + u32be 分帧 + Hello/HelloAck 收发 SessionFrame。
 # fail-closed：本测试是 wire 契约验收的强制项。infra 未注册
 # bbt_infra_rpc_net 目标（例如接入时漏给 BBT_PROTOBUF_PREFIX）时必须在
@@ -309,16 +365,32 @@ if(NOT TARGET bbt_infra_rpc_net)
         "libprotobuf，详见 infra docs/dependencies/protobuf-3.21.12.provenance.md），"
         "使 bbt_infra_rpc_net 目标被注册后重新配置。")
 endif()
-find_package(Python3 COMPONENTS Interpreter REQUIRED)
 find_package(Boost REQUIRED)
 find_package(Threads REQUIRED)
+
+# Real process entry and one-shot infra fault control, linked only into this probe.
+# GNU/ELF symbol wrapping observes the static framework's calls to the pinned
+# dependencies without introducing an instrumentation point into the library.
+add_executable(host_runtime_probe host_runtime_probe.cc)
+target_link_libraries(host_runtime_probe PRIVATE bbt::framework)
+target_compile_options(host_runtime_probe PRIVATE -Wall -Wextra)
+set(host_probe_run _ZN3bbt5infra3net6Engine3RunERKNS1_12EngineConfigE)
+set(host_probe_wait _ZN3bbt2co4sync8CoWaiter16WaitWithCallbackERKNS0_11WaitOptionsERKSt8functionIFbvEEPNS0_12CoEventValueE)
+target_compile_definitions(host_runtime_probe PRIVATE
+    PROBE_RUN=${host_probe_run} PROBE_WAIT=${host_probe_wait})
+target_link_options(host_runtime_probe PRIVATE
+    "LINKER:--wrap=${host_probe_run}" "LINKER:--wrap=${host_probe_wait}")
+add_test(NAME framework.host_runtime COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_host_runtime.py" "$<TARGET_FILE:host_runtime_probe>")
+set_tests_properties(framework.host_runtime PROPERTIES
+    TIMEOUT 35 LABELS "smoke;integration")
 
 add_executable(rpc_xlang_server rpc_xlang_server.cc)
 target_link_libraries(rpc_xlang_server PRIVATE
     bbt::framework bbt::infra_rpc_net bbt::infra_http_net Boost::boost Threads::Threads)
 target_compile_options(rpc_xlang_server PRIVATE -Wall -Wextra)
 
-# Python 客户端零依赖（tests/rpc_v2_wire.py 手写 proto3 wire format），仅需
+# Python 客户端零依赖（tests/rpc_wire.py 手写 proto3 wire format），仅需
 # 解释器本体；该手写解码同时验证了 wire 字段的字节级布局，不依赖同一
 # protobuf 库。
 add_test(

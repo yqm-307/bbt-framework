@@ -61,7 +61,7 @@
  * 机器面（测试缝构造/桩宿主）显式走 internal 头。
  */
 #include <bbt/framework/internal/CoAppSeam.hpp>
-#include <bbt/framework/internal/NetworkHost.hpp>
+#include "TestNetworkHostStub.hpp"
 
 namespace fw = bbt::framework;
 using bbt::framework::ErrorCode;
@@ -80,22 +80,25 @@ constexpr int kExitStartFailed = 1;
 /**
  * ── INetworkHost 桩：记录调用名。──
  */
-class StubNetHost final : public fw::INetworkHost {
+class StubNetHost final : public framework_test::NetworkHostStub {
 public:
     fw::result<void> Create() override {
         _Record("net.create");
         return fw::result<void>::ok();
     }
-    fw::result<void> Start() override {
+    bbt_co_async fw::result<void> Start(bbt::co::Deadline) override {
         _Record("net.start");
         return fw::result<void>::ok();
     }
     void StopAccepting() noexcept override { _Record("net.stop_accepting"); }
-    fw::result<void> WaitHandlersDone(bbt::co::Deadline) override {
+    bbt_co_async fw::result<void> WaitHandlersDone(bbt::co::Deadline deadline) override {
         _Record("net.wait_handlers");
-        return fw::result<void>::ok();
+        return bbt_co_await NetworkHostStub::WaitHandlersDone(deadline);
     }
-    void Close() noexcept override { _Record("net.close"); }
+    void Close(fw::Error reason) noexcept override {
+        NetworkHostStub::Close(std::move(reason));
+        _Record("net.close");
+    }
 
     std::vector<std::string> Names() const {
         std::lock_guard<std::mutex> lk(m_mtx);
@@ -160,7 +163,7 @@ public:
 protected:
     ~StubResource() noexcept override = default;
 
-    result<void> OnStart() override {
+    bbt_co_async result<void> OnStart() override {
         m_s->create_calls.fetch_add(1);
         if (m_s->fail_create.exchange(false))
             return result<void>::err(fw::MakeError(
@@ -186,7 +189,7 @@ protected:
     /**
      * infra 关闭是同步契约：Close() 返回即物理释放、幂等、noexcept。
      */
-    result<void> OnStop() override {
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
         m_s->close_calls.fetch_add(1);
         if (m_s->on_close)
             m_s->on_close();
@@ -272,7 +275,7 @@ fw::ServiceOptions ServiceOpts() {
 
 fw::AppOptions AppOpts() {
     return fw::AppOptions{}
-        .SetLimits(64, 64, 64, 64)
+        .SetAppLimits({64, 64, 64})
         .SetShutdownBudget(std::chrono::milliseconds{1500})
         .SetLifecycleBudget(std::chrono::milliseconds{1500})
         .SetNetworkLimits(bbt::infra::NetworkLimits{
@@ -688,7 +691,7 @@ public:
 
 protected:
     ~ThrowingResource() noexcept override = default;
-    result<void> OnStart() override {
+    bbt_co_async result<void> OnStart() override {
         throw std::runtime_error("factory boom");
     }
 
@@ -762,7 +765,7 @@ public:
 
 protected:
     ~ThrowingStartResource() noexcept override = default;
-    result<void> OnStart() override {
+    bbt_co_async result<void> OnStart() override {
         m_s->create_calls.fetch_add(1);
         if (!g_scheduler->IsInitialized())
             return result<void>::err(fw::MakeError(
@@ -771,7 +774,7 @@ protected:
         m_s->start_calls.fetch_add(1);
         throw std::runtime_error("start threw");
     }
-    result<void> OnStop() override {
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
         m_s->close_calls.fetch_add(1);
         m_s->closed.store(true);
         return result<void>::ok();

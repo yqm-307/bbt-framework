@@ -9,7 +9,7 @@
   注册关闭序列观测组件（`CloseJournal`）；业务 schema / typed codec **完整复用
   getvalue**（`getvalue_proto` + `ProtoCodec` 特化），本示例不另造第二套
   schema/协议/codec；
-- 驱动器：复用唯一 V2 codec（`tests/rpc_v2_wire.py`）走真实 `SessionFrame` 会话
+- 驱动器：复用唯一 V2 codec（`tests/rpc_wire.py`）走真实 `SessionFrame` 会话
   （Hello/HelloAck + u32be）。
 
 ```
@@ -24,7 +24,7 @@ driver ──V2 会话──▶ fixture(自有进程, 动态 loopback)
 
 ## 为什么不是「测试缝/桩」
 
-只使用公开头（`CoApp.hpp` / `CoService.hpp` / `CoComponent.hpp` / `RpcMethods.hpp` /
+只使用公开头（`CoApp.hpp` / `CoService.hpp` / `Component.hpp` / `HostRuntime.hpp` / `RpcMethods.hpp` /
 `RequestContext.hpp`），另按 getvalue 已验收示例口径使用 coroutine 的进程级启动
 配置访问头 `bbt/coroutine/detail/GlobalConfig.hpp`（仅在调度器启动前设置栈大小/
 静态线程数）与公开同步原语 `bbt/coroutine/sync/CoWaiter.hpp`（handler 的验收挂起
@@ -32,9 +32,9 @@ driver ──V2 会话──▶ fixture(自有进程, 动态 loopback)
 `DispatchInboundForTest`、`INetworkHost` 桩或任何发送函数注入；不创建额外
 `io_thread`（关闭由公开 `RequestShutdown()` 触发，主协程亲自 `CoStop` 收口）。
 
-装配序列与 getvalue/two_service 同口径：`g_scheduler->Start()` 后把
-`CoApp::Create` → `CoInstallService` / `CoInstallComponent` → `CoStart` →
-`BoundEndpoint` → `CoWaitShutdownRequest` → `CoStop` 投递进受管协程。
+装配序列与 getvalue/two_service 同口径：由标准宿主入口 `BBT_FRAMEWORK_MAIN_WITH_SETUP_AND_ARGS()`
+进入 `bbtco_main`，按 `CoApp::Create` → `CoInstallService` / `CoInstallComponent` →
+`CoStart` → `BoundEndpoint` → `CoWaitShutdownRequest` → `CoStop` 顺序推进，共享单宿主网络引擎。
 
 验收控制面（**仅验收用**，不是生产注入）：fixture 的 stdin 逐行命令
 `shutdown` → `RequestShutdown()`；`open` → 放行进程内验收闩 `OpenGate`；

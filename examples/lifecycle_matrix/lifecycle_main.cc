@@ -2,10 +2,10 @@
  * bbt-framework 容量 / 并发上下文 / 关闭生命周期验收 fixture。
  *
  * 形态：**一个自有进程**（真实公开 bbt::framework 唯一 API：CoApp::Create +
- * 真实 loopback V2 会话宿主）注册一个公开 CoService<>（
- * lifecycle::LifecycleGateService，复用 getvalue 切片 schema/codec）与一个
- * 公开 CoComponent（CloseJournal，关闭序列观测）。外部 Python 驱动器复用
- * 唯一 V2 codec（tests/rpc_v2_wire.py）走真实 SessionFrame 会话发起 Call。
+ * 真实 loopback 会话宿主 + BBT_FRAMEWORK_MAIN_WITH_SETUP_AND_ARGS()）注册一个公开
+ * CoService<>（lifecycle::LifecycleGateService，复用 getvalue 切片 schema/codec）
+ * 与一个公开 CoComponent（CloseJournal，关闭序列观测）。外部 Python 驱动器复用
+ * 唯一 codec 走真实 SessionFrame 会话发起 Call。
  *
  * 覆盖（真实公开入口；不使用 internal/、Binder、CoAppSeam、MakeCoAppForTest、
  * DispatchInboundForTest、INetworkHost 桩或任何发送注入；不额外创建 io_thread）：
@@ -33,11 +33,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -45,11 +43,13 @@
 #include <unistd.h>
 
 #include <bbt/coroutine/coroutine.hpp>
-#include <bbt/coroutine/detail/Define.hpp>
 #include <bbt/coroutine/detail/GlobalConfig.hpp>
+#include <bbt/coroutine/sync/CoWaiter.hpp>
 
 #include <bbt/framework/CoApp.hpp>
+#include <bbt/framework/HostRuntime.hpp>
 
+#include "../FixtureStdin.hpp"
 /**
  * 验收服务 + 验收闩（复用 getvalue 切片 codec）
  */
@@ -86,9 +86,6 @@ public:
     explicit CloseJournal(fw::detail::ConstructKey key, Options)
         : fw::CoComponent(key) {}
 
-    /**
-     * OnStop 完成计数：宿主线程在退出码交付后读它写 owner_closed。
-     */
     inline static std::atomic<int> s_stop_calls{0};
 
 protected:
@@ -98,7 +95,7 @@ private:
     friend class bbt::framework::detail::Registry;
 
 protected:
-    fw::result<void> OnStop() override {
+    bbt_co_async fw::result<void> OnStop(bbt::co::Deadline) override {
         const int n = s_stop_calls.fetch_add(1) + 1;
         if (n == 1)
             Journal(std::string("event=resource_close auth_state=") +
@@ -150,7 +147,7 @@ std::string Trim(const std::string& s) {
  *   CoUninstall 完成收口；全部完成 → 3（迟到完成），仍有未竟 → 4。
  * 在受管协程内调用（CoUninstall* 与 bbtco_sleep 都要求协程上下文）。
  */
-int SettleIncompleteStop(const std::shared_ptr<fw::CoApp>& app) {
+bbt_co_async int SettleIncompleteStop(const std::shared_ptr<fw::CoApp>& app) {
     if (app->State() == fw::AppState::Stopped &&
         app->PendingCleanup().empty())
         return 0;
@@ -162,7 +159,7 @@ int SettleIncompleteStop(const std::shared_ptr<fw::CoApp>& app) {
     while (!app->PendingCleanup().empty()) {
         if (std::chrono::steady_clock::now() >= settle_deadline)
             return 4;
-        bbtco_sleep(10);
+        bbt_co_await bbtco_sleep(10);
     }
     auto un_svc = bbt_co_await app->CoUninstallService<
         lifecycle::LifecycleGateService>(
@@ -185,13 +182,31 @@ int SettleIncompleteStop(const std::shared_ptr<fw::CoApp>& app) {
     return app->PendingCleanup().empty() ? 3 : 4;
 }
 
+bbt_co_async void WaitFlag(const std::shared_ptr<std::atomic_bool>& flag,
+                           const std::shared_ptr<bbt::co::sync::CoWaiter>& waiter) {
+    while (!flag->load(std::memory_order_acquire)) {
+        const auto status = bbt_co_await waiter->WaitWithCallback({}, [flag, waiter] {
+            if (flag->load(std::memory_order_acquire))
+                waiter->Notify();
+            return true;
+        });
+        if (status != bbt::co::WaitStatus::Completed)
+            break;
+    }
+}
+
 } // namespace
 
-int main(int argc, char* argv[]) {
+/**
+ * Protobuf 编解码与入站分发需要 512KB 协程栈与 4 个静态线程。
+ */
+void setup_runtime() {
+    g_bbt_coroutine_config->m_cfg_static_thread_num = 4;
+    g_bbt_coroutine_config->m_cfg_stack_size = 512 * 1024;
+}
+
+int bbtco_main(int argc, char* argv[]) {
     if (argc < 7 || std::strcmp(argv[1], "fixture") != 0)
-        /**
-         * EX_USAGE
-         */
         return 90;
     const std::string port_file = argv[2];
     const std::string meta_file = argv[3];
@@ -207,15 +222,6 @@ int main(int argc, char* argv[]) {
     }
     lifecycle::SetJournal(&Journal);
 
-    /**
-     * handler 内做 protobuf 编解码 + 入站分发，默认 12KB 协程栈不足；经
-     * coroutine 公开配置宏（须在调度器 Start 前设置；process-global）放大到
-     * 512KB 并给足静态线程（4），使并发挂起与入站接纳互不阻塞。本进程在
-     * g_scheduler->Start() 前设置（同 getvalue 切片口径）。
-     */
-    g_bbt_coroutine_config->m_cfg_static_thread_num = 4;
-    g_bbt_coroutine_config->m_cfg_stack_size = 512 * 1024;
-
     const std::uint16_t port = PickLoopbackPort();
     if (port == 0) {
         std::fprintf(stderr, "fixture: cannot pick a free loopback port\n");
@@ -227,135 +233,56 @@ int main(int argc, char* argv[]) {
     limits.max_objects = 64;
     limits.max_bindings = 64;
     limits.max_observers = 64;
-    limits.observer_queue_capacity = 64;
     auto options = fw::AppOptions{}
                        .SetAppLimits(limits)
                        .SetNetworkLimits(inf::NetworkLimits{
                            /*max_connections*/ 64, /*max_inflight*/ 64,
                            /*max_header_bytes*/ 16 * 1024,
-                           /**
-             * R4「字节上限」维度（功能检查非压测）
-             */
                            /*max_body_bytes*/ 4096,
                            /*incoming_timeout*/ std::chrono::milliseconds{30000}})
-                       /**
-         * 内核已分配动态端口，listen 到它；CoStart 后经 BoundEndpoint 回读。
-         */
                        .Listen("127.0.0.1:" + std::to_string(port))
-                       /**
-         * V2 会话身份必填。
-         */
                        .SetLocalIdentity("lifecycle-fixture")
                        .SetShutdownBudget(std::chrono::milliseconds{
                            step_budget > 0 ? step_budget : 1})
                        .SetLifecycleBudget(std::chrono::milliseconds{3000});
 
-    /**
-     * 装配结果跨协程/线程交接（与 getvalue/two_service 同口径）：endpoint 经
-     * promise 交给宿主线程写端口文件；App 指针发布后宿主线程只做
-     * RequestShutdown（幂等 noexcept）；退出码经 promise 回传（单次写入）。
-     */
-    std::promise<std::string> bound_ep;
-    std::promise<int> rc_slot;
-    std::shared_ptr<fw::CoApp> app_handle;
-    std::mutex app_mtx;
-
-    g_scheduler->Start();
-
-    bool submitted = false;
-    g_scheduler->RegistCoroutineTask(
-        [options = std::move(options), max_inflight, step_budget, &bound_ep,
-         &rc_slot, &app_handle, &app_mtx]() mutable {
-            auto app = fw::CoApp::Create(options, "lifecycle-fixture");
-            if (!app) {
-                std::fprintf(stderr, "fixture: CoApp::Create failed\n");
-                rc_slot.set_value(4);
-                return;
-            }
-            {
-                std::lock_guard<std::mutex> lk(app_mtx);
-                app_handle = app;
-            }
-            auto install_svc = bbt_co_await app->CoInstallService<
-                lifecycle::LifecycleGateService>(
-                fw::ServiceOptions{}
-                    .SetExecution(fw::ExecutionPolicy::Concurrent)
-                    .SetMaxInflight(max_inflight));
-            if (!install_svc) {
-                std::fprintf(stderr,
-                             "fixture: CoInstallService failed: %s\n",
-                             install_svc.error().message.c_str());
-                rc_slot.set_value(2);
-                return;
-            }
-            /**
-             * 关闭序列观测组件：App scope，不被服务绑定，只在 CoStop 收口
-             * 相位（或在 StopIncomplete 后的逐对象收口）同步 OnStop 一次。
-             */
-            auto install_comp = bbt_co_await app->CoInstallComponent<
-                CloseJournal>("close-journal", CloseJournal::Options{});
-            if (!install_comp) {
-                std::fprintf(stderr,
-                             "fixture: CoInstallComponent failed: %s\n",
-                             install_comp.error().message.c_str());
-                rc_slot.set_value(2);
-                return;
-            }
-            auto started = bbt_co_await app->CoStart(
-                fw::LifecycleOptions{}.SetDeadline(
-                    std::chrono::steady_clock::now() +
-                    std::chrono::seconds{5}));
-            if (!started) {
-                std::fprintf(stderr, "fixture: CoStart failed: %s\n",
-                             started.error().message.c_str());
-                rc_slot.set_value(2);
-                return;
-            }
-            bound_ep.set_value(app->BoundEndpoint());
-            const auto waited = bbt_co_await app->CoWaitShutdownRequest();
-            (void)waited;
-            /**
-             * 关闭相位：step_budget 即 CoStop 的有限期限（旧
-             * shutdown_step_budget 的对应物）。期限耗尽时 CoStop 如实置
-             * StopIncomplete 保留 owner，由 SettleIncompleteStop 等在途
-             * handler 终态后逐对象收口，不削弱关闭/排空断言。
-             */
-            auto stopped = bbt_co_await app->CoStop(
-                fw::LifecycleOptions{}.SetDeadline(
-                    std::chrono::steady_clock::now() +
-                    std::chrono::milliseconds{step_budget}));
-            rc_slot.set_value(SettleIncompleteStop(app));
-        },
-        submitted);
-    if (!submitted) {
-        std::fprintf(stderr, "fixture: coroutine task rejected\n");
+    auto app = fw::CoApp::Create(std::move(options), "lifecycle-fixture");
+    if (!app) {
+        std::fprintf(stderr, "fixture: CoApp::Create failed\n");
         return 4;
     }
-
-    /**
-     * 轮询绑定地址（动态端口；CoStart 完成后由协程侧发布）。
-     */
-    auto bound_fut = bound_ep.get_future();
-    if (bound_fut.wait_for(std::chrono::seconds{10}) !=
-        std::future_status::ready) {
-        {
-            std::lock_guard<std::mutex> lk(app_mtx);
-            if (app_handle)
-                app_handle->RequestShutdown();
-        }
-        std::fprintf(stderr, "fixture: bind timeout\n");
-        return 5;
+    auto install_svc = bbt_co_await app->CoInstallService<
+        lifecycle::LifecycleGateService>(
+        fw::ServiceOptions{}
+            .SetExecution(fw::ExecutionPolicy::Concurrent)
+            .SetMaxInflight(max_inflight));
+    if (!install_svc) {
+        std::fprintf(stderr, "fixture: CoInstallService failed: %s\n",
+                     install_svc.error().message.c_str());
+        return 2;
     }
-    const std::string bound = bound_fut.get();
+    auto install_comp = bbt_co_await app->CoInstallComponent<CloseJournal>(
+        "close-journal", CloseJournal::Options{});
+    if (!install_comp) {
+        std::fprintf(stderr, "fixture: CoInstallComponent failed: %s\n",
+                     install_comp.error().message.c_str());
+        return 2;
+    }
+    auto started = bbt_co_await app->CoStart(
+        fw::LifecycleOptions{}.SetDeadline(
+            std::chrono::steady_clock::now() + std::chrono::seconds{5}));
+    if (!started) {
+        std::fprintf(stderr, "fixture: CoStart failed: %s\n",
+                     started.error().message.c_str());
+        return 2;
+    }
+    const std::string bound = app->BoundEndpoint();
     if (bound != endpoint) {
-        {
-            std::lock_guard<std::mutex> lk(app_mtx);
-            if (app_handle)
-                app_handle->RequestShutdown();
-        }
         std::fprintf(stderr,
                      "fixture: bind mismatch: picked=%s bound='%s'\n",
                      endpoint.c_str(), bound.c_str());
+        (void)bbt_co_await app->CoStop(fw::LifecycleOptions{}.SetDeadline(
+            std::chrono::steady_clock::now() + std::chrono::seconds{3}));
         return 5;
     }
 
@@ -387,77 +314,92 @@ int main(int argc, char* argv[]) {
     std::fprintf(stderr, "lifecycle fixture up endpoint=%s max_inflight=%zu\n",
                  endpoint.c_str(), max_inflight);
 
-    /**
-     * 关闭相位观测线程：轮询 AppState 并在**变化时**记录（观察即成事件，
-     * 驱动器据 journal 事件推进，不靠固定 sleep 猜时序）。退出码交付后
-     * （run_done）且状态已达终态即退出。state 取值 = AppState 枚举序：
-     * 4=Stopping、5=StopIncomplete、6=Stopped。
-     */
-    std::atomic<bool> run_done{false};
-    std::thread observer([&] {
+    auto run_done = std::make_shared<std::atomic_bool>(false);
+    auto observer_done = std::make_shared<std::atomic_bool>(false);
+    auto observer_waiter = bbt::co::sync::CoWaiter::Create();
+    bbtco [app, run_done, observer_done, observer_waiter]() {
         int last = -1;
         while (true) {
-            const int now = static_cast<int>(app_handle->State());
+            const int now = static_cast<int>(app->State());
             if (now != last) {
                 last = now;
                 Journal("event=shutdown_state state=" + std::to_string(now) +
                         " pending=" +
-                        std::to_string(app_handle->PendingCleanup().size()) +
+                        std::to_string(app->PendingCleanup().size()) +
                         " auth_state=" + kAuthState);
             }
-            if (run_done.load(std::memory_order_acquire) &&
+            if (run_done->load(std::memory_order_acquire) &&
                 (now == static_cast<int>(fw::AppState::Stopped) ||
                  now == static_cast<int>(fw::AppState::StopIncomplete)))
                 break;
-            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+            bbt_co_await bbtco_sleep(10);
         }
-    });
+        observer_done->store(true, std::memory_order_release);
+        observer_waiter->Notify();
+    };
 
-    /**
-     * 验收控制面：stdin 逐行命令（见文件头）。
-     */
-    std::string line;
-    while (std::getline(std::cin, line)) {
-        const std::string cmd = Trim(line);
-        if (cmd == "quit") {
-            break;
-        } else if (cmd == "shutdown") {
-            Journal(std::string("event=shutdown_requested auth_state=") +
-                    kAuthState);
-            std::lock_guard<std::mutex> lk(app_mtx);
-            if (app_handle)
-                app_handle->RequestShutdown();
-        } else if (cmd == "open") {
-            Journal(std::string("event=gate_opened auth_state=") + kAuthState);
-            lifecycle::Gate().Open();
+    auto stdin_done = std::make_shared<std::atomic_bool>(false);
+    auto stdin_waiter = bbt::co::sync::CoWaiter::Create();
+    bbtco [app, stdin_done, stdin_waiter]() {
+        std::string buf;
+        char chunk[128];
+        bool quit = false;
+        while (!quit) {
+            const ssize_t n = bbt_co_await framework_example::CoReadFixtureStdin(chunk, sizeof(chunk));
+            if (n <= 0)
+                break;
+            buf.append(chunk, static_cast<std::size_t>(n));
+            for (std::size_t pos = buf.find('\n'); pos != std::string::npos; pos = buf.find('\n')) {
+                const std::string cmd = Trim(buf.substr(0, pos));
+                buf.erase(0, pos + 1);
+                if (cmd == "quit") {
+                    quit = true;
+                    break;
+                } else if (cmd == "shutdown") {
+                    Journal(std::string("event=shutdown_requested auth_state=") + kAuthState);
+                    app->RequestShutdown();
+                } else if (cmd == "open") {
+                    Journal(std::string("event=gate_opened auth_state=") + kAuthState);
+                    lifecycle::Gate().Open();
+                }
+            }
         }
-        /**
-         * 未知命令忽略（不改变状态）。
-         */
-    }
-    /**
-     * quit/EOF 收尾：RequestShutdown 幂等；若已先收到 shutdown 命令则无效果。
-     */
-    {
-        std::lock_guard<std::mutex> lk(app_mtx);
-        if (app_handle)
-            app_handle->RequestShutdown();
-    }
+        if (!quit && !buf.empty()) {
+            const std::string cmd = Trim(buf);
+            if (cmd == "shutdown") {
+                Journal(std::string("event=shutdown_requested auth_state=") + kAuthState);
+                app->RequestShutdown();
+            } else if (cmd == "open") {
+                Journal(std::string("event=gate_opened auth_state=") + kAuthState);
+                lifecycle::Gate().Open();
+            }
+        }
+        app->RequestShutdown();
+        stdin_done->store(true, std::memory_order_release);
+        stdin_waiter->Notify();
+    };
 
-    const int rc = rc_slot.get_future().get();
-    run_done.store(true, std::memory_order_release);
-    if (observer.joinable())
-        observer.join();
+    const auto waited = bbt_co_await app->CoWaitShutdownRequest();
+    (void)waited;
+    (void)bbt_co_await app->CoStop(fw::LifecycleOptions{}.SetDeadline(
+        std::chrono::steady_clock::now() + std::chrono::milliseconds{step_budget}));
+    const int rc = bbt_co_await SettleIncompleteStop(app);
 
-    const int state = static_cast<int>(app_handle->State());
+    bbt_co_await WaitFlag(stdin_done, stdin_waiter);
+    run_done->store(true, std::memory_order_release);
+    bbt_co_await WaitFlag(observer_done, observer_waiter);
+
+    const int state = static_cast<int>(app->State());
     Journal(std::string("event=shutdown rc=") + std::to_string(rc) +
             " state=" + std::to_string(state) + " owner_closed=" +
             (CloseJournal::s_stop_calls.load() > 0 ? "1" : "0") + " pending=" +
-            std::to_string(app_handle->PendingCleanup().size()) + " failures=" +
-            std::to_string(app_handle->LifecycleFailures().size()) +
+            std::to_string(app->PendingCleanup().size()) + " failures=" +
+            std::to_string(app->LifecycleFailures().size()) +
             " auth_state=" + kAuthState);
     std::fprintf(stderr,
                  "lifecycle fixture rc=%d state=%d owner_closed=%d\n", rc,
                  state, CloseJournal::s_stop_calls.load() > 0 ? 1 : 0);
     return rc;
 }
+
+BBT_FRAMEWORK_MAIN_WITH_SETUP_AND_ARGS()

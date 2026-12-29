@@ -4,7 +4,7 @@
 
 #include <mutex>
 
-#include <bbt/framework/Actor.hpp>
+#include <bbt/framework/CoApp.hpp>
 #include <bbt/framework/Component.hpp>
 #include <bbt/framework/CoService.hpp>
 #include <bbt/framework/internal/Registry.hpp>
@@ -12,13 +12,12 @@
 
 namespace bbt::framework {
 
-ObjectInfo detail::ObjectBase::_ObjectInfo() const {
+ObjectInfo ObjectBase::_ObjectInfo() const {
     auto r = m_handle.Info();
     if (r)
         return r.value();
-    /**
-     * 对象已销毁/失效：返回带原 id/generation 的最小快照。
-     */
+
+    /* 对象已销毁或失效，保留原 id 和 generation。 */
     ObjectInfo info;
     info.id = m_handle.Id();
     info.generation = m_handle.Generation();
@@ -27,7 +26,7 @@ ObjectInfo detail::ObjectBase::_ObjectInfo() const {
     return info;
 }
 
-result<void> detail::ObjectBase::_CheckGetComponentContext() {
+result<void> ObjectBase::_CheckGetComponentContext() {
     if (!bbt::co::IsInCoroutineContext())
         return result<void>::err(MakeError(
             ErrorCode::InvalidContext, "GetComponent requires coroutine context"));
@@ -35,16 +34,16 @@ result<void> detail::ObjectBase::_CheckGetComponentContext() {
 }
 
 result<detail::ComponentBindingSnapshot>
-detail::ObjectBase::_GetComponentLookup(const std::type_info& type,
-                                        std::string_view name) const {
+ObjectBase::_GetComponentLookup(const std::type_info& type,
+                                std::string_view name) const {
     if (auto registry = m_handle.m_reg.lock()) {
         std::lock_guard<std::mutex> lk(registry->Mutex());
-        auto [component, binding] = registry->FindBindingLocked(m_handle.Id(), type, name);
+        auto [component, binding] = registry->FindBindingLocked(m_handle.Id(), &type, name);
         if (component)
-            return result<ComponentBindingSnapshot>::ok(
+            return result<detail::ComponentBindingSnapshot>::ok(
                 registry->SnapshotBindingLocked(*component, binding->generation));
     }
-    return result<ComponentBindingSnapshot>::err(MakeError(
+    return result<detail::ComponentBindingSnapshot>::err(MakeError(
         ErrorCode::NotFound,
         "GetComponent: component '" + std::string(name) + "' is not bound"));
 }
@@ -53,24 +52,18 @@ ObjectInfo CoComponent::Info() const {
     return _ObjectInfo();
 }
 
+bbt_co_async result<std::shared_ptr<bbt::infra::net::ISource>> CoComponent::BorrowNetworkSource() const {
+    using Source = result<std::shared_ptr<bbt::infra::net::ISource>>;
+    if (!bbt::co::IsInCoroutineContext())
+        return Source::err(MakeError(ErrorCode::InvalidContext, "network source requires a coroutine"));
+    auto app = _LockApp();
+    if (!app)
+        return Source::err(MakeError(ErrorCode::Closed, "network owner is closed"));
+    return bbt_co_await app->_BorrowNetworkSourceForComponent(_ObjectHandle());
+}
+
 ObjectInfo CoServiceBase::Info() const {
     return _ObjectInfo();
 }
 
-ActorInfo CoActor::Info() const {
-    ActorInfo out;
-    auto r = _ObjectHandle().Info();
-    if (r) {
-        static_cast<ObjectInfo&>(out) = r.value();
-    } else {
-        out.id = _ObjectHandle().Id();
-        out.generation = _ObjectHandle().Generation();
-        out.state = ObjectState::Invalidated;
-        out.observed_at = std::chrono::system_clock::now();
-    }
-    out.actor_id = m_actor_id;
-    out.mailbox = m_mailbox;
-    return out;
 }
-
-} // namespace bbt::framework

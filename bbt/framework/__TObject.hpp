@@ -4,8 +4,8 @@ namespace bbt::framework {
 
 namespace detail {
 template <class C>
-result<ComponentBorrow<C>> MakeComponentBorrow(std::shared_ptr<void> lease,
-                                               C* obj) {
+bbt_co_domain_only result<ComponentBorrow<C>> MakeComponentBorrow(
+    std::shared_ptr<CoLeaseBase> lease, C* obj) {
     if (!lease || obj == nullptr)
         return result<ComponentBorrow<C>>::err(MakeError(
             ErrorCode::InternalError, "MakeComponentBorrow: null lease/obj"));
@@ -16,20 +16,23 @@ template <class C>
 ComponentHandle<C> MakeComponentHandle(ComponentBindingSnapshot binding) {
     return ComponentHandle<C>(std::move(binding));
 }
-} // namespace detail
-
-template <class C>
-ComponentBorrow<C>::~ComponentBorrow() noexcept {
-    _Release();
 }
 
 template <class C>
-C& ComponentBorrow<C>::Get() const noexcept {
+ComponentBorrow<C>::~ComponentBorrow() noexcept {
+    Release();
+}
+
+template <class C>
+C& ComponentBorrow<C>::Get() const {
+    bbt::co::RequireCoroutineContext();
+    if (!Valid())
+        throw std::logic_error("component borrow is no longer valid");
     return *m_obj;
 }
 
 template <class C>
-ComponentBorrow<C>::ComponentBorrow(std::shared_ptr<void> binding_lease, C* obj)
+ComponentBorrow<C>::ComponentBorrow(std::shared_ptr<detail::CoLeaseBase> binding_lease, C* obj)
     : m_binding(std::move(binding_lease)), m_obj(obj) {}
 
 template <class C>
@@ -49,6 +52,8 @@ bool ComponentHandle<C>::IsBound() const noexcept {
 
 template <class C>
 std::shared_ptr<C> ComponentHandle<C>::lock() const noexcept {
+    if (!bbt::co::IsInCoroutineContext())
+        return nullptr;
     return std::static_pointer_cast<C>(m_instance.lock());
 }
 
@@ -67,7 +72,7 @@ ComponentBorrow<C>::ComponentBorrow(ComponentBorrow&& o) noexcept
 template <class C>
 ComponentBorrow<C>& ComponentBorrow<C>::operator=(ComponentBorrow&& o) noexcept {
     if (this != &o) {
-        _Release();
+        Release();
         m_binding = std::move(o.m_binding);
         m_obj = o.m_obj;
         o.m_obj = nullptr;
@@ -76,9 +81,9 @@ ComponentBorrow<C>& ComponentBorrow<C>::operator=(ComponentBorrow&& o) noexcept 
 }
 
 template <class C>
-void ComponentBorrow<C>::_Release() noexcept {
-    m_binding.reset();
+void ComponentBorrow<C>::Release() noexcept {
     m_obj = nullptr;
+    m_binding.reset();
 }
 
 template <class C>
@@ -95,16 +100,14 @@ result<ComponentBorrow<C>> ComponentHandle<C>::Borrow() const {
 
 template <class C>
 ServiceOptions& ServiceOptions::BindComponent(std::string name) {
-    m_component_bindings.push_back(
-        detail::ComponentBindingDecl{&typeid(C), std::move(name)});
-    return *this;
+    return BindComponent<C>(name, name);
 }
 
 template <class C>
-ActorOptions& ActorOptions::BindComponent(std::string name) {
+ServiceOptions& ServiceOptions::BindComponent(std::string role, std::string target_name) {
     m_component_bindings.push_back(
-        detail::ComponentBindingDecl{&typeid(C), std::move(name)});
+        detail::ComponentBindingDecl{&typeid(C), std::move(target_name), std::move(role)});
     return *this;
 }
 
-} // namespace bbt::framework
+}

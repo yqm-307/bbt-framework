@@ -5,7 +5,7 @@
   rpc_policy_run.py --bin <rpc_policy> --results <json>
 
 每场景独立 spawn 一个 fixture 子进程（一 CoApp 一策略），经唯一 V2 codec
-（tests/rpc_v2_wire.py）真实 Call 打 caller 服务，读 fixture journal 断言：
+（tests/rpc_wire.py）真实 Call 打 caller 服务，读 fixture journal 断言：
 
   1. allow     —— 策略放行：调用成功、Preflight 恰一次、callee handler 恰一次；
   2. reject    —— 策略拒绝（Cancelled）：调用报错、Preflight 一次、callee 零 hit
@@ -26,7 +26,7 @@ ECONNREFUSED，与框架是否关闭 listener 无关，那种断言恒真、不�
 （result=error）判失败。该探针只证明「存活期 listener 已关」，不证明关闭期零额外
 I/O。
 
-会话/分帧/握手/错误信封复用 tests/rpc_v2_wire.py；业务 payload 复用
+会话/分帧/握手/错误信封复用 tests/rpc_wire.py；业务 payload 复用
 examples/getvalue/getvalue_client.py。所有结构化结果标注
 auth_state=unauthenticated_loopback。
 """
@@ -47,7 +47,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(HERE, "..", "getvalue"))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "tests"))
 try:
-    import rpc_v2_wire as v2
+    import rpc_wire as v2
     import getvalue_client as gvc
 except Exception as exc:  # noqa: BLE001
     print(f"driver: cannot import V2/business codec: {exc}", file=sys.stderr)

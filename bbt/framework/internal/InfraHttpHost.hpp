@@ -1,12 +1,11 @@
 #pragma once
 
 /**
- * @brief 原生网络控制面。HTTP 和 RPC 协议对象只存在于受管 owner 的栈上。
- * 宿主先关闭业务门，再以值通知 owner；只有 owner 确认释放后才关闭 Engine。
+ * @brief 协议宿主：装配共享传输，HTTP 和 RPC 协议对象只留在受管 owner 上。
+ * Close 只关业务门和协议；共享 Engine 由运行它的原生宿主管理。
  */
 #include <chrono>
 #include <cstddef>
-#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -27,6 +26,7 @@
 #include <bbt/infra/rpc/Request.hpp>
 #include <bbt/infra/rpc/Response.hpp>
 #include <bbt/framework/internal/NetworkHost.hpp>
+#include <bbt/framework/internal/HostGate.hpp>
 
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
 #include <bbt/framework/internal/DiagHooks.hpp>
@@ -44,7 +44,9 @@ class InfraHttpHost final : public INetworkHost {
 
 public:
     InfraHttpHost(bbt::infra::NetworkLimits limits, bbt::infra::ListenAddress listen,
-                  std::string local_identity);
+                  std::string local_identity, detail::HostGate::OnRunFailure on_failure = {},
+                  std::shared_ptr<bbt::infra::net::Engine> engine = {},
+                  std::shared_ptr<detail::HostGate> host_gate = {});
     ~InfraHttpHost() noexcept override;
     void InstallHandler(bbt::infra::http::ServerHandler handler);
 
@@ -91,31 +93,31 @@ public:
         std::string_view target, const bbt::infra::rpc::Request& request, const bbt::infra::CallOptions& options);
     bbt_co_async result<void> RpcSend(
         std::string_view target, const bbt::infra::rpc::Request& request, const bbt::infra::rpc::SendOptions& options);
+
+    /**
+     * @brief 幂等装配拨号源；无监听地址时不装配入站角色。Start 才发布并等待共享 Engine。
+     */
     result<void> Create() override;
-    result<void> Start() override;
+    bbt_co_async result<void> Start(bbt::co::Deadline deadline) override;
     void StopAccepting() noexcept override;
-    result<void> WaitHandlersDone(bbt::co::Deadline deadline) override;
+    bbt_co_async result<void> WaitHandlersDone(bbt::co::Deadline deadline) override;
     bool IsCurrentHandler() const override;
 
     /**
      * 只封口并发布首因，不等待业务完成或回收 Engine。
      */
-    void Close() noexcept override;
     void Close(bbt::infra::Error reason) noexcept override;
-    result<void> FinalizeNative(bbt::co::Deadline deadline) override;
+    bbt_co_async result<void> CoWaitOwnersReleased(bbt::co::Deadline deadline) override;
     std::optional<bbt::infra::Error> CloseReason() const noexcept override;
     std::optional<bbt::infra::ListenAddress> bound_address() const;
     std::string bound_endpoint() const;
-    std::shared_ptr<bbt::infra::net::Engine> egress_engine() const;
-    std::shared_ptr<bbt::infra::net::TcpClient> dialer() const;
+    std::shared_ptr<bbt::infra::net::Engine> SharedEngine() const;
+    std::shared_ptr<bbt::infra::net::TcpClient> Dialer() const;
     const bbt::infra::NetworkLimits& network_limits() const noexcept { return m_limits; }
-    std::optional<bbt::infra::Error> close_error() const;
     bool http_owner_released() const;
 
 private:
-    struct NativeEngineHolder;
     struct RpcEgressSlot;
-    class NativeEngineReaper;
 
     struct QueuedRpc {
         bbt::infra::rpc::AdmissionItem item;
@@ -132,7 +134,9 @@ private:
 
         /* 只串行同步派发与 Actor 入队；业务进入可挂起阶段前解锁。 */
         std::mutex dispatch_mtx;
-        std::condition_variable cv;
+
+        /* CoApp 串行化生命周期转换；waiter 仅需单等待槽位。 */
+        bbt::co::sync::CoWaiter drain_waiter;
         std::size_t inflight{0};
         bool open{true};
 
@@ -166,7 +170,9 @@ private:
         bool rpc_client_ready{false};
         bool rpc_server_ready{false};
     };
-    result<void> _StartNative();
+    bbt_co_async result<void> _Start(bbt::co::Deadline deadline);
+    bbt_co_async result<void> _WaitFor(bbt::co::Deadline deadline, const std::function<bool()>& ready,
+                                       const char* timeout_message);
     static void _SubmitHttpOwner(std::shared_ptr<HandlerState> state,
                                  std::shared_ptr<bbt::infra::net::TcpServer> acceptor,
                                  bbt::infra::NetworkLimits limits);
@@ -196,8 +202,16 @@ private:
     const bbt::infra::ListenAddress m_listen;
     const std::string m_local_identity;
     const std::shared_ptr<HandlerState> m_state;
-    const std::shared_ptr<NativeEngineHolder> m_native;
-    mutable std::mutex m_mtx;
+    const detail::HostGate::OnRunFailure m_on_run_failure;
+    const bool m_borrows_engine;
+    const std::shared_ptr<detail::HostGate> m_host_gate;
+    std::shared_ptr<bbt::infra::net::Engine> m_engine;
+    std::shared_ptr<bbt::infra::net::TcpServer> m_acceptor;
+    std::shared_ptr<bbt::infra::net::TcpClient> m_dialer;
+    bbt::infra::net::EngineConfig m_config;
+    std::optional<bbt::infra::rpc::ClientOptions> m_rpc_client_options;
+    std::optional<bbt::infra::rpc::ServerOptions> m_rpc_server_options;
+    bool m_started{false};
     bool m_bound_ready{false};
     bbt::infra::ListenAddress m_bound{};
 };

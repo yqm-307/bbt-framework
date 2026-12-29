@@ -15,16 +15,13 @@ namespace bbt::framework {
  */
 
 result<void> ServiceOptions::Validate() const {
-    if (m_max_inflight == 0)
-        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                           "ServiceOptions: max_inflight must be a finite positive value"));
     if (m_execution == ExecutionPolicy::SerialByKey) {
         if (m_max_serial_keys == 0)
             return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                               "ServiceOptions: ActorSerial requires max_serial_keys > 0"));
+                                               "ServiceOptions: SerialByKey requires max_serial_keys > 0"));
         if (m_serial_queue_capacity == 0)
             return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                               "ServiceOptions: ActorSerial requires serial_queue_capacity > 0"));
+                                               "ServiceOptions: SerialByKey requires serial_queue_capacity > 0"));
     } else {
         if (m_max_serial_keys != 0 || m_serial_queue_capacity != 0)
             return result<void>::err(MakeError(ErrorCode::InvalidArgument,
@@ -33,7 +30,7 @@ result<void> ServiceOptions::Validate() const {
     if (m_ordered_ingress.enabled) {
         if (m_execution != ExecutionPolicy::SerialByKey)
             return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                               "ServiceOptions: ordered_ingress only allowed with ActorSerial"));
+                                               "ServiceOptions: ordered_ingress only allowed with SerialByKey"));
         if (m_ordered_ingress.max_ordered_streams == 0 ||
             m_ordered_ingress.max_cached_results == 0 ||
             m_ordered_ingress.max_cached_result_bytes == 0)
@@ -45,19 +42,6 @@ result<void> ServiceOptions::Validate() const {
         return result<void>::err(MakeError(ErrorCode::InvalidArgument,
                                            "ServiceOptions: disabled ordered_ingress requires all three limits to be 0"));
     }
-    return result<void>::ok();
-}
-
-result<void> ActorOptions::Validate() const {
-    if (m_max_actors == 0)
-        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                           "ActorOptions: max_actors must be a finite positive value"));
-    if (m_mailbox_capacity == 0)
-        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                           "ActorOptions: mailbox_capacity must be a finite positive value"));
-    if (m_aggregate_queue_capacity == 0)
-        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                           "ActorOptions: aggregate_queue_capacity must be a finite positive value"));
     return result<void>::ok();
 }
 
@@ -80,14 +64,6 @@ result<ObjectInfo> ObjectHandle::Info() const {
     return reg->Info(*this);
 }
 
-result<MailBox> ObjectHandle::GetMailBox() const {
-    auto reg = m_reg.lock();
-    if (!reg)
-        return result<MailBox>::err(MakeError(ErrorCode::Closed,
-                                              "ObjectHandle: registry closed"));
-    return reg->MailBoxOf(*this);
-}
-
 /**
  * ---- ObserverToken ----
  */
@@ -95,11 +71,18 @@ result<MailBox> ObjectHandle::GetMailBox() const {
 void ObserverToken::Revoke() noexcept {
     if (m_id == 0)
         return;
-    auto reg = m_reg.lock();
-    const std::uint64_t id = m_id;
-    m_id = 0;
-    if (reg)
-        reg->RevokeObserver(id);
+    if (auto reg = m_reg.lock())
+        reg->RevokeObserver(m_id);
+}
+
+bbt_co_async result<void> ObserverToken::CoRevoke(bbt::co::Deadline deadline) {
+    if (!bbt::co::IsInCoroutineContext())
+        return result<void>::err(MakeError(ErrorCode::InvalidContext, "observer revoke requires coroutine context"));
+    if (m_id != 0) {
+        if (auto reg = m_reg.lock())
+            return bbt_co_await reg->CoRevokeObserver(m_id, deadline);
+    }
+    return result<void>::ok();
 }
 
 bool ObserverToken::IsActive() const noexcept {
@@ -131,19 +114,10 @@ bool ObserverToken::IsActive() const noexcept {
  */
 
 result<void> AppObjectAddress::Validate() const {
-    switch (m_kind) {
-    case Kind::Service:
-        if (m_type.empty())
-            return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                               "AppObjectAddress: service name empty"));
-        break;
-    case Kind::Actor:
-        if (m_type.empty() || m_key.empty())
-            return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                               "AppObjectAddress: actor type/key empty"));
-        break;
-    }
+    if (m_service_name.empty())
+        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
+                                           "AppObjectAddress: service name empty"));
     return result<void>::ok();
 }
 
-} // namespace bbt::framework
+}

@@ -46,7 +46,7 @@ public:
      * 存储模式启动探针：orders 组件已绑定后读一次空文档，Mongo 不可达即
      * 启动失败（fail-closed，不带着坏后端进入 ready）。
      */
-    bbt::framework::result<void> OnStart() override;
+    bbt_co_async bbt::framework::result<void> OnStart() override;
 #else
     : public CoService<> {
 public:

@@ -167,7 +167,7 @@ fw::CoRpcResp KvSvc::Get(fw::CoRpcReq req) {
     inf::CallOptions o;
     o.deadline = deadline_r.value();
     const std::string key = "kv:" + id.value();
-    auto c = bbt_co_await cache_r.value().Get().Get(key, o);
+    auto c = bbt_co_await cache_r.value().Get().WithClient([&](auto& client) { return bbt_co_await client.Get(key, o); });
     if (!c)
         return fw::CoRpcResp::Error(c.error());
     if (c.value().has_value())
@@ -176,7 +176,10 @@ fw::CoRpcResp KvSvc::Get(fw::CoRpcReq req) {
          */
         return _Reply(0, c.value().value());
     s_mongo_reads.fetch_add(1, std::memory_order_acq_rel);
-    auto f = bbt_co_await docs_r.value().Get().FindOne(DocId(id.value()), o);
+    auto coll = docs_r.value().Get().DefaultCollection();
+    if (!coll)
+        return fw::CoRpcResp::Error(coll.error());
+    auto f = bbt_co_await coll.value()->FindOne(DocId(id.value()), o);
     if (!f)
         return fw::CoRpcResp::Error(f.error());
     if (!f.value().has_value())
@@ -191,7 +194,7 @@ fw::CoRpcResp KvSvc::Get(fw::CoRpcReq req) {
     /**
      * 写回 cache
      */
-    auto w = bbt_co_await cache_r.value().Get().Set(key, *v, o);
+    auto w = bbt_co_await cache_r.value().Get().WithClient([&](auto& client) { return bbt_co_await client.Set(key, *v, o); });
     if (!w)
         return fw::CoRpcResp::Error(w.error());
     return _Reply(0, *v);
@@ -210,12 +213,17 @@ fw::CoRpcResp KvSvc::Insert(fw::CoRpcReq req) {
     inf::CallOptions o;
     o.deadline = deadline_r.value();
     const auto& [id, v] = args.value();
-    auto r = bbt_co_await docs_r.value().Get().InsertOne(DocIdV(id, v), o);
+    auto coll = docs_r.value().Get().DefaultCollection();
+    if (!coll)
+        return fw::CoRpcResp::Error(coll.error());
+    auto r = bbt_co_await coll.value()->InsertOne(DocIdV(id, v), o);
     /**
      * 原样传播
      */
     if (!r)
         return fw::CoRpcResp::Error(r.error());
+    if (!r.value().acknowledged)
+        return fw::CoRpcResp::Error(fw::MakeError(fw::ErrorCode::OutcomeUnknown, "kv: mongo insert unacknowledged"));
     return _Reply(0, v);
 }
 
@@ -239,7 +247,10 @@ fw::CoRpcResp KvSvc::Update(fw::CoRpcReq req) {
     o.deadline = deadline_r.value();
     const auto& [id, v] = args.value();
     const std::string key = "kv:" + id;
-    auto u = bbt_co_await docs_r.value().Get().UpdateOne(DocId(id), DocSetV(v), o);
+    auto coll = docs_r.value().Get().DefaultCollection();
+    if (!coll)
+        return fw::CoRpcResp::Error(coll.error());
+    auto u = bbt_co_await coll.value()->UpdateOne(DocId(id), DocSetV(v), o);
     if (!u)
         return fw::CoRpcResp::Error(u.error());
     if (!u.value().acknowledged || !u.value().matched_count.has_value())
@@ -247,13 +258,13 @@ fw::CoRpcResp KvSvc::Update(fw::CoRpcReq req) {
     /**
      * 失效
      */
-    auto d = bbt_co_await cache_r.value().Get().Delete({key}, o);
+    auto d = bbt_co_await cache_r.value().Get().WithClient([&](auto& client) { return bbt_co_await client.Delete({key}, o); });
     if (!d)
         return fw::CoRpcResp::Error(d.error());
     /**
      * 刷新
      */
-    auto w = bbt_co_await cache_r.value().Get().Set(key, v, o);
+    auto w = bbt_co_await cache_r.value().Get().WithClient([&](auto& client) { return bbt_co_await client.Set(key, v, o); });
     if (!w)
         return fw::CoRpcResp::Error(w.error());
     return _Reply(static_cast<std::int32_t>(*u.value().matched_count), v);
@@ -271,7 +282,7 @@ fw::CoRpcResp KvSvc::Exists(fw::CoRpcReq req) {
         return _Missing("cache");
     inf::CallOptions o;
     o.deadline = deadline_r.value();
-    auto e = bbt_co_await cache_r.value().Get().Exists("kv:" + id.value(), o);
+    auto e = bbt_co_await cache_r.value().Get().WithClient([&](auto& client) { return bbt_co_await client.Exists("kv:" + id.value(), o); });
     if (!e)
         return fw::CoRpcResp::Error(e.error());
     return _Reply(e.value() ? 1 : 0, "");
@@ -292,7 +303,7 @@ fw::CoRpcResp KvSvc::Ping(fw::CoRpcReq req) {
         return _Missing("cache");
     inf::CallOptions o;
     o.deadline = deadline_r.value();
-    auto r = bbt_co_await cache_r.value().Get().Ping(o);
+    auto r = bbt_co_await cache_r.value().Get().WithClient([&](auto& client) { return bbt_co_await client.Ping(o); });
     if (!r)
         return fw::CoRpcResp::Error(r.error());
     return _Reply(0, "PONG");
@@ -348,7 +359,7 @@ fw::CoRpcResp KvSvc::ExpiredSet(fw::CoRpcReq req) {
     /**
      * 期望 TimedOut（无 I/O）
      */
-    auto s = bbt_co_await cache_r.value().Get().Set("kv:" + id, v, o);
+    auto s = bbt_co_await cache_r.value().Get().WithClient([&](auto& client) { return bbt_co_await client.Set("kv:" + id, v, o); });
     if (!s)
         return fw::CoRpcResp::Error(s.error());
     return _Reply(0, "SET");
@@ -383,13 +394,13 @@ fw::CoRpcResp KvSvc::Hold(fw::CoRpcReq req) {
     inf::CallOptions o;
     o.deadline = deadline_r.value();
     const std::string key = "kv:" + id.value();
-    auto s = bbt_co_await cache_r.value().Get().Set(key, "held", o);
+    auto s = bbt_co_await cache_r.value().Get().WithClient([&](auto& client) { return bbt_co_await client.Set(key, "held", o); });
     if (!s) {
         if (s_hold_op_report)
             s_hold_op_report(false);
         return fw::CoRpcResp::Error(s.error());
     }
-    auto g = bbt_co_await cache_r.value().Get().Get(key, o);
+    auto g = bbt_co_await cache_r.value().Get().WithClient([&](auto& client) { return bbt_co_await client.Get(key, o); });
     if (!g) {
         if (s_hold_op_report)
             s_hold_op_report(false);
@@ -402,12 +413,22 @@ fw::CoRpcResp KvSvc::Hold(fw::CoRpcReq req) {
             fw::ErrorCode::ProtocolError,
             "kv: hold readback mismatch during shutdown"));
     }
-    auto ins = bbt_co_await docs_r.value().Get().InsertOne(
-        DocIdV("c3-held-" + id.value(), "held"), o);
+    auto coll = docs_r.value().Get().DefaultCollection();
+    if (!coll) {
+        if (s_hold_op_report)
+            s_hold_op_report(false);
+        return fw::CoRpcResp::Error(coll.error());
+    }
+    auto ins = bbt_co_await coll.value()->InsertOne(DocIdV("c3-held-" + id.value(), "held"), o);
     if (!ins) {
         if (s_hold_op_report)
             s_hold_op_report(false);
         return fw::CoRpcResp::Error(ins.error());
+    }
+    if (!ins.value().acknowledged) {
+        if (s_hold_op_report)
+            s_hold_op_report(false);
+        return fw::CoRpcResp::Error(fw::MakeError(fw::ErrorCode::OutcomeUnknown, "kv: mongo insert unacknowledged"));
     }
     if (s_hold_op_report)
         s_hold_op_report(true);

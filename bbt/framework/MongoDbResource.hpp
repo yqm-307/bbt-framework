@@ -1,63 +1,51 @@
 #pragma once
 
-/**
- * @file MongoDbResource.hpp
- * @brief 在多个服务间共享一个 MongoDB 集合，组件拥有并负责关闭 MongoClient。
- * 协程持有组件强引用即可读写。组件关闭后，新调用返回 Closed。
- * 客户端管理工作线程；关闭单个集合句柄不影响其兄弟句柄。
- */
 #include <atomic>
-#include <cstdint>
 #include <memory>
-#include <optional>
 #include <string>
 #include <utility>
-#include <vector>
-
-#include <bbt/coroutine/syntax/Async.hpp>
-
-#include <bbt/infra/common/NetworkTypes.hpp>
-#include <bbt/infra/common/Result.hpp>
-#include <bbt/infra/mongo/Bson.hpp>
-#include <bbt/infra/mongo/Collection.hpp>
-#include <bbt/infra/mongo/Client.hpp>
-#include <bbt/infra/mongo/Types.hpp>
-
 #include <bbt/framework/Component.hpp>
-#include <bbt/framework/Object.hpp>
-#include <bbt/framework/Result.hpp>
+#include <bbt/infra/mongo/Client.hpp>
+#include <bbt/infra/mongo/Database.hpp>
 
 namespace bbt::framework {
 
+/**
+ * @brief 共享 Mongo 数据库和集合能力；组件独占客户端关闭权，驱动收口由 infra 执行。
+ * 取得的句柄不拥有独立执行域；组件关闭客户端后，旧句柄也不能接纳新操作。
+ */
 class MongoDbResource final : public CoComponent {
 public:
     /**
-     * @brief 组件装配选项：Mongo 客户端配置与目标数据库、集合。
+     * @brief 客户端配置与可选的默认数据库、集合。
      */
     class Options {
     public:
         /**
-         * @brief 设置客户端配置（连接、worker 和队列预算）。
+         * @brief 设置连接、worker 和队列配置。
          */
         Options& SetConfig(bbt::infra::mongo::MongoClientOptions config) {
             m_config = std::move(config);
             return *this;
         }
+
+        /**
+         * @brief 设置默认数据库，空字符串表示不配置。
+         */
         Options& SetDatabase(std::string database) {
             m_database = std::move(database);
             return *this;
         }
+
+        /**
+         * @brief 设置默认集合；非空时必须同时配置默认数据库。
+         */
         Options& SetCollection(std::string collection) {
             m_collection = std::move(collection);
             return *this;
         }
 
-        /**
-         * @brief 客户端配置。
-         */
-        const bbt::infra::mongo::MongoClientOptions& Config() const noexcept {
-            return m_config;
-        }
+        const bbt::infra::mongo::MongoClientOptions& Config() const noexcept { return m_config; }
         const std::string& Database() const noexcept { return m_database; }
         const std::string& Collection() const noexcept { return m_collection; }
 
@@ -68,94 +56,65 @@ public:
     };
 
     /**
-     * @brief 受控构造：仅 Registry 安装路径可达（ConstructKey passkey）。
+     * @brief 仅 Registry 经 ConstructKey 安装组件。
      */
     MongoDbResource(detail::ConstructKey key, Options options);
 
     /**
-     * @brief 在协程中用 bbt_co_await 调用已启动的集合。
-     * UpdateMany 和 DeleteMany 不接受空过滤条件；Find 必须指定 limit。超过允许范围返回 InvalidArgument。
-     * InsertOne 只在写入已确认时成功；DeleteOne 和 DeleteMany 只返回已确认的删除数，否则返回 OutcomeUnknown。
-     * UpdateOne、UpdateMany 和 InsertMany 保留原始 WriteResult，由调用方判断确认状态与所需计数。
+     * @brief 获取命名数据库句柄，不发起 I/O。组件未开启或已封口时返回 Closed。
      */
-    bbt_co_async result<void> InsertOne(
-        const bbt::infra::mongo::Document& doc,
-        const bbt::infra::CallOptions& options);
-    bbt_co_async bbt::infra::result<std::optional<bbt::infra::mongo::Document>> FindOne(const bbt::infra::mongo::Document& filter,
-                                                                                        const bbt::infra::CallOptions& options);
-    bbt_co_async bbt::infra::result<bbt::infra::mongo::WriteResult> UpdateOne(const bbt::infra::mongo::Document& filter,
-                                                                              const bbt::infra::mongo::Document& update,
-                                                                              const bbt::infra::CallOptions& options);
-    bbt_co_async result<std::uint64_t> DeleteOne(
-        const bbt::infra::mongo::Document& filter,
-        const bbt::infra::CallOptions& options);
-
-    bbt_co_async bbt::infra::result<bbt::infra::mongo::WriteResult> InsertMany(const std::vector<bbt::infra::mongo::Document>& docs,
-                                                                               const bbt::infra::CallOptions& options);
-    bbt_co_async bbt::infra::result<std::vector<bbt::infra::mongo::Document>> Find(const bbt::infra::mongo::Document& filter,
-                                                                                   const bbt::infra::mongo::FindOptions& find_options,
-                                                                                   const bbt::infra::CallOptions& options);
-    bbt_co_async bbt::infra::result<bbt::infra::mongo::WriteResult> UpdateMany(const bbt::infra::mongo::Document& filter,
-                                                                               const bbt::infra::mongo::Document& update,
-                                                                               const bbt::infra::CallOptions& options);
-    bbt_co_async result<std::uint64_t> DeleteMany(
-        const bbt::infra::mongo::Document& filter,
-        const bbt::infra::CallOptions& options);
-    bbt_co_async bbt::infra::result<std::uint64_t> CountDocuments(
-        const bbt::infra::mongo::Document& filter,
-        const bbt::infra::CallOptions& options);
+    result<std::shared_ptr<bbt::infra::mongo::Database>> Database(std::string name) const;
 
     /**
-     * @brief 是否已开始关闭组件。此标志变为 true 时，工作线程未必已经退出。
+     * @brief 获取默认数据库。组件已开启但未配置默认数据库时返回 NotFound。
+     */
+    result<std::shared_ptr<bbt::infra::mongo::Database>> DefaultDatabase() const;
+
+    /**
+     * @brief 获取命名集合句柄，不发起 I/O。组件未开启或已封口时返回 Closed。
+     */
+    result<std::shared_ptr<bbt::infra::mongo::Collection>> Collection(std::string database, std::string collection) const;
+
+    /**
+     * @brief 获取默认集合。组件已开启但未配置默认集合时返回 NotFound。
+     */
+    result<std::shared_ptr<bbt::infra::mongo::Collection>> DefaultCollection() const;
+
+    /**
+     * @brief 读取已发布客户端的统计快照；未开启或已封口时返回 Closed。
+     */
+    result<bbt::infra::mongo::MongoStats> Stats() const;
+
+    /**
+     * @brief 尚未开放或已开始拒绝新调用时为 true，不代表物理回收完成。
      */
     bool IsClosed() const noexcept;
-    /**
-     * @brief 主集合句柄是否已关闭；这不表示数据库工作线程已经退出。
-     */
-    bool coll_closed() const noexcept;
 
     /**
-     * @brief 从同一客户端的指定数据库取得另一个集合句柄；这些句柄共用工作线程，关闭一个不影响其他句柄。
+     * @brief 仅在 Shutdown 确认客户端物理回收后为 true。
      */
-    bbt::infra::result<std::shared_ptr<bbt::infra::mongo::Collection>>
-    SiblingCollection(std::string database, std::string collection);
+    bool IsReclaimed() const noexcept;
 
 protected:
-    /**
-     * 析构时也会关闭资源；重复关闭无效。
-     */
     ~MongoDbResource() noexcept override;
-    MongoDbResource(const MongoDbResource&) = delete;
-    MongoDbResource& operator=(const MongoDbResource&) = delete;
-
-    /**
-     * @brief 校验配置，启动数据库并获取目标集合；任一步失败都返回相应错误。
-     */
-    result<void> OnStart() override;
-
-    /**
-     * @brief 先关闭集合句柄，再封口客户端并限时等待工作线程退出。
-     * 无法等待或超过回收期限时，由客户端继续收尾。停止完成不证明已提交写操作的结果。
-     */
-    result<void> OnStop() override;
+    bbt_co_async result<void> OnStart() override;
+    bbt_co_async result<void> OnStop(bbt::co::Deadline deadline) override;
 
 private:
-    void Close() noexcept;
-
-    const Options m_options;
-    struct Handles {
-        std::shared_ptr<bbt::infra::mongo::MongoClient> client;
-        std::shared_ptr<bbt::infra::mongo::Collection> coll;
-    };
-    std::shared_ptr<Handles> m_handles;
+    struct Handles;
     enum class Closure {
         Open,
-        NoCollection,
-        CollectionClosed
+        Closing,
+        Reclaimed
     };
+
+    const Options m_options;
+    std::shared_ptr<Handles> m_handles;
+
+    /* hook 不重入；封口时摘除发布快照，超时只保留原客户端供下次 OnStop 续等。 */
+    std::shared_ptr<bbt::infra::mongo::MongoClient> m_closing_client;
     std::atomic<Closure> m_closure{Closure::Open};
 
     friend class detail::Registry;
 };
-
-} // namespace bbt::framework
+}

@@ -443,25 +443,27 @@ void AddReverse(CorrelatedReport& report, const Evidence& evidence, const Correl
     const auto observation_ns = evidence.WaitSnapshotNs() != 0 ? evidence.WaitSnapshotNs() : evidence.fw_relations ? evidence.fw_relations->snapshot_ns
                                                                                                                    : 0;
     const Interval point{observation_ns, observation_ns};
-    const auto add_id = [&](Id id, Interval observed, bool own_wait = false) -> Candidate* {
+    const auto add_id = [&](Id id, Interval observed, bool own_wait = false) -> std::optional<std::size_t> {
         if (id == 0 || !MatchId(query.coroutine_id, id))
-            return nullptr;
+            return std::nullopt;
         const auto it = by_id.find(id);
         if (it != by_id.end()) {
-            auto& entry = candidates[it->second];
-            if ((own_wait && !entry.own_wait) || (own_wait == entry.own_wait && observed.start > entry.observed.start)) {
-                entry.observed = observed;
-                entry.own_wait = own_wait;
+            const std::size_t idx = it->second;
+            if ((own_wait && !candidates[idx].own_wait) ||
+                (own_wait == candidates[idx].own_wait && observed.start > candidates[idx].observed.start)) {
+                candidates[idx].observed = observed;
+                candidates[idx].own_wait = own_wait;
             }
-            return &entry;
+            return idx;
         }
         ReverseCoroutineAttribution item;
         item.coroutine_id = id;
         if (!Append(report.reverse_attributions, std::move(item), limit, report))
-            return nullptr;
-        by_id.emplace(id, candidates.size());
+            return std::nullopt;
+        const std::size_t idx = candidates.size();
+        by_id.emplace(id, idx);
         candidates.push_back({id, observed, own_wait, {}});
-        return &candidates.back();
+        return idx;
     };
     if (query.coroutine_id != 0)
         add_id(query.coroutine_id, point);
@@ -470,9 +472,9 @@ void AddReverse(CorrelatedReport& report, const Evidence& evidence, const Correl
             if (!MatchLock(query, wait))
                 continue;
             const auto interval = WaitInterval(wait, evidence.WaitSnapshotNs());
-            if (auto* entry = add_id(wait.coroutine_id, interval, true)) {
-                if (entry->waits_seen.emplace(wait.generation, wait.wait_gen, wait.resource_id, wait.start_ns).second)
-                    Append(report.reverse_attributions[by_id.at(entry->id)].active_waits, wait, limit, report);
+            if (const auto idx = add_id(wait.coroutine_id, interval, true)) {
+                if (candidates[*idx].waits_seen.emplace(wait.generation, wait.wait_gen, wait.resource_id, wait.start_ns).second)
+                    Append(report.reverse_attributions[*idx].active_waits, wait, limit, report);
             }
             if (wait.holder_kind == co::HolderKind::UniqueCoroutine)
                 add_id(wait.holder_coroutine_id, interval);
@@ -500,9 +502,8 @@ void AddReverse(CorrelatedReport& report, const Evidence& evidence, const Correl
         add_holders(evidence.analysis->top_by_total_wait_ns);
     }
     for (std::size_t i = 0; i < candidates.size(); ++i) {
-        const auto& entry = candidates[i];
         auto& item = report.reverse_attributions[i];
-        const auto owner = FindOwner(evidence, entry.id, entry.observed, true);
+        const auto owner = FindOwner(evidence, candidates[i].id, candidates[i].observed, true);
         if (owner.record) {
             Attribute(item, *owner.record);
             if (owner.record->kind == fw::RelationKind::RequestScopeBinding)

@@ -147,8 +147,12 @@ class FocusedMapTests(unittest.TestCase):
             ("bbt/framework/host/CoApp.cc",
              "bbt/framework/actor/ActorMailbox.cc"):
                 "^framework\\.actor_mailbox$|^framework\\.close_gate$|"
-                "^framework\\.coapp_lifecycle$|^framework\\.egress_request_phase$|"
-                "^framework\\.inbound_http$|^framework\\.ordered_egress$|"
+                "^framework\\.coapp_lifecycle$|^framework\\.core_assembly$|"
+                "^framework\\.domain_and_observability$|^framework\\.domain_competition_multiple$|"
+                "^framework\\.domain_competition_single$|^framework\\.domain_drain_stop$|^framework\\.domain_drain_uninstall$|"
+                "^framework\\.egress_request_phase$|^framework\\.host_runtime$|^framework\\.inbound_http$|^framework\\.managed_tasks$|"
+                "^framework\\.observability_blockers$|^framework\\.observability_redaction$|^framework\\.observability_slow_observer$|"
+                "^framework\\.ordered_egress$|"
                 "^framework\\.ordered_ingress$|^framework\\.ordered_ingress_rpc$|"
                 "^framework\\.request_context$|^framework\\.resource_lifecycle$|"
                 "^framework\\.rpc_codec$|^framework\\.rpc_matrix$|"
@@ -182,11 +186,58 @@ class FocusedMapTests(unittest.TestCase):
                 self.assertTrue(old_names, f"{old_path} 旧映射不应为空")
                 self.assertLessEqual(old_names, new_names,
                                      f"{new_path} 选集不应少于 {old_path}")
-                # 新增只允许并集并表带来的三类：不引入无关测试名。
+                # 只允许并表后的测试和 CoApp 直接耦合的装配、任务契约。
+                extra = set()
+                if new_path.endswith("/CoApp.cc"):
+                    extra = {"framework.core_assembly", "framework.managed_tasks", *changed_files.DOMAIN_OBSERVABILITY_TESTS}
+                elif new_path.endswith("/Registry.hpp"):
+                    extra = set(changed_files.DOMAIN_OBSERVABILITY_TESTS)
                 self.assertLessEqual(
                     new_names - old_names,
                     {"framework.coapp_lifecycle", "framework.resource_lifecycle",
-                     "framework.rpc_matrix"})
+                     "framework.rpc_matrix", "framework.host_runtime"} | extra)
+
+    def test_host_and_renamed_tests_are_selected(self):
+        for path, name in (
+            ("tests/Test_framework_core_assembly.cc", "core_assembly"),
+            ("tests/Test_framework_coapp_lifecycle.cc", "coapp_lifecycle"),
+            ("tests/Test_framework_public_surface_clean.cc", "public_surface_clean"),
+            ("tests/test_host_runtime.py", "host_runtime"),
+            ("tests/host_runtime_probe.cc", "host_runtime"),
+            ("tests/rpc_wire.py", "host_runtime"),
+            ("bbt/framework/HostRuntime.hpp", "host_runtime"),
+            ("bbt/framework/host/HostRuntime.cc", "host_runtime"),
+            ("bbt/framework/internal/HostGate.hpp", "host_runtime"),
+        ):
+            with self.subTest(path=path):
+                self.assertIn(f"framework.{name}", changed_files.focused_names([path]))
+
+    def test_assembly_and_tasks_changes_select_the_registered_contracts(self):
+        for path, names in (
+            ("tests/Test_framework_managed_tasks.cc", {"framework.managed_tasks"}),
+            ("tests/CMakeLists.txt", {"framework.managed_tasks"}),
+            ("bbt/framework/host/ObjectTasks.cc", {"framework.managed_tasks"}),
+            ("bbt/framework/host/CoApp.cc", {"framework.core_assembly", "framework.managed_tasks"}),
+            ("bbt/framework/host/Registry.cc", {"framework.core_assembly", "framework.managed_tasks"}),
+            ("bbt/framework/AppOptions.hpp", {"framework.managed_tasks", "framework.public_surface_clean"}),
+            ("examples/component_services/component_services_run.py", {"examples.component_services"}),
+        ):
+            with self.subTest(path=path):
+                self.assertLessEqual(names, changed_files.focused_names([path]))
+
+    def test_domain_and_observability_sources_select_all_processes(self):
+        expected = {
+            "framework.domain_and_observability", "framework.domain_drain_stop",
+            "framework.domain_drain_uninstall", "framework.domain_competition_single",
+            "framework.domain_competition_multiple", "framework.observability_blockers",
+            "framework.observability_redaction", "framework.observability_slow_observer",
+        }
+        for path in ("tests/Test_framework_domain_and_observability.cc", "tests/CMakeLists.txt",
+                     "bbt/framework/Stats.hpp", "bbt/framework/internal/Registry.hpp",
+                     "bbt/framework/host/CoApp.cc", "bbt/framework/host/Registry.cc",
+                     "bbt/framework/host/InboundDispatcher.cc", "bbt/framework/host/ObjectTasks.cc"):
+            with self.subTest(path=path):
+                self.assertLessEqual(expected, changed_files.focused_names([path]))
 
     def test_unmatched_paths_yield_empty_string(self):
         for paths in (["docs/guides/ci.md"], ["README.md"],
@@ -194,6 +245,29 @@ class FocusedMapTests(unittest.TestCase):
                       ["deps.lock"], []):
             with self.subTest(paths=paths):
                 self.assertEqual(changed_files.focused_regex(paths), "")
+
+    def test_resource_changes_select_their_integration_test(self):
+        resource_cases = {
+            "component_resource": ("tests/Test_framework_component_resource.cc",
+                                   "tests/redis_component_probe.cc", "tests/test_redis_component.py",
+                                   "tests/rpc_wire.py", "bbt/framework/RedisNetResource.cc",
+                                   "bbt/framework/RedisNetResource.hpp"),
+            "mongo_resource": ("tests/Test_framework_mongo_resource.cc",
+                               "bbt/framework/MongoDbResource.cc", "bbt/framework/MongoDbResource.hpp"),
+        }
+        resource_names = {f"framework.{name}" for name in resource_cases}
+        for name, paths in resource_cases.items():
+            for path in paths:
+                with self.subTest(path=path):
+                    self.assertEqual(changed_files.focused_names([path]) & resource_names,
+                                     {f"framework.{name}"})
+        self.assertLessEqual(resource_names, changed_files.focused_names(["tests/CMakeLists.txt"]))
+
+    def test_shared_rpc_wire_selects_registered_example_drivers(self):
+        expected = {"framework.rpc_xlang", "framework.host_runtime", "framework.component_resource",
+                    "examples.getvalue.xlang", "examples.getvalue.s2s", "examples.two_service",
+                    "examples.rpc_policy", "examples.lifecycle_matrix"}
+        self.assertLessEqual(expected, changed_files.focused_names(["tests/rpc_wire.py"]))
 
     def test_regex_matches_exact_test_names(self):
         # 生成的正则必须精确锚定 ctest 名：re.fullmatch 通过、不匹配相似名。

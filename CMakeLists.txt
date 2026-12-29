@@ -84,9 +84,10 @@ set(BBT_FRAMEWORK_PUBLIC_HEADERS
     Stats.hpp
     Diagnostics.hpp
     Component.hpp
-    Actor.hpp
     CoService.hpp
     CoApp.hpp
+    ServiceCaller.hpp
+    HostRuntime.hpp
     Route.hpp
     CallOptions.hpp
     OrderedTypes.hpp
@@ -121,17 +122,19 @@ function(bbt_framework_resource name backend resource)
         set_property(GLOBAL APPEND PROPERTY BBT_FRAMEWORK_BUILT_RESOURCE_HEADERS "${resource}.hpp")
     endif()
 endfunction()
-bbt_framework_resource(redis_net bbt::infra_redis_net RedisNetResource)
+bbt_framework_resource(redis bbt::infra_redis_net RedisNetResource)
 bbt_framework_resource(mongo bbt::infra_mongo MongoDbResource)
 get_property(_resource_headers GLOBAL PROPERTY BBT_FRAMEWORK_BUILT_RESOURCE_HEADERS)
 string(REPLACE ";" "\n" _resource_headers "${_resource_headers}")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/framework-resource-headers.txt" "${_resource_headers}\n")
 
 # internal/ 机器面头文件同样做自给自检（Framework.hpp 不传递包含它们，
-# 但仍要求独立可编译）。CoApp.hpp 因 add_service 展开方法表而包含
+# 但仍要求独立可编译）。CoApp.hpp 因服务安装与方法发布展开方法表而包含
 # MethodTable.hpp，属宿主头而非本汇总头。
 set(BBT_FRAMEWORK_INTERNAL_HEADERS
     internal/AppRuntimeState.hpp
+    internal/CoAppNetworkState.hpp
+    internal/HostGate.hpp
     internal/DiagHooks.hpp
     internal/MethodTable.hpp
     internal/RequestScope.hpp

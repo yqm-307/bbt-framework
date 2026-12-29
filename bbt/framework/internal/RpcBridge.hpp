@@ -11,6 +11,7 @@
 #include <bbt/infra/rpc/Request.hpp>
 #include <bbt/infra/rpc/Response.hpp>
 
+#include <bbt/coroutine/object/CoRuntimeOnly.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
 
 #include <bbt/framework/Result.hpp>
@@ -19,10 +20,14 @@ namespace bbt::framework {
 class InfraHttpHost;
 struct AppRuntimeState;
 
-/** @brief 安装框架业务入口；宿主负责有界 admission 转移与回复寿命。 */
-void InstallRpcAdmission(InfraHttpHost& host, std::shared_ptr<AppRuntimeState> state);
+/**
+ * @brief 安装框架业务入口；宿主负责有界 admission 转移与回复寿命。
+ */
+bbt_co_domain_only void InstallRpcAdmission(InfraHttpHost& host, std::shared_ptr<AppRuntimeState> state);
 
-/** @brief 借用宿主唯一会话 owner，不另建传输或关闭共享资源。 */
+/**
+ * @brief 借用宿主唯一会话 owner，不另建传输或关闭共享资源。
+ */
 class RpcEgress {
 public:
     explicit RpcEgress(std::weak_ptr<InfraHttpHost> host);
@@ -36,4 +41,4 @@ public:
 private:
     std::weak_ptr<InfraHttpHost> m_host;
 };
-} // namespace bbt::framework
+}

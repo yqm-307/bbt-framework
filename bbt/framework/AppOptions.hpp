@@ -25,21 +25,20 @@ struct StaticRoute {
     std::string address;
 };
 
-/** @brief CoApp 的受管对象、绑定与观察者配置。四项均须为正。 */
+/**
+ * @brief CoApp 的对象、绑定、观察订阅和受管任务额度。
+ */
 struct AppLimits {
-    std::size_t max_objects = 0;
-    std::size_t max_bindings = 0;
-    std::size_t max_observers = 0;
-    /// 当前仅在启动校验中要求为正，观察派发不据此限制队列。
-    std::size_t observer_queue_capacity = 0;
+    std::size_t max_objects = 256;
+    std::size_t max_bindings = 512;
+    std::size_t max_observers = 64;
+    std::size_t max_tasks = 256;
 };
 
 /**
  * @brief CoApp 装配选项。
  *
- * Validate 要求 SetLimits 四项额度为有限正值、shutdown/lifecycle budget
- * 为正。网络面字段（监听/路由/身份/策略/限额）在 CoStart 时校验：
- * 配置的监听地址、local_identity、静态路由与 network_limits 由 CoStart 校验。
+ * 不启用网络的应用可使用默认值。绑定、观察与任务额度为 0 时禁用对应接纳。
  */
 class AppOptions {
 public:
@@ -48,16 +47,11 @@ public:
      *        登记为空 host，由 CoStart 报告 InvalidArgument。
      */
     AppOptions& Listen(std::string uri);
-    /** @brief 设置 App 的额度配置，CoStart 校验四项均为正。 */
-    AppOptions& SetAppLimits(AppLimits limits);
 
-    /** @brief 兼容四个位置参数，参数顺序与 AppLimits 字段一致。 */
-    AppOptions& SetLimits(std::size_t max_objects, std::size_t max_bindings,
-                          std::size_t max_observers,
-                          std::size_t observer_queue_capacity) {
-        return SetAppLimits(AppLimits{max_objects, max_bindings, max_observers,
-                                      observer_queue_capacity});
-    }
+    /**
+     * @brief 设置 App 额度；对象额度包含 App 本身且必须为正。
+     */
+    AppOptions& SetAppLimits(AppLimits limits);
     /**
      * @brief 关闭收口总预算（须为正）。
      */
@@ -132,12 +126,11 @@ public:
      * @brief 最大观察订阅数。
      */
     std::size_t MaxObservers() const noexcept { return m_max_observers; }
+
     /**
-     * @brief 兼容读取第四项配置，当前派发不据此限制队列。
+     * @brief 最大在途受管任务数，包含等待调度和正在执行的任务。
      */
-    std::size_t ObserverQueueCapacity() const noexcept {
-        return m_observer_queue_capacity;
-    }
+    std::size_t MaxTasks() const noexcept { return m_max_tasks; }
     /**
      * @brief 关闭收口预算。
      */
@@ -178,7 +171,7 @@ public:
     }
 
     /**
-     * @brief 校验选项（额度与预算必须为有限正值）。
+     * @brief 校验对象额度和生命周期预算为正。
      */
     result<void> Validate() const;
 
@@ -190,18 +183,12 @@ private:
     std::shared_ptr<RpcPolicy> m_rpc_policy;
     std::shared_ptr<DynamicRouteTable> m_dynamic_routes;
     bbt::infra::NetworkLimits m_network_limits;
-    /**
-     * 有限正值才放行；0 表示未设（Validate 拒绝）。
-     */
-    std::size_t m_max_objects = 0;
-    std::size_t m_max_bindings = 0;
-    std::size_t m_max_observers = 0;
-    std::size_t m_observer_queue_capacity = 0;
-    std::chrono::milliseconds m_shutdown_budget{0};
-    /**
-     * 未设 LifecycleOptions::SetDeadline 时各 lifecycle 步使用的总预算。
-     */
-    std::chrono::milliseconds m_lifecycle_budget{0};
+    std::size_t m_max_objects = AppLimits{}.max_objects;
+    std::size_t m_max_bindings = AppLimits{}.max_bindings;
+    std::size_t m_max_observers = AppLimits{}.max_observers;
+    std::size_t m_max_tasks = AppLimits{}.max_tasks;
+    std::chrono::milliseconds m_shutdown_budget{5000};
+    std::chrono::milliseconds m_lifecycle_budget{5000};
 };
 
 } // namespace bbt::framework

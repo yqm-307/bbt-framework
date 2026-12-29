@@ -13,7 +13,7 @@ namespace ecommerce {
 using namespace bbt::framework;
 
 #ifdef EC_STORAGE_AVAILABLE
-result<void> SettlementService::OnStart() {
+bbt_co_async result<void> SettlementService::OnStart() {
     if (!Storage().enabled)
         return result<void>::ok();
     /**
@@ -28,7 +28,10 @@ result<void> SettlementService::OnStart() {
     auto filter = bbt::infra::mongo::Document::FromJson("{}");
     if (!filter)
         return result<void>::err(std::move(filter.error()));
-    auto read = bbt_co_await borrow.value().Get().FindOne(
+    auto coll = borrow.value().Get().DefaultCollection();
+    if (!coll)
+        return result<void>::err(std::move(coll.error()));
+    auto read = bbt_co_await coll.value()->FindOne(
         filter.value(),
         bbt::infra::CallOptions{std::chrono::steady_clock::now() + std::chrono::seconds{3}});
     if (!read)

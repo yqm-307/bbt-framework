@@ -1,17 +1,15 @@
 # examples/dual_service — 双服务 / 跨进程示例（真实 Redis+Mongo 后端）。
 #
-# 三个独立进程（framework 默认 V2 会话做真实 client/server）：
+# 三个独立进程（统一使用 BBT_FRAMEWORK_MAIN* / BBTCO_MAIN* 标准入口，无自建网络线程）：
 #   svc_a  storage（put/get/del/sleep_ms；经 CoApp::CoInstallComponent 装配真实
-#          RedisNetResource "cache"（新 net 入口 bbt::infra::redis::CoRedisCli，
-#          OnStart 拉起自有 Engine + 装配 client，服务 OnStart 显式 Connect，
-#          OnStop 同步物理收口）+ MongoDbResource "docs"（MongoClient/Collection，
-#          OnStop 封口并限时等待客户端回收），服务经 ServiceOptions::BindComponent 声明绑定、handler 经
-#          GetComponent+Borrow 取用，无 KvStore 替身）
+#          RedisNetResource "cache"（经 BorrowNetworkSource 共享宿主网络引擎，
+#          服务 OnStart 显式 Connect，OnStop 只关闭自身客户端）+ MongoDbResource "docs"
+#          （OnStop 接收截止期限并保留超时未收口原实例供续等），服务经
+#          ServiceOptions::BindComponent 声明绑定、handler 经 GetComponent+Borrow 取用）
 #   svc_b  gateway（handler 内 CoServiceBase::call 跨进程到 svc_a；
 #          static_routes 显式白名单唯一出口）
-#   driver 演示客户端（net::Engine + infra 公开 V2 会话客户端 CoRpcClient：
-#          SessionFrame + u32be + Hello/HelloAck 的唯一实现，不复制 codec，
-#          也不引用 framework internal 头）
+#   driver 演示客户端（HostHook 在原生主线程运行共享 net::Engine + infra 公开
+#          CoRpcClient，不手写后台 Engine 线程，不引用 framework internal 头）
 #
 # 本目录只在 BBT_ENABLE_DUAL_SERVICE_EXAMPLE=ON 且根 CMakeLists 的 fail-closed
 # 门禁通过时被加入：NEED_TEST、bbt_infra_rpc_net、bbt::infra_redis_net、

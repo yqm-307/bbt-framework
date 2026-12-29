@@ -1,26 +1,17 @@
 # bbt-framework
 
 通用后端框架：受管 `CoApp` / `CoService` / `CoComponent` 对象模型，统一生命周期与关闭语义，
-基于 `bbtools-infra` V2 会话的 RPC 入站/出站与出站路由门。
+基于 `bbtools-infra` 共享网络引擎与 RPC 会话的入站/出站与路由门。
 
 ## 现状
 
 - **公共面唯一**：业务只使用 `bbt::framework`。聚合头 `bbt/framework/Framework.hpp`，宿主头
-  `bbt/framework/CoApp.hpp`。机器面头在 `bbt/framework/internal/`，业务不直接包含。
-- **已实现**：受管对象装配与卸载（`CoInstallService`、`CoInstallComponent`、`CoUninstallService`、
-  `CoUninstallComponent`）、Actor 类型登记（`CoRegisterActorType`）、声明式与运行期绑定
-  （`ServiceOptions::BindComponent`、`CoBindComponent`、`CoUnbindComponent`）、主体内的 `GetComponent`、
-  `CoObserve` 事件、`CoStart` / `CoStop`、`RequestShutdown` / `CoWaitShutdownRequest`、
-  `State` / `PendingCleanup` / `LifecycleFailures` 观察面、V2 RPC 入站（`InstallRpcAdmission`）与
-  出站（`RpcEgress`）、静态路由（`AppOptions::AddRoute`）与 `DynamicRouteTable`。
-- **未实现**：
-  - 非拥有关系边 `CoBindObject` / `CoUnbindObject` 恒返回 `UnsupportedRoute`（`bbt/framework/host/CoApp.cc`）。
-  - Actor 实例创建与销毁（`CoCreateActor` / `CoDestroyActor`）与 Actor 消息分发未接线；
-    `CoRegisterActorType` 只登记类型。服务用 `ExecutionPolicy::SerialByKey` 按 key 串行执行 RPC。
-    `CoInstallActor` 和 `ExecutionPolicy::ActorSerial` 保留兼容。
-  - `MonitorService`、`HttpComponent`、`AppInspector`、`AppSession`、`Resolver`、`CoJoin` 在源码中不存在；
-    框架契约中出现的这些名字是目标设计，不是现有 API。
-- 目标设计与当前实现的差异见 [框架契约](docs/architecture/framework-contract.md) §1 与 §12。
+  `bbt/framework/CoApp.hpp` 与标准入口 `bbt/framework/HostRuntime.hpp`（`BBT_FRAMEWORK_MAIN*`）。机器面头在 `bbt/framework/internal/`，业务不直接包含。
+- **装配与寿命**：服务与组件由 `CoApp` 管理，支持按类型注册、显式角色依赖与按实例 `CoStartObject`/`CoPauseObject`/`CoStopObject`；
+  `GetComponent` 和 `Borrow` 提供受控访问，`InspectApp`/`InspectObject`、`CoObserve`、`PendingCleanup` 与 `LifecycleFailures` 提供无需高级诊断的状态与阻塞者证据。
+- **发布与调用**：服务使用通用逻辑地址，可以显式发布及撤销绑定角色的方法。`CallTarget::Local`、
+  `CallTarget::Remote`、`CallTarget::Route` 选择调用目标；`ServiceCaller` 可显式交给组件，沿用相同的调用边界。
+  服务可用 `ExecutionPolicy::SerialByKey` 按请求键串行执行，执行键不是服务地址。
 
 ## 最短用法
 
@@ -55,7 +46,7 @@ bbt::framework::AppLimits limits;
 limits.max_objects = 64;
 limits.max_bindings = 64;
 limits.max_observers = 64;
-limits.observer_queue_capacity = 64;
+limits.max_tasks = 64;
 auto app = bbt::framework::CoApp::Create(
     bbt::framework::AppOptions{}
         .SetAppLimits(limits)
@@ -80,8 +71,8 @@ auto stopped = bbt_co_await app->CoStop();
 return stopped ? waited : stopped;
 ```
 
-- 对象只能经 `CoApp::CoInstall*` 创建。业务不能栈构造、`new` 或 `make_shared`。
-- `AppLimits::observer_queue_capacity` 当前只参与启动的正值校验，观察派发不据此限制队列。
+- 对象只能经 `CoApp` 的注册与装配入口创建。业务不能栈构造、`new` 或 `make_shared`。
+- 不启用网络的应用可直接使用 `AppOptions{}` 默认额度与预算，无需配置 RPC、监听或观察队列。
 - 配置监听时必须给非零 `SetNetworkLimits`：`bbt::infra::NetworkLimits` 默认全零，
   会被 `CoStart` 的网络配置校验以 `max_connections out of range` 拒绝。
 - `Co` 前缀方法必须在受管协程内调用，宿主/非协程上下文返回 `InvalidContext`。
@@ -140,9 +131,9 @@ bash scripts/ci/run_test_profile.sh --build-dir build --profile smoke
 
 ## 网络与 RPC
 
-- RPC 只经 infra V2 会话（`SessionFrame` + u32be 分帧 + Hello/HelloAck），不存在 HTTP header 或旧 wire 降级路径。
-- 入站与出站装配、执行槽、关闭顺序：[网络宿主与 RPC V2 消费](docs/guides/http-host.md)；
-  RPC 映射见 [框架契约 §7.1](docs/architecture/framework-contract.md)。
+- RPC 只经 infra 现行会话（`SessionFrame` + u32be 分帧 + Hello/HelloAck），不存在旧 wire 降级路径；无网络应用无需配置监听或 RPC。
+- 入站与出站装配、执行槽、关闭顺序：[网络宿主与 RPC 消费](docs/guides/http-host.md)；
+  RPC 边界见[框架契约的网络宿主与协议职责](docs/architecture/framework-contract.md#7-网络宿主与协议职责)。
 - 身份：`AppOptions::SetLocalIdentity` 必填（配置监听时），与 peer 互异。当前明文 trusted-network 下
   `peer_principal` 恒为空，示例结果带 `auth_state=unauthenticated_loopback`，不证明授权完成。
 
@@ -154,10 +145,10 @@ bash scripts/ci/run_test_profile.sh --build-dir build --profile smoke
 
 - 公共规范、角色提示词与工具从 `third-party/bbtools-pub/README.md` 进入。framework 的源码与 API 约定见[本仓开发细则](docs/conventions.md)，lint、复杂度与推送门禁的用法见[开发指南](docs/guides/development.md)。
 - 架构基调（设计真源）：[distributed-framework-baseline.md](docs/architecture/distributed-framework-baseline.md)。
-- 框架契约（目标设计 + 已实现边界）：[framework-contract.md](docs/architecture/framework-contract.md)。
+- 框架现行契约：[framework-contract.md](docs/architecture/framework-contract.md)。
 - 验收矩阵（测试设计，非实测结果）：[distributed-framework-validation-matrix.md](docs/architecture/distributed-framework-validation-matrix.md)。
 - 开发流程与本地验证：[development.md](docs/guides/development.md)。
 - 测试规范：[testing.md](docs/guides/testing.md)；CI 说明：[ci.md](docs/guides/ci.md)。
-- 网络宿主与 RPC V2：[http-host.md](docs/guides/http-host.md)。
+- 网络宿主与 RPC：[http-host.md](docs/guides/http-host.md)。
 - 示例总览：[examples/README.md](examples/README.md)。
 - Agent 协作与门禁：[AGENTS.md](AGENTS.md)。
