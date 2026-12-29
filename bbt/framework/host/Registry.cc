@@ -120,13 +120,14 @@ bbt::co::WaitStatus Registry::WaitList::WaitUntilReady(std::mutex& mutex,
 }
 
 void Registry::WaitList::NotifyAll(std::unique_lock<std::mutex> lock,
-                                   std::condition_variable& cv) {
+                                   std::condition_variable* cv) {
     decltype(m_waiters) waiters;
     waiters.swap(m_waiters);
     lock.unlock();
     for (const auto& waiter : waiters)
         waiter->Notify();
-    cv.notify_all();
+    if (cv)
+        cv->notify_all();
 }
 
 result<RegistryEntry*> Registry::CreateEntryLocked(
@@ -449,7 +450,7 @@ void Registry::DispatchEvents(ObserverEvents events) {
                 callback = nullptr;
                 std::unique_lock<std::mutex> lk(m_mtx);
                 --m_observers.find(token)->second.in_flight;
-                m_observer_waiters.NotifyAll(std::move(lk), m_cv);
+                m_observer_waiters.NotifyAll(std::move(lk), &m_cv);
             });
             callback(ev);
         } catch (...) {
@@ -648,7 +649,7 @@ result<ObjectInfo> Registry::Info(const ObjectHandle& h) const {
     const RegistryEntry* e = FindEntryLocked(h.m_id);
     if (!e)
         return result<ObjectInfo>::err(MakeError(ErrorCode::NotFound,
-                                                 "ObjectHandle: object destroyed"));
+                                                 "ObjectHandle: object destroyed: " + h.m_id));
     if (e->generation != h.m_generation)
         return result<ObjectInfo>::err(MakeError(ErrorCode::InvalidArgument,
                                                  "ObjectHandle: generation stale"));
@@ -728,10 +729,18 @@ result<void> Registry::ValidateActivationLocked(const RegistryEntry& subject) {
     if (subject.registered_type) {
         for (const auto& dep : subject.registered_type->info.dependencies) {
             const auto [target, binding] = FindBindingLocked(subject.id, nullptr, dep.role);
-            if ((!target && dep.required) || (target && (target->gate_closed || target->state != ObjectState::Running)))
+            if (!target && dep.required)
                 return result<void>::err(MakeError(ErrorCode::NotFound,
-                                                   "Start '" + subject.name + "': dependency not ready for role '" + dep.role + "'"));
+                                                   "Start '" + subject.name + "': missing dependency for role '" + dep.role + "'"));
         }
+    }
+    for (const auto& target : m_entries) {
+        if (!target.gate_closed && target.state == ObjectState::Running)
+            continue;
+        for (const auto& binding : target.bindings)
+            if (!binding.retiring && binding.subject_id == subject.id)
+                return result<void>::err(MakeError(ErrorCode::NotFound,
+                                                   "Start '" + subject.name + "': dependency '" + target.name + "' not ready for role '" + binding.slot + "'"));
     }
     return result<void>::ok();
 }
@@ -872,7 +881,7 @@ void Registry::ReleaseBorrow(const ObjectId& component_id,
             break;
         }
     }
-    m_borrow_waiters.NotifyAll(std::move(lk), m_cv);
+    m_borrow_waiters.NotifyAll(std::move(lk), &m_cv);
 }
 
 result<void> Registry::_WaitCoDrain(WaitList& waiters, const std::function<bool()>& ready,
@@ -987,10 +996,16 @@ void Registry::_NoteExecutionSettled(const ObjectId& id, bool stop_completed,
         w->Notify();
 }
 
+bool Registry::CanDispatch(const ObjectId& id) {
+    std::lock_guard lock(m_mtx);
+    const auto* e = FindEntryLocked(id);
+    return e && !e->gate_closed && e->state == ObjectState::Running;
+}
+
 bool Registry::AcquireDispatchLease(const ObjectId& id) {
     std::lock_guard<std::mutex> lk(m_mtx);
     auto* e = FindEntryLocked(id);
-    if (!e || e->gate_closed) {
+    if (!e || e->gate_closed || e->state != ObjectState::Running) {
         ++m_cumulative_stats.exec_leases_rejected_total;
         return false;
     }
@@ -1127,9 +1142,13 @@ result<RegistryEntry*> Registry::BeginDestroyLocked(std::string_view id) {
     /**
      * 已摘除的普通旧代只需排空借用；关闭依赖必须等使用者收口。
      */
+    const auto* owner = e->cascade_lifecycle ? FindEntryLocked(e->owner_id) : nullptr;
     if (e->kind == ObjectKind::Component &&
         std::any_of(e->bindings.begin(), e->bindings.end(),
-                    [](const Binding& binding) { return !binding.retiring || binding.cleanup_dependency; }))
+                    [&](const Binding& binding) {
+                        return !binding.retiring || (binding.cleanup_dependency &&
+                                                     !(owner && owner->stop_hook_done && binding.subject_id == owner->id));
+                    }))
         return result<RegistryEntry*>::err(MakeError(ErrorCode::Overloaded,
                                                      "UninstallComponent: active bindings or cleanup dependencies remain"));
     if (e->op_in_progress)
@@ -1176,7 +1195,7 @@ std::vector<CleanupInfo> Registry::PendingCleanup() const {
     std::vector<CleanupInfo> out;
     for (const auto& e : m_entries) {
         const bool pending = e.component_borrows > 0 || e.exec_leases > 0 ||
-                             e.hooks_in_flight > 0 ||
+                             e.hooks_in_flight > 0 || e.managed_tasks_in_flight > 0 ||
                              !e.destroy_phase.empty() ||
                              e.state == ObjectState::StopIncomplete ||
                              e.state == ObjectState::UninstallIncomplete;
@@ -1187,7 +1206,8 @@ std::vector<CleanupInfo> Registry::PendingCleanup() const {
         ci.generation = e.generation;
         ci.phase = e.destroy_phase;
         ci.pending_borrows = e.component_borrows;
-        ci.pending_tasks = e.hooks_in_flight;
+        ci.pending_tasks = e.managed_tasks_in_flight;
+        ci.pending_callbacks = e.hooks_in_flight;
         ci.code = e.last_error ? e.last_error->code : ErrorCode::TimedOut;
         out.push_back(std::move(ci));
     }
@@ -1234,6 +1254,7 @@ RegistryStats Registry::Stats() const noexcept {
             case ObjectState::Installing:
             case ObjectState::Installed:
             case ObjectState::Starting:
+            case ObjectState::Pausing:
             case ObjectState::Paused:
             case ObjectState::Stopping:
             case ObjectState::Uninstalling:

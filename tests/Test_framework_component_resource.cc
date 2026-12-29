@@ -50,7 +50,7 @@ protected:
 
 fw::AppOptions MakeAppOptions() {
     return fw::AppOptions{}
-        .SetLimits(64, 64, 64, 64)
+        .SetAppLimits({64, 64, 64})
         .SetShutdownBudget(std::chrono::milliseconds(200))
         .SetLifecycleBudget(std::chrono::milliseconds(200));
 }

@@ -389,7 +389,7 @@ fw::ServiceOptions ActorOpts() {
 
 fw::AppOptions AppOpts(std::vector<fw::StaticRoute> routes = {}) {
     auto opts = fw::AppOptions{}
-                    .SetLimits(64, 64, 64, 64)
+                    .SetAppLimits({64, 64, 64})
                     .SetShutdownBudget(std::chrono::milliseconds{2000})
                     .SetLifecycleBudget(std::chrono::milliseconds{2000})
                     .SetNetworkLimits(bbt::infra::NetworkLimits{
@@ -1453,13 +1453,10 @@ bool ProbeUnregistered(const std::shared_ptr<fw::CoApp>& app) {
 }
 
 /**
- * 用例：Paused 后再次 CoStart（基线支持路径）。分发表重新发布（桩宿主
- * 记到第二组 create/start），服务方法在新发布上真实服务；Paused 期间
- * 进入的旧发布在途请求持记录收尾；有序流授权与序号状态随共享描述存活
- * （同 envelope 重放命中缓存、seq 2 紧接 1 被授权）；最后 CoStop 真实
- * 排空。CoResume 的区分见 resume_after_pause_serves_without_republish。
+ * 整体暂停拒绝新入站，不允许 CoStart 重跑启动。CoResume 沿用原分发表
+ * 和有序流：重放命中原缓存，暂停期间被拒的下一序号仍可执行。
  */
-CO_TEST_CASE(paused_restart_republishes_and_keeps_ordered_state) {
+CO_TEST_CASE(paused_app_rejects_start_and_resume_keeps_ordered_state) {
     auto host = std::make_shared<StubNetHost>();
     auto app = MakeApp(AppOpts(), host);
 
@@ -1518,32 +1515,23 @@ CO_TEST_CASE(paused_restart_republishes_and_keeps_ordered_state) {
 
     r = bbt_co_await app->CoPause();
     BOOST_REQUIRE(r);
-
-    /**
-     * Paused 期间进入的在途请求（分发表仍在服务）：跨二次发布持旧记录。
-     */
-    auto held = SpawnInbound(app, KeyedEnvelope("hold", "hold", "hold-a", 1));
-    BOOST_REQUIRE(hold_svc->entered->WaitFor(kWait));
+    BOOST_CHECK(app->State() == fw::AppState::Paused);
 
     r = bbt_co_await app->CoStart();
+    BOOST_REQUIRE(!r);
+    BOOST_CHECK(r.error().code == fw::ErrorCode::Overloaded);
+    BOOST_CHECK(app->State() == fw::AppState::Paused);
+    const auto env2 = OrderedEnvelope("ordered-2", "acct-1", 42, 2);
+    auto paused = SpawnInbound(app, env2);
+    BOOST_REQUIRE(paused->done.WaitFor(kWait));
+    BOOST_REQUIRE(paused->out.has_value() && !*paused->out);
+    BOOST_CHECK(paused->out->error().code == fw::ErrorCode::Closed);
+    BOOST_CHECK_EQUAL(ordered_svc->hits->load(), 1);
+
+    r = bbt_co_await app->CoResume();
     BOOST_REQUIRE(r);
-    /**
-     * 桩宿主记到第二组 create/start：CoStart 真实重跑网络相位、重新发布
-     * 分发表——不是 CoResume 的只跑 hook。
-     */
-    BOOST_TEST(host->Names() == std::vector<std::string>({"net.create", "net.start",
-                                                          "net.create", "net.start"}));
-
-    /**
-     * 旧发布记录收尾：已进入请求真实返回，不被二次发布抢占。
-     */
-    hold_svc->release->Open();
-    BOOST_REQUIRE(held->done.WaitFor(kWait));
-    BOOST_REQUIRE(held->out.has_value() && static_cast<bool>(*held->out));
-
-    /**
-     * 新发布服务新请求：并发与键控路径都可查找、可执行。
-     */
+    BOOST_CHECK(app->State() == fw::AppState::Running);
+    BOOST_TEST(host->Names() == std::vector<std::string>({"net.create", "net.start"}));
     auto ping2 = SpawnInbound(app, PingEnvelope("ping-2", 8));
     BOOST_REQUIRE(ping2->done.WaitFor(kWait));
     BOOST_REQUIRE(ping2->out.has_value() && static_cast<bool>(*ping2->out));
@@ -1552,17 +1540,13 @@ CO_TEST_CASE(paused_restart_republishes_and_keeps_ordered_state) {
     BOOST_REQUIRE(touch2->out.has_value() && static_cast<bool>(*touch2->out));
     BOOST_CHECK_EQUAL(hold_svc->touches->load(), 2);
 
-    /**
-     * 授权流顺序状态未丢失：同 envelope 重放命中缓存（不进 handler）、
-     * 序号 2 紧接 1 被授权执行。若二次装配新建了入口，重放丢缓存、seq2
-     * 变序号缺口——两条一起排除「再次装配丢状态」。
-     */
+    /* 授权流顺序状态未丢失：重放命中缓存，序号 2 紧接 1 执行。 */
     auto replay = SpawnInbound(app, env1);
     BOOST_REQUIRE(replay->done.WaitFor(kWait));
     BOOST_REQUIRE(replay->out.has_value() && static_cast<bool>(*replay->out));
     BOOST_CHECK(replay->out->value().Payload() == first_payload);
     BOOST_CHECK_EQUAL(ordered_svc->hits->load(), 1);
-    auto seq2 = SpawnInbound(app, OrderedEnvelope("ordered-2", "acct-1", 42, 2));
+    auto seq2 = SpawnInbound(app, env2);
     BOOST_REQUIRE(seq2->done.WaitFor(kWait));
     BOOST_REQUIRE(seq2->out.has_value() && static_cast<bool>(*seq2->out));
     BOOST_CHECK_EQUAL(ordered_svc->hits->load(), 2);
@@ -1575,23 +1559,23 @@ CO_TEST_CASE(paused_restart_republishes_and_keeps_ordered_state) {
     BOOST_REQUIRE(r);
     BOOST_CHECK(app->State() == fw::AppState::Stopped);
     BOOST_TEST(host->Names() ==
-               std::vector<std::string>({"net.create", "net.start", "net.create",
-                                         "net.start", "net.stop_accepting",
+               std::vector<std::string>({"net.create", "net.start", "net.stop_accepting",
                                          "net.wait_handlers", "net.close"}));
 }
 
 /**
- * 用例：CoPause 后 CoResume——恢复入口按调用结果断言（不以
- * state==Running 代替），方法仍真实服务，但桩宿主不追加 create/start：
- * 恢复不重新发布分发表（对照上一用例 CoStart 的第二组 create/start）。
+ * 单实例暂停只拒绝该服务的新请求，另一服务保持可用；CoResumeObject
+ * 重开接纳但不重启网络。
  */
 CO_TEST_CASE(resume_after_pause_serves_without_republish) {
     auto host = std::make_shared<StubNetHost>();
     auto app = MakeApp(AppOpts(), host);
 
-    auto r = bbt_co_await app->CoInstallService<EchoSvc>(ConcurrentOpts());
-    BOOST_REQUIRE(r);
-    r = bbt_co_await app->CoStart();
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoSvc>(ConcurrentOpts()));
+    auto echo = app->FindService(EchoSvc::kServiceName);
+    BOOST_REQUIRE(echo);
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService<HoldSvc>(ActorOpts()));
+    auto r = bbt_co_await app->CoStart();
     BOOST_REQUIRE(r);
     BOOST_REQUIRE(host->start_seen.WaitFor(kWait));
 
@@ -1599,17 +1583,18 @@ CO_TEST_CASE(resume_after_pause_serves_without_republish) {
     BOOST_REQUIRE(ping1->done.WaitFor(kWait));
     BOOST_REQUIRE(ping1->out.has_value() && static_cast<bool>(*ping1->out));
 
-    r = bbt_co_await app->CoPause();
+    r = bbt_co_await app->CoPauseObject(echo.value());
     BOOST_REQUIRE(r);
-
-    /**
-     * 暂停不摘表：Paused 期间分发仍真实服务（暂停 ≠ 卸载）。
-     */
+    BOOST_CHECK(echo.value().Info().value().state == fw::ObjectState::Paused);
     auto ping_paused = SpawnInbound(app, PingEnvelope("ping-r-paused", 7));
     BOOST_REQUIRE(ping_paused->done.WaitFor(kWait));
-    BOOST_REQUIRE(ping_paused->out.has_value() && static_cast<bool>(*ping_paused->out));
+    BOOST_REQUIRE(ping_paused->out.has_value() && !*ping_paused->out);
+    BOOST_CHECK(ping_paused->out->error().code == fw::ErrorCode::Closed);
+    auto touch = SpawnInbound(app, KeyedEnvelope("hold", "touch", "touch-r-paused", 2));
+    BOOST_REQUIRE(touch->done.WaitFor(kWait));
+    BOOST_REQUIRE(touch->out.has_value() && static_cast<bool>(*touch->out));
 
-    r = bbt_co_await app->CoResume();
+    r = bbt_co_await app->CoResumeObject(echo.value());
     BOOST_REQUIRE(r);
     auto ping2 = SpawnInbound(app, PingEnvelope("ping-r2", 8));
     BOOST_REQUIRE(ping2->done.WaitFor(kWait));
@@ -1625,6 +1610,39 @@ CO_TEST_CASE(resume_after_pause_serves_without_republish) {
                std::vector<std::string>({"net.create", "net.start",
                                          "net.stop_accepting",
                                          "net.wait_handlers", "net.close"}));
+}
+
+/**
+ * 注入安全点失败：失败返回与状态快照都不能宣称已经暂停。
+ */
+class PauseFailsSvc final : public fw::CoService<> {
+public:
+    static constexpr std::string_view kServiceName = "pause_fails";
+    explicit PauseFailsSvc(fw::detail::ConstructKey key) : fw::CoService<>(key) {}
+
+protected:
+    ~PauseFailsSvc() noexcept override = default;
+    fw::result<void> OnPause() override {
+        return fw::result<void>::err(fw::MakeError(fw::ErrorCode::InternalError, "pause safe point not reached"));
+    }
+    friend class fw::detail::Registry;
+};
+
+CO_TEST_CASE(failed_pause_hook_never_reports_paused) {
+    auto app = fw::CoApp::Create(fw::AppOptions{});
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService<PauseFailsSvc>(ConcurrentOpts()));
+    BOOST_REQUIRE(bbt_co_await app->CoStart());
+    auto service = app->FindService(PauseFailsSvc::kServiceName);
+    BOOST_REQUIRE(service);
+    const auto outcome = bbt_co_await app->CoPauseObject(service.value());
+    BOOST_REQUIRE(!outcome);
+    BOOST_CHECK(outcome.error().code == fw::ErrorCode::InternalError);
+    BOOST_CHECK_EQUAL(outcome.error().message, "pause safe point not reached");
+    auto info = service.value().Info();
+    BOOST_REQUIRE(info);
+    BOOST_CHECK(info.value().state != fw::ObjectState::Paused);
+    BOOST_CHECK(app->State() == fw::AppState::Running);
+    BOOST_REQUIRE(bbt_co_await app->CoStop());
 }
 
 /**

@@ -230,7 +230,7 @@ struct Fixture {
                     };
                     try {
                         fw::AppOptions options;
-                        options.SetLimits(64, 64, 64, 64)
+                        options.SetAppLimits({64, 64, 64})
                             .SetShutdownBudget(
                                 std::chrono::milliseconds{2000})
                             .SetLifecycleBudget(

@@ -289,7 +289,7 @@ inf::NetworkLimits Limits(std::chrono::milliseconds incoming_timeout) {
 fw::AppOptions AppOpts(std::chrono::milliseconds incoming_timeout,
                        std::chrono::milliseconds shutdown_budget) {
     return fw::AppOptions{}
-        .SetLimits(64, 64, 64, 64)
+        .SetAppLimits({64, 64, 64})
         .SetShutdownBudget(shutdown_budget)
         .SetLifecycleBudget(std::chrono::milliseconds{30000})
         .SetNetworkLimits(Limits(incoming_timeout))

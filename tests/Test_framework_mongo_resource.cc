@@ -109,7 +109,7 @@ std::shared_ptr<Operation> Submit(Fn fn) {
 bbt_co_async int VerifySlowStop() {
     Socket listener(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
     const auto port = Listen(listener);
-    auto app = fw::CoApp::Create(fw::AppOptions{}.SetLimits(64, 64, 64, 64).SetLifecycleBudget(3s).SetShutdownBudget(5s),
+    auto app = fw::CoApp::Create(fw::AppOptions{}.SetAppLimits({64, 64, 64}).SetLifecycleBudget(3s).SetShutdownBudget(5s),
                                  "mongo-resource");
     mongo::MongoClientOptions config{};
     config.uri = "mongodb://127.0.0.1:" + std::to_string(port) +

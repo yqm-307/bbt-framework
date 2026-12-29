@@ -168,7 +168,7 @@ using StubNetHost = framework_test::NetworkHostStub;
 
 std::shared_ptr<fw::CoApp> MakeTestApp() {
     auto options = fw::AppOptions{}
-                       .SetLimits(64, 64, 64, 64)
+                       .SetAppLimits({64, 64, 64})
                        .SetShutdownBudget(2000ms)
                        .SetLifecycleBudget(2000ms);
     return fw::CoApp::Create(std::move(options), "diagnostics-test");

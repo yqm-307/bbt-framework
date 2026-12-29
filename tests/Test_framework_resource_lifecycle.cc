@@ -275,7 +275,7 @@ fw::ServiceOptions ServiceOpts() {
 
 fw::AppOptions AppOpts() {
     return fw::AppOptions{}
-        .SetLimits(64, 64, 64, 64)
+        .SetAppLimits({64, 64, 64})
         .SetShutdownBudget(std::chrono::milliseconds{1500})
         .SetLifecycleBudget(std::chrono::milliseconds{1500})
         .SetNetworkLimits(bbt::infra::NetworkLimits{

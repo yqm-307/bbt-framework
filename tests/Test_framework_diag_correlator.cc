@@ -484,7 +484,7 @@ struct LiveRpc {
         AwaitLive(SubmitLive([&] {
             const inf::NetworkLimits limits{16, 16, 16 * 1024, 64 * 1024, kLiveBudget};
             auto options = fw::AppOptions{}.Listen("127.0.0.1:0").SetLocalIdentity("diag-server")
-                               .SetLimits(16, 16, 16, 16).SetNetworkLimits(limits)
+                               .SetAppLimits({16, 16, 16}).SetNetworkLimits(limits)
                                .SetLifecycleBudget(kLiveBudget).SetShutdownBudget(kLiveBudget);
             app = fw::MakeCoAppWithHostGateForTest(std::move(options), "diag-live", server_engine.Gate());
             BOOST_REQUIRE(app);

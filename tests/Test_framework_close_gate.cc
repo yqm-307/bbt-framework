@@ -1039,7 +1039,7 @@ bool RunInManagedCoroutine(F&& fn,
 
 fw::AppOptions CloseGateAppOpts() {
     return fw::AppOptions{}
-        .SetLimits(64, 64, 64, 64)
+        .SetAppLimits({64, 64, 64})
         .SetShutdownBudget(std::chrono::milliseconds{2000})
         .SetLifecycleBudget(std::chrono::milliseconds{2000})
         .SetNetworkLimits(Limits())

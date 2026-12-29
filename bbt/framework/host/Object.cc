@@ -15,9 +15,6 @@ namespace bbt::framework {
  */
 
 result<void> ServiceOptions::Validate() const {
-    if (m_max_inflight == 0)
-        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                           "ServiceOptions: max_inflight must be a finite positive value"));
     if (m_execution == ExecutionPolicy::SerialByKey) {
         if (m_max_serial_keys == 0)
             return result<void>::err(MakeError(ErrorCode::InvalidArgument,

@@ -235,6 +235,12 @@ DispatcherStats InboundDispatcher::Stats() const noexcept {
     return stats;
 }
 
+bool InboundDispatcher::AddService(const std::string& service, ServiceBinding binding) {
+    auto entry = std::make_shared<PerService>(std::move(binding));
+    std::unique_lock lock(m_services_mtx);
+    return m_services.emplace(service, std::move(entry)).second;
+}
+
 void InboundDispatcher::RemoveService(const std::string& service) {
     std::shared_ptr<PerService> removed;
     {
@@ -366,6 +372,10 @@ result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
     };
     const auto& description = *svc->binding.description;
     const auto& target = svc->binding.target;
+    if (target.accepting && !target.accepting()) {
+        count(&RequestCounters::rejected_closed_total);
+        return result<Response>::err(MakeError(ErrorCode::Closed, "inbound dispatch: service is not accepting requests"));
+    }
     const RpcMethod* method = description.table->find(request.Method());
     if (method == nullptr) {
         count(&RequestCounters::rejected_invalid_total);

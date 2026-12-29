@@ -21,7 +21,8 @@
 注册面以 `tests/CMakeLists.txt` 与 `examples/*/CMakeLists.txt` 为准（不在本文复制计数，避免与源码漂移）：
 
 - `smoke` 包含快速单元和集成用例。`framework.core_assembly`、`framework.public_surface_clean` 标为 `smoke;unit`，`framework.inbound_http`、`framework.host_runtime` 标为 `smoke;integration`。
-- `framework.host_runtime` 用独立子进程执行公开宿主入口，验证同一监听上的双服务 RPC、服务卸载后的请求、退出码及物理回收。父进程分配并持有冲突端口；故障注入仅链接到探测目标，不使用外部服务。
+- `framework.host_runtime` 用独立子进程执行公开宿主入口，在同一 TCP 会话验证双服务 RPC、单服务暂停／恢复／停止／卸载，以及热装服务显式激活和局部启动失败后的请求；同时核对退出码与物理回收。父进程分配并持有冲突端口；故障注入仅链接到探测目标，不使用外部服务。
+- `framework.managed_tasks` 为 focused 单元测试：不配置监听、RPC 或观察队列，检查服务和组件的任务额度、异常归属、停止信号和未完成关闭的续等。`examples.component_services` 用同一示例程序与两份装配输入验证不同目标及共享／私有组件寿命。
 - `framework.component_resource` 保留不依赖后端的 Redis 组件寿命用例。若 `/usr/bin/redis-server` 可执行，同一入口还会启动独占的本地 Redis，验证两服务经独立借用读写同一客户端，以及卸载 Redis 后同一 App 仍能接纳新的 V2 RPC 连接。缺少该二进制时，日志明确标记真实 Redis 部分未执行；组件寿命用例通过不代表 AC4 通过。
 - `framework.mongo_resource` 仅在 `bbt::infra_mongo` 目标存在时注册。它等待真实驱动向进程内静默 TCP 对端发起握手，并观测实际在途操作，再验证短期限封口、未回收和续等原实例。此测试不需要 `mongod`，不替代真实 Mongo 命令往返。使用非系统 Mongo 驱动前缀时，须确保动态加载器能找到所配置的 C/C++ 驱动库（包括 C++ 驱动的间接依赖）。
 - `framework.shutdown` 的真实排空和 `examples.*` 的跨进程协作标为 `integration`，由 full 或命中的 focused 选择。

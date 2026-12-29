@@ -224,7 +224,8 @@ BOOST_AUTO_TEST_CASE(validate_service_options_rules) {
     {
         auto o = actor_base;
         o.SetMaxInflight(0);
-        expect_invalid(o.Validate(), "max_inflight");
+        BOOST_CHECK(o.Validate());
+        BOOST_CHECK(fw::ServiceOptions{}.SetMaxInflight(0).Validate());
     }
     {
         auto o = actor_base;

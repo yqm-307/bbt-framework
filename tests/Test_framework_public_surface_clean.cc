@@ -53,6 +53,24 @@ template <typename T> struct HasCoUnbindObject<T, std::void_t<decltype(std::decl
 static_assert(!HasCoBindObject<fw::CoApp>::value);
 static_assert(!HasCoUnbindObject<fw::CoApp>::value);
 
+template <class T, class = void> struct HasSetLimits4 : std::false_type {};
+template <class T>
+struct HasSetLimits4<T, std::void_t<decltype(std::declval<T&>().SetLimits(
+                            std::size_t{}, std::size_t{}, std::size_t{}, std::size_t{}))>> : std::true_type {};
+
+template <class T, class = void> struct HasObserverQueueCapacity : std::false_type {};
+template <class T>
+struct HasObserverQueueCapacity<T, std::void_t<decltype(std::declval<const T&>().ObserverQueueCapacity())>> : std::true_type {};
+
+template <class T, class = void> struct HasObserverQueueCapacityField : std::false_type {};
+template <class T>
+struct HasObserverQueueCapacityField<T, std::void_t<decltype(std::declval<T&>().observer_queue_capacity)>> : std::true_type {};
+
+static_assert(!HasSetLimits4<fw::AppOptions>::value);
+static_assert(!HasObserverQueueCapacity<fw::AppOptions>::value);
+static_assert(!HasObserverQueueCapacityField<fw::AppLimits>::value);
+static_assert(std::is_same_v<decltype(std::declval<fw::AppOptions&>().SetAppLimits(fw::AppLimits{})), fw::AppOptions&>);
+
 /*
  * 产品源码根：由 tests/CMakeLists.txt 以编译定义注入（绝对路径）。
  */

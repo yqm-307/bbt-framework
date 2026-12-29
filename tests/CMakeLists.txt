@@ -124,6 +124,13 @@ add_test(NAME framework.coapp_lifecycle COMMAND Test_framework_coapp_lifecycle)
 set_tests_properties(framework.coapp_lifecycle PROPERTIES
     TIMEOUT 30 LABELS "smoke;unit")
 
+add_executable(Test_framework_managed_tasks Test_framework_managed_tasks.cc)
+target_link_libraries(Test_framework_managed_tasks PRIVATE bbt::framework)
+target_compile_options(Test_framework_managed_tasks PRIVATE -Wall -Wextra)
+add_test(NAME framework.managed_tasks COMMAND Test_framework_managed_tasks)
+set_tests_properties(framework.managed_tasks PROPERTIES
+    TIMEOUT 30 LABELS "unit")
+
 # 真实 V2 会话入站→上下文落地→分发→回复；
 # InvalidContext 端到端、同步 Close、跨 worker 不串扰。
 add_executable(Test_framework_inbound_http Test_framework_inbound_http.cc)

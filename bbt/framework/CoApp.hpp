@@ -196,6 +196,38 @@ public:
      */
     bbt_co_async result<void> CoUninstall(const ObjectHandle& handle, const LifecycleOptions& life = {});
     bbt_co_async result<void> CoUninstallById(const ObjectId& id, const LifecycleOptions& life = {});
+
+    /**
+     * @brief 激活单个已安装实例，或重试失败的启动。App 必须已 Running，绑定的依赖须先启动。
+     * @param handle 本 App 的实例句柄。
+     * @param life 启动的绝对期限；未指定时使用 App 的生命周期预算。
+     * @return 启动失败保留该实例与诊断，不回退其他实例。
+     */
+    bbt_co_async result<void> CoStartObject(const ObjectHandle& handle, const LifecycleOptions& life = {});
+
+    /**
+     * @brief 封闭单实例新接纳并等待 OnPause 确认安全点；失败或超时不进入 Paused。
+     * @param handle Running 的服务或组件。
+     * @param life 暂停的绝对期限。
+     * @return 安全点确认成功或本次等待的实际错误。
+     */
+    bbt_co_async result<void> CoPauseObject(const ObjectHandle& handle, const LifecycleOptions& life = {});
+
+    /**
+     * @brief 恢复 Paused 实例；OnResume 成功后才重开接纳。
+     * @param handle Paused 的服务或组件。
+     * @param life 恢复的绝对期限。
+     * @return 恢复结果；失败不重开接纳。
+     */
+    bbt_co_async result<void> CoResumeObject(const ObjectHandle& handle, const LifecycleOptions& life = {});
+
+    /**
+     * @brief 通知单实例受管任务退出并排空任务、入站和借用，再停止实例及其联动子组件。
+     * @param handle 本 App 的服务或组件句柄；可用同一句柄续等未完成的停止。
+     * @param life 本轮关闭的绝对期限；未指定时使用 App 的关闭预算。
+     * @return 成功保留 Stopped 实例供查询或卸载；未收口时保留对象并返回实际错误。
+     */
+    bbt_co_async result<void> CoStopObject(const ObjectHandle& handle, const LifecycleOptions& life = {});
     /**
      * @brief 登记 Actor 类型（不创建实例）。
      * @tparam A Actor 类型，必须继承 CoActor 并声明非空 kActorType。
@@ -466,6 +498,12 @@ private:
     result<void> _RunHookCo(
         const ObjectId& id, result<void> (T::*hook)(Args...),
         const char* phase, bbt::co::Deadline deadline);
+
+    struct HookCompletion;
+    template <class T, class... Args>
+    result<bool> _SubmitHookCo(const ObjectId& id, result<void> (T::*hook)(Args...),
+                               const char* phase, bbt::co::Deadline deadline,
+                               const std::shared_ptr<HookCompletion>& slot);
     /**
      * 安装/卸载 hook 在已通过门禁的调用协程内、Registry 锁外执行。
      */
@@ -512,7 +550,7 @@ private:
         void (*destroy)(CoComponent*));
     result<ObjectHandle> _InstallServiceImpl(
         const detail::RegisteredType& type, std::string name, ServiceOptions options);
-    result<void> _UninstallServiceImpl(const ObjectId& id, bbt::co::Deadline deadline);
+    result<void> _CloseService(const ObjectId& id, bbt::co::Deadline deadline, bool uninstall);
     result<ObjectHandle> _FindServiceImpl(std::string_view name, const std::type_info* type) const;
 
     template <class T, class Base>
@@ -556,13 +594,27 @@ private:
         const std::vector<detail::ComponentBindingDecl>& decls,
         const LifecycleOptions& life);
 
-    /**
-     * 生命周期转换体：仅由已通过门禁的 Co 入口调用。
-     */
-    result<void> _StartImpl(const LifecycleOptions& life);
-    template <class T>
-    result<void> _StartObject(const ObjectId& id, bbt::co::Deadline deadline,
-                              bool installing, bool& dependency_rejected);
+    enum class ObjectTransition {
+        Start,
+        Pause,
+        Resume
+    };
+    struct StartProgress {
+        std::vector<ObjectId> started;
+        std::optional<Error> dependency_error;
+    };
+    result<void> _TransitionOne(const ObjectHandle& handle, const LifecycleOptions& life, ObjectTransition transition);
+    result<void> _TransitionObject(const ObjectHandle& handle, bbt::co::Deadline deadline,
+                                   ObjectTransition transition, bool* dependency_rejected = nullptr);
+    result<ObjectKind> _BeginObjectTransition(const ObjectHandle& handle, ObjectTransition transition,
+                                              const char* phase, bool& acquired, bool* dependency_rejected);
+    result<void> _FinishObjectTransition(const ObjectHandle& handle, ObjectTransition transition,
+                                         const char* phase, ObjectKind kind, result<void> outcome);
+    std::vector<ObjectHandle> _SnapshotTransitionBatch(ObjectTransition transition);
+    result<void> _TransitionBatch(bbt::co::Deadline deadline, ObjectTransition transition,
+                                  StartProgress* startup = nullptr);
+    void _RecordLifecycleFailure(const ObjectId& id, std::uint64_t generation,
+                                 const char* operation, const char* phase, const Error& error);
     /**
      * 启动失败回退：对已启动对象（组件/服务）按逆序执行完整收口
      * （borrow 排空 → OnStop → OnUninstall → 销毁），不销毁失败对象与
@@ -595,6 +647,7 @@ private:
      * Engine 由原生 HostHook 运行。
      */
     bbt_co_async result<void> _StartNetworkPhase(bbt::co::Deadline deadline);
+    result<void> _PublishService(const ObjectId& id, InboundDispatcher& dispatcher);
     bbt_co_async bool _CloseNetwork(bbt::co::Deadline deadline, Error reason);
 
     /**
@@ -619,11 +672,14 @@ private:
     void _StopAll(bbt::co::Deadline deadline);
     result<void> _DestroyService(const ObjectId& id,
                                  bbt::co::Deadline deadline,
-                                 bool uninstall = false);
+                                 bool uninstall = false, bool retain = false);
     result<void> _FinishService(const ObjectId& id, const char* operation,
                                 ObjectState incomplete_state);
     result<void> _DestroyComponent(const ObjectId& id,
-                                   bbt::co::Deadline deadline, bool uninstall = false);
+                                   bbt::co::Deadline deadline, bool uninstall = false, bool retain = false);
+    result<void> _DrainObject(const ObjectId& id, bbt::co::Deadline deadline,
+                              const char* operation, ObjectState incomplete);
+    void _FinishStop(const ObjectId& id);
     void _DestroyActor(const ObjectId& id, bbt::co::Deadline deadline);
     /**
      * 记录清理失败的原因，标记未完成并结束本次操作。

@@ -611,7 +611,7 @@ fw::ServiceOptions DocSvcOpts() {
 
 fw::AppOptions AppOpts() {
     return fw::AppOptions{}
-        .SetLimits(64, 64, 64, 64)
+        .SetAppLimits({64, 64, 64})
         .SetShutdownBudget(std::chrono::milliseconds{3000})
         .SetLifecycleBudget(std::chrono::milliseconds{3000})
         .SetNetworkLimits(inf::NetworkLimits{

@@ -81,7 +81,6 @@ bbt::framework::AppOptions BaseOptions() {
     limits.max_objects = 64;
     limits.max_bindings = 64;
     limits.max_observers = 64;
-    limits.observer_queue_capacity = 64;
     return bbt::framework::AppOptions{}
         .SetAppLimits(limits)
         .SetNetworkLimits(bbt::infra::NetworkLimits{

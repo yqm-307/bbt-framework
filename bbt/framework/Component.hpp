@@ -39,6 +39,8 @@ public:
     ObjectInfo Info() const;
 
 protected:
+    using detail::ObjectBase::SpawnTask;
+
     /**
      * @brief 受控构造，只接受 Registry 发放的 ConstructKey。
      */
@@ -85,16 +87,27 @@ protected:
      * @return 成功返回 ok；失败返回的错误即安装失败原因。
      */
     virtual result<void> OnInstall() { return result<void>::ok(); }
+
     /**
      * @brief 启动钩子，组件先于服务启动，按依赖拓扑顺序执行。
      *
-     * 调用点：CoApp::CoStart；CoInstallComponent 时 App 已处于
-     * Running 也会调用。在受管协程中执行，可挂起；失败时组件进入 Failed，
+     * 由 CoStart 或 CoStartObject 调用，安装不启动组件。
+     * 在受管协程中执行，可挂起；失败时组件进入 Failed，
      * 错误记入 LifecycleFailures。
      *
      * @return 成功返回 ok；失败返回的错误即启动失败原因。
      */
     virtual result<void> OnStart() { return result<void>::ok(); }
+
+    /**
+     * @brief 新接纳已关，协作确认组件到达暂停安全点。失败不进入 Paused。
+     */
+    virtual result<void> OnPause() { return result<void>::ok(); }
+
+    /**
+     * @brief 恢复组件；返回成功后重开接纳。
+     */
+    virtual result<void> OnResume() { return result<void>::ok(); }
 
     /**
      * @brief 停止应用或卸载组件时，在受管协程中停止该组件。

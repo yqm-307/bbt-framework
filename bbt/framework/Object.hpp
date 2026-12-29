@@ -22,6 +22,7 @@
 #include <vector>
 
 #include <bbt/coroutine/sync/WaitTypes.hpp>
+#include <bbt/coroutine/syntax/Async.hpp>
 
 #include <bbt/infra/common/NetworkTypes.hpp>
 
@@ -42,6 +43,35 @@ class CoApp;
  * @brief 能力组件基类（Component.hpp）。
  */
 class CoComponent;
+
+namespace detail {
+class Registry;
+struct StopSignal;
+}
+
+/**
+ * @brief 受管任务的协作停止信号，不拥有对象，不代表任务已经退出。
+ */
+class ObjectStopToken {
+public:
+    /**
+     * @brief 检查本对象是否已请求任务退出。
+     */
+    bool IsStopRequested() const noexcept;
+
+    /**
+     * @brief 在受管协程中等待停止请求。
+     * @param deadline 本次等待的绝对期限。
+     * @return Completed 表示收到停止请求；到期或取消仅结束本次等待。
+     */
+    bbt_co_async bbt::co::WaitStatus CoWaitStop(bbt::co::Deadline deadline = bbt::co::Deadline::max()) const;
+
+private:
+    explicit ObjectStopToken(std::shared_ptr<detail::StopSignal> signal) : m_signal(std::move(signal)) {}
+
+    std::shared_ptr<detail::StopSignal> m_signal;
+    friend class detail::Registry;
+};
 
 /**
  * @brief 受管对象的稳定逻辑标识；不是指针、fd 或协程 id。
@@ -67,8 +97,9 @@ enum class ObjectState {
      * 登记完成、OnInstall/绑定装配进行中。
      */
     Installing,
+
     /**
-     * OnInstall 成功；App 未 Running 时停在此态。
+     * OnInstall 成功，尚未激活。
      */
     Installed,
     /**
@@ -79,6 +110,11 @@ enum class ObjectState {
      * 已启动，可派发/借用。
      */
     Running,
+
+    /**
+     * 已拒新，等待暂停安全点确认。
+     */
+    Pausing,
     /**
      * OnPause 成功，拒新。
      */
@@ -808,8 +844,8 @@ struct OrderedIngressOptions {
 /**
  * @brief Service 安装选项。
  *
- * Validate 落实执行策略矩阵：Concurrent 要求 max_inflight > 0 且不创建
- * 串行队列；ActorSerial 要求 max_inflight > 0、MaxSerialKeys > 0 且
+ * 有 RPC 方法才要求 max_inflight > 0；Concurrent 不创建串行队列，
+ * ActorSerial 要求 MaxSerialKeys > 0 且
  * SerialQueueCapacity > 0；有序入口只允许 ActorSerial，启用时三项上限
  * 均为有限正值，禁用时均为 0。
  */
@@ -839,8 +875,9 @@ public:
         m_execution = p;
         return *this;
     }
+
     /**
-     * @brief 最大在途请求数（必须 >0，Install 校验）。
+     * @brief 最大在途请求数（服务声明 RPC 方法时必须为正）。
      */
     ServiceOptions& SetMaxInflight(std::size_t n) {
         m_max_inflight = n;
@@ -1058,9 +1095,8 @@ struct CleanupInfo {
      * 未归还的 borrow 数。
      */
     std::size_t pending_borrows = 0;
-    /**
-     * 未完成任务数（本切片恒 0）。
-     */
+
+    /* 尚未退出的受管任务数。 */
     std::size_t pending_tasks = 0;
     /**
      * 未派发回调数。

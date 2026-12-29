@@ -620,7 +620,7 @@ fw::AppOptions AppOpts(inf::NetworkLimits limits,
                        std::vector<fw::StaticRoute> routes,
                        std::string identity) {
     auto opts = fw::AppOptions{}
-                    .SetLimits(64, 64, 64, 64)
+                    .SetAppLimits({64, 64, 64})
                     .SetShutdownBudget(lifecycle_budget)
                     .SetLifecycleBudget(lifecycle_budget)
                     .SetNetworkLimits(std::move(limits))

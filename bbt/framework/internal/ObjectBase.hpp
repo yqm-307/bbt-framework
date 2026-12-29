@@ -64,6 +64,14 @@ protected:
     ObjectInfo _ObjectInfo() const;
 
     /**
+     * @brief 从受管协程为 Running 对象提交任务。关闭对象会通知任务退出并等待归还寿命租约。
+     * @param task_name 非空诊断名。
+     * @param task 回调自行响应停止信号，不能同步等待所属对象或 App 停止。
+     * @return 成功表示已接纳，配额或调度失败不保留租约。
+     */
+    result<void> SpawnTask(std::string_view task_name, std::function<void(ObjectStopToken)> task);
+
+    /**
      * Registry 在安装时回填非拥有身份（weak reg + id + generation）。
      */
     void _Bind(ObjectHandle handle) { m_handle = std::move(handle); }

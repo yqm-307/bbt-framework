@@ -163,6 +163,9 @@ public:
      */
     std::size_t hooks_in_flight = 0;
 
+    std::size_t managed_tasks_in_flight = 0;
+    std::shared_ptr<StopSignal> stop_signal;
+
     /* 仅在组件 OnStart 窗口内发放拨号源，复用调用方的绝对期限。 */
     std::optional<bbt::co::Deadline> component_start_deadline;
 
@@ -253,13 +256,13 @@ struct BindingLease {
 class Registry : public std::enable_shared_from_this<Registry> {
 public:
     /**
-     * @brief 容量与预算上限；0 表示该类资源不受本表限制。
+     * @brief 容量与预算上限；额度为 0 时不接纳对应资源。
      */
     struct Limits {
         std::size_t max_objects = 0;
         std::size_t max_bindings = 0;
         std::size_t max_observers = 0;
-        std::size_t observer_queue_capacity = 0;
+        std::size_t max_tasks = 0;
         std::chrono::milliseconds lifecycle_budget{0};
         std::chrono::milliseconds shutdown_budget{0};
     };
@@ -458,6 +461,13 @@ public:
     bool EraseBindingLocked(RegistryEntry& target,
                             const ObjectId& subject_id, std::uint64_t generation);
 
+    result<void> SpawnTask(const ObjectHandle& handle, std::string_view name,
+                           std::function<void(ObjectStopToken)> task);
+    void RequestObjectTaskStop(const ObjectId& id);
+    void RequestAllTaskStops();
+    result<void> DrainManagedTasks(const ObjectId& id, bbt::co::Deadline deadline);
+    bool IsManagedTaskExecution();
+
     /**
      * ---- hook 执行簿记（锁内）----
      * 有 hook 在受管协程中尚未到达真实终态（超时只结束等待，不预扣）。
@@ -490,6 +500,7 @@ public:
      * 条目不存在或 gate 已封（销毁中）→ false，调用方按 Closed 拒绝。
      */
     bool AcquireDispatchLease(const ObjectId& id);
+    bool CanDispatch(const ObjectId& id);
 
     /**
      * 归还成功取得的分发租约，同时释放共用的在途责任。
@@ -605,11 +616,16 @@ private:
         /**
          * 接收修改谓词状态的同一把锁，保证摘除与状态更新之间没有登记插入。
          */
-        void NotifyAll(std::unique_lock<std::mutex> lock, std::condition_variable& cv);
+        void NotifyAll(std::unique_lock<std::mutex> lock, std::condition_variable* cv = nullptr);
 
     private:
         std::vector<std::shared_ptr<bbt::co::sync::CoWaiter>> m_waiters;
     };
+
+    struct ManagedTask;
+    void SettleManagedTask(const ObjectId& id, std::uint64_t coroutine_id) noexcept;
+    void RecordTaskFailure(const ManagedTask& lease, const char* message) noexcept;
+    friend struct StopSignal;
 
     result<void> _WaitCoDrain(WaitList& waiters, const std::function<bool()>& ready,
                               bbt::co::Deadline deadline, const char* context);
@@ -629,6 +645,10 @@ private:
     void _WaitObserversDone(const std::function<bool()>& done) noexcept;
     WaitList m_borrow_waiters;
     WaitList m_observer_waiters;
+    WaitList m_task_waiters;
+    std::size_t m_managed_tasks_in_flight = 0;
+    bool m_task_admission_closed = false;
+    std::unordered_set<std::uint64_t> m_task_coroutines;
     static const char* KindPrefix(ObjectKind kind) noexcept;
 
     Limits m_limits;

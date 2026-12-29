@@ -57,68 +57,59 @@ CoServiceBase::RpcSendFn CoApp::_MakeEgress() {
     };
 }
 
-bbt_co_async result<void> CoApp::_StartNetworkPhase(bbt::co::Deadline deadline) {
-    std::map<std::string, InboundDispatcher::ServiceBinding> dispatch;
-    {
-        std::lock_guard<std::mutex> lk(m_net_mtx);
-        for (const auto& [name, description] : m_service_descriptions) {
-            const auto& ordered = description->options.OrderedIngress();
-
-            /**
-             * 首次装配才安装流授权。后续发布共享已有入口及其流状态。
-             */
-            if (ordered.enabled && !description->ordered_ingress) {
-                auto ingress = OrderedIngress::Create(OrderedIngressConfig{
-                    name, ordered.max_ordered_streams, ordered.max_cached_results,
-                    ordered.max_cached_result_bytes});
-                if (!ingress)
-                    return result<void>::err(std::move(ingress.error()));
-                for (const auto& g : m_pending_ordered_grants) {
-                    if (g.service != name)
-                        continue;
-                    if (auto r = ingress.value()->GrantStream(g); !r)
-                        return r;
-                }
-                description->ordered_ingress = std::move(ingress.value());
-            }
-
-            /**
-             * 实例、id 与诊断所需代次同在 Registry 锁内取得。每次发布单独绑定实例和租约，
-             * 已持有旧记录的派发继续使用原绑定。
-             */
-            std::unique_lock<std::mutex> rlk(m_registry->Mutex());
-            auto* e = m_registry->FindServiceLocked(name);
-            if (!e)
-                return result<void>::err(MakeError(ErrorCode::InternalError,
-                                                   "network bind: service entry vanished: " + name));
-            auto* svc = static_cast<CoServiceBase*>(e->object.get());
-            const ObjectId service_id = e->id;
-#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-            const auto service_generation = e->generation;
-#endif
-            rlk.unlock();
-            auto reg = m_registry;
-            InboundDispatcher::ServiceTarget target{
-                svc,
-                [reg, service_id] { return reg->AcquireDispatchLease(service_id); },
-                [reg, service_id] { reg->ReleaseDispatchLease(service_id); }};
-#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-            target.service_generation = service_generation;
-#endif
-            dispatch.emplace(name, InboundDispatcher::ServiceBinding{description, std::move(target)});
+result<void> CoApp::_PublishService(const ObjectId& id, InboundDispatcher& dispatcher) {
+    std::lock_guard net_lock(m_net_mtx);
+    std::lock_guard registry_lock(m_registry->Mutex());
+    const auto* e = m_registry->FindEntryLocked(id);
+    if (!e || e->gate_closed || (e->state != ObjectState::Running && e->state != ObjectState::Starting && e->state != ObjectState::Paused))
+        return result<void>::ok();
+    const auto& name = e->name;
+    const auto& description = m_service_descriptions.at(name);
+    const auto& ordered = description->options.OrderedIngress();
+    if (ordered.enabled && !description->ordered_ingress) {
+        auto ingress = OrderedIngress::Create(OrderedIngressConfig{
+            name, ordered.max_ordered_streams, ordered.max_cached_results,
+            ordered.max_cached_result_bytes});
+        if (!ingress)
+            return result<void>::err(std::move(ingress.error()));
+        for (const auto& g : m_pending_ordered_grants) {
+            if (g.service == name)
+                if (auto r = ingress.value()->GrantStream(g); !r)
+                    return r;
         }
-
-        /**
-         * 授权已由各服务的有序入口持有，清掉启动前暂存。
-         */
-        m_pending_ordered_grants.clear();
+        description->ordered_ingress = std::move(ingress.value());
     }
+    auto reg = m_registry;
+    InboundDispatcher::ServiceTarget target{
+        static_cast<CoServiceBase*>(e->object.get()),
+        [reg, id] { return reg->AcquireDispatchLease(id); },
+        [reg, id] { reg->ReleaseDispatchLease(id); }};
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    target.service_generation = e->generation;
+#endif
+    target.accepting = [reg, id] { return reg->CanDispatch(id); };
+    if (!dispatcher.AddService(name, {description, std::move(target)}))
+        return result<void>::err(MakeError(ErrorCode::InvalidArgument, "dispatch: service already published: " + name));
+    return result<void>::ok();
+}
+
+bbt_co_async result<void> CoApp::_StartNetworkPhase(bbt::co::Deadline deadline) {
+    auto dispatcher = std::make_shared<InboundDispatcher>(
+        std::map<std::string, InboundDispatcher::ServiceBinding>{}, m_dispatcher_totals);
+    std::vector<ObjectId> services;
+    {
+        std::lock_guard lock(m_registry->Mutex());
+        services = m_registry->ListIdsByKindLocked(ObjectKind::Service);
+    }
+    for (const auto& id : services)
+        if (auto r = _PublishService(id, *dispatcher); !r)
+            return r;
 
     /**
      * Publish 最后开放接纳：宿主 Start 之前 dispatcher 已可分发
      * （测试缝入站路径在宿主外驱动），真实入站在宿主 Start 后到达。
      */
-    m_runtime->Publish(std::make_shared<InboundDispatcher>(std::move(dispatch), m_dispatcher_totals));
+    m_runtime->Publish(std::move(dispatcher));
 
     auto r = m_network_host->Create();
     if (r)

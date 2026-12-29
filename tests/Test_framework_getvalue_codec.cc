@@ -61,7 +61,7 @@ using StubNetHost = framework_test::NetworkHostStub;
 std::shared_ptr<fw::CoApp> MakeApp() {
     return fw::MakeCoAppForTest(
         fw::AppOptions{}
-            .SetLimits(64, 64, 64, 64)
+            .SetAppLimits({64, 64, 64})
             .SetShutdownBudget(std::chrono::milliseconds{2000})
             .SetLifecycleBudget(std::chrono::milliseconds{2000}),
         fw::CoAppSeam{std::make_shared<StubNetHost>(), {}});

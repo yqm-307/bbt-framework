@@ -156,7 +156,6 @@ fw::AppOptions BaseOptions(std::string identity) {
     limits.max_objects = 64;
     limits.max_bindings = 64;
     limits.max_observers = 64;
-    limits.observer_queue_capacity = 64;
     return fw::AppOptions{}
         .SetAppLimits(limits)
         .SetNetworkLimits(inf::NetworkLimits{

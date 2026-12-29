@@ -9,13 +9,16 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 
 import rpc_v2_wire as wire
 
 NOT_FOUND = 11  # RPC_ERROR_CODE_NOT_FOUND in the pinned session_frame.proto.
+CLOSED = 4  # RPC_ERROR_CODE_CLOSED in the pinned session_frame.proto.
 
 
 class HostRuntimeTests(unittest.TestCase):
@@ -66,7 +69,55 @@ class HostRuntimeTests(unittest.TestCase):
 
     def test_two_services_on_one_listener_stop_independently(self):
         start = time.monotonic()
-        proc = subprocess.Popen([PROBE, "services"], stdin=subprocess.PIPE,
+        peer_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        peer_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        peer_sock.bind(("127.0.0.1", 0))
+        peer_sock.listen(4)
+        peer_sock.settimeout(0.2)
+        peer_port = peer_sock.getsockname()[1]
+        peer_stop = threading.Event()
+        peer_calls = []
+
+        def serve_peer():
+            while not peer_stop.is_set():
+                try:
+                    conn, _ = peer_sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    conn.settimeout(5.0)
+                    stream = wire.FrameStream(conn)
+                    try:
+                        epoch = wire.server_handshake(
+                            stream, "host-runtime-peer", 2000, 9911,
+                            expected_peer="host-runtime-probe")
+                        while not peer_stop.is_set():
+                            frame = stream.read(allow_eof=True)
+                            if frame is None:
+                                break
+                            if frame.get("kind") == wire.KIND_CALL:
+                                peer_calls.append((frame.get("service"), frame.get("method")))
+                                stream.send({
+                                    "kind": wire.KIND_RESPONSE,
+                                    "traffic": wire.TRAFFIC_SERVICE,
+                                    "session_epoch": epoch,
+                                    "request_id": frame["request_id"],
+                                    "service": frame["service"],
+                                    "method": frame["method"],
+                                    "reply": wire.REPLY_REQUIRED,
+                                    "request_schema": frame["request_schema"],
+                                    "response_schema": frame["response_schema"],
+                                    "outcome": "success",
+                                    "payload": struct.pack("<IBIi", 1, 2, 4, 29),
+                                })
+                    except Exception:
+                        break
+
+        peer_thread = threading.Thread(target=serve_peer, daemon=True)
+        peer_thread.start()
+        proc = subprocess.Popen([PROBE, "services", f"127.0.0.1:{peer_port}"], stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
         trace = bytearray()
         cursor = 0
@@ -92,20 +143,29 @@ class HostRuntimeTests(unittest.TestCase):
                         self.fail(f"child exited before {prefix!r}")
                     trace.extend(chunk)
 
-        def call(client, service, request_id):
+        def call(client, service, request_id, method="ping", budget_ms=1500):
             schema = "bbt.rpc.positional/v1"
-            reply = client.call(service, "ping", payload=b"\x00" * 4, request_id=request_id,
-                                request_schema=schema, response_schema=schema, budget_ms=1500)
+            reply = client.call(service, method, payload=b"\x00" * 4, request_id=request_id,
+                                request_schema=schema, response_schema=schema, budget_ms=budget_ms)
             self.assertEqual((reply.get("service"), reply.get("method"), reply.get("request_id")),
-                             (service, "ping", request_id), reply)
+                             (service, method, request_id), reply)
             return reply
 
-        def check_ping(client, service, request_id, value):
-            reply = call(client, service, request_id)
+        def check_value(reply, value):
             self.assertEqual(reply.get("outcome"), "success", reply)
             # Positional wire: one arg, signed-int tag, 4-byte value, all little endian.
             self.assertEqual(reply.get("payload"), struct.pack("<IBIi", 1, 2, 4, value), reply)
-            print(f"RPC {service}/{request_id}: {value}", flush=True)
+            print(f"RPC {reply['service']}/{reply['request_id']}: {value}", flush=True)
+
+        def check_ping(client, service, request_id, value):
+            check_value(call(client, service, request_id), value)
+
+        def check_rejected(client, service, request_id, code):
+            reply = call(client, service, request_id)
+            error = wire.error_of(reply)
+            self.assertIsNotNone(error, reply)
+            self.assertEqual(error.get("code"), code, reply)
+            print(f"RPC {service}/{request_id}: rejected ({code})", flush=True)
 
         try:
             ready = expect_line(b"ready=127.0.0.1:")
@@ -114,21 +174,53 @@ class HostRuntimeTests(unittest.TestCase):
                 self.assertNotEqual(client.handshake(expected_peer="host-runtime-probe"), 0)
                 check_ping(client, "probe.first", "first-before", 17)
                 check_ping(client, "probe.second", "second-before", 29)
+                proc.stdin.write(b"p")
+                expect_line(b"first-paused")
+                check_rejected(client, "probe.first", "first-paused", CLOSED)
+                check_ping(client, "probe.second", "second-during-pause", 29)
+                proc.stdin.write(b"r")
+                expect_line(b"first-resumed")
+                check_ping(client, "probe.first", "first-resumed", 17)
+                proc.stdin.write(b"t")
+                expect_line(b"first-stopped")
+                check_ping(client, "probe.second", "second-after-stop", 29)
                 proc.stdin.write(b"u")
                 expect_line(b"first-uninstalled")
                 # Still on the original TCP session with the same listener.
                 check_ping(client, "probe.second", "second-after", 29)
-                removed = call(client, "probe.first", "first-after")
-                error = wire.error_of(removed)
-                self.assertIsNotNone(error, removed)
-                self.assertEqual(error.get("code"), NOT_FOUND, removed)
-                print("RPC probe.first/first-after: NotFound", flush=True)
+                check_rejected(client, "probe.first", "first-after", NOT_FOUND)
+                with (closing(wire.V2Client(port, "host-runtime-held", timeout=5)) as held_client,
+                      ThreadPoolExecutor(max_workers=1) as executor):
+                    self.assertNotEqual(held_client.handshake(expected_peer="host-runtime-probe"), 0)
+                    held = executor.submit(call, held_client, "probe.second", "held-across-hot-start", "hold", 4500)
+                    expect_line(b"held-request-entered")
+                    proc.stdin.write(b"h")
+                    expect_line(b"hot-installed")
+                    check_rejected(client, "probe.hot", "hot-not-started", NOT_FOUND)
+                    check_rejected(client, "probe.failed", "bad-not-started", NOT_FOUND)
+                    check_ping(client, "probe.second", "second-after-install", 29)
+                    proc.stdin.write(b"a")
+                    expect_line(b"hot-started failed-phase=start")
+                    check_rejected(client, "probe.failed", "bad-failed", NOT_FOUND)
+                    check_ping(client, "probe.hot", "hot-started", 41)
+                    check_value(call(client, "probe.hot", "hot-outbound", "forward"), 29)
+                    self.assertEqual(peer_calls, [("probe.peer", "ping")])
+                    check_ping(client, "probe.second", "second-after-failure", 29)
+                    self.assertFalse(held.done(), "the pre-existing handler must still be held")
+                    proc.stdin.write(b"x")
+                    expect_line(b"failed-uninstalled")
+                    check_value(held.result(timeout=5), 29)
+                    check_ping(client, "probe.hot", "hot-after-cleanup", 41)
+                    check_ping(client, "probe.second", "second-after-cleanup", 29)
             proc.stdin.write(b"s")
             tail, _ = proc.communicate(timeout=5)
             trace.extend(tail)
             self.assertEqual(proc.returncode, 0, trace)
             self.assertRegex(trace, rb"app-stopped-before-engine\n(?:[^\n]*\n)*host=0 runs=1 native-main=1 pending=0\nengine-stopped")
         finally:
+            peer_stop.set()
+            peer_sock.close()
+            peer_thread.join(timeout=2)
             if proc.poll() is None:
                 proc.kill()
                 tail, _ = proc.communicate(timeout=2)

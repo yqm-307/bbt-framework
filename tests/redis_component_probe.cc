@@ -133,7 +133,7 @@ bbt_co_async int bbtco_main(int argc, char** argv) {
         auto app = fw::CoApp::Create(fw::AppOptions{}
                                          .Listen("127.0.0.1:0")
                                          .SetLocalIdentity("redis-component-probe")
-                                         .SetLimits(64, 64, 64, 64)
+                                         .SetAppLimits({64, 64, 64})
                                          .SetNetworkLimits({64, 64, 16 * 1024, 64 * 1024, 3000ms})
                                          .SetLifecycleBudget(5s)
                                          .SetShutdownBudget(3s),

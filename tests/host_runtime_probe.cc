@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -28,6 +29,7 @@ namespace {
 std::thread::id g_main_thread;
 std::atomic<int> g_runs{0};
 std::atomic<bool> g_native_main{true};
+std::atomic<bool> g_release_held_request{false};
 
 /* 仅在 Run 期间借用观测，返回前锁内清空避免悬空。 */
 std::mutex g_engine_mutex;
@@ -58,28 +60,131 @@ bbt_co_async bool ReadCommand(char expected) {
     return ::read(STDIN_FILENO, &cmd, 1) == 1 && cmd == expected;
 }
 
-template <int Reply> class ProbeService final : public fw::CoService<> {
+class HotDependency final : public fw::CoComponent {
+public:
+    struct Options {};
+    HotDependency(fw::detail::ConstructKey key, Options) : fw::CoComponent(key) {}
+
+protected:
+    ~HotDependency() noexcept override = default;
+    friend class fw::detail::Registry;
+};
+
+template <int Reply> class ProbeService final : public fw::CoService<HotDependency> {
 public:
     static constexpr std::string_view kServiceName = Reply == 17 ? "probe.first" : "probe.second";
-    explicit ProbeService(fw::detail::ConstructKey key) : fw::CoService<>(key) {}
+    explicit ProbeService(fw::detail::ConstructKey key) : fw::CoService<HotDependency>(key) {}
     fw::CoRpcResp Ping(fw::CoRpcReq) { return fw::CoRpcResp::From(std::int32_t{Reply}); }
-    static constexpr auto kRpcMethods = fw::RpcMethods(fw::Method<&ProbeService::Ping>("ping"));
+    bbt_co_async fw::CoRpcResp Forward(fw::CoRpcReq request) {
+        auto reply = bbt_co_await this->call("probe.peer", "ping", request);
+        return reply ? std::move(reply.value()) : fw::CoRpcResp::Error(reply.error());
+    }
+    bbt_co_async fw::CoRpcResp Hold(fw::CoRpcReq) {
+        std::puts("held-request-entered");
+        const auto deadline = std::chrono::steady_clock::now() + 4s;
+        while (!g_release_held_request.load() && std::chrono::steady_clock::now() < deadline)
+            bbtco_sleep(1);
+        if (!g_release_held_request.load())
+            return fw::CoRpcResp::Error(fw::MakeError(fw::ErrorCode::TimedOut, "test did not release held request"));
+        return fw::CoRpcResp::From(std::int32_t{Reply});
+    }
+    static constexpr auto kRpcMethods = fw::RpcMethods(fw::Method<&ProbeService::Ping>("ping"),
+                                                       fw::Method<&ProbeService::Forward>("forward"),
+                                                       fw::Method<&ProbeService::Hold>("hold"));
 
 protected:
     ~ProbeService() noexcept override = default;
+    fw::result<void> OnStart() override {
+        if constexpr (Reply == -1)
+            return fw::result<void>::err(fw::MakeError(fw::ErrorCode::InternalError, "injected hot service start failure"));
+        return fw::result<void>::ok();
+    }
 
 private:
     friend class fw::detail::Registry;
 };
 
+bbt_co_async int RunHotServices(const std::shared_ptr<fw::CoApp>& app) {
+    fw::ServiceTypeSpec spec;
+    spec.RequireRole<HotDependency>("cache");
+    auto good_type = app->RegisterServiceType<ProbeService<41>>("hot.good", spec);
+    auto bad_type = app->RegisterServiceType<ProbeService<-1>>("hot.bad", spec);
+    auto dep_type = app->RegisterComponentType<HotDependency>("hot.dependency");
+    if (!good_type || !bad_type || !dep_type)
+        return Fail("register hot types");
+    const auto options = fw::ServiceOptions{}.SetMaxInflight(4);
+    auto good = bbt_co_await app->CoCreateService(good_type.value(), "probe.hot", options);
+    if (!good)
+        return Fail(good.error().message.c_str());
+    auto bad = bbt_co_await app->CoCreateService(bad_type.value(), "probe.failed", options);
+    if (!bad)
+        return Fail(bad.error().message.c_str());
+    auto dep = bbt_co_await app->CoCreateComponent(dep_type.value(), "probe.cache", HotDependency::Options{});
+    if (!dep)
+        return Fail(dep.error().message.c_str());
+    const auto state_is = [](const fw::result<fw::ObjectHandle>& object, fw::ObjectState state) {
+        if (!object)
+            return false;
+        const auto info = object.value().Info();
+        return info && info.value().state == state;
+    };
+    if (!state_is(good, fw::ObjectState::Installed) || !state_is(bad, fw::ObjectState::Installed) ||
+        !state_is(dep, fw::ObjectState::Installed))
+        return Fail("hot objects must remain Installed before explicit start");
+    std::puts("hot-installed");
+    if (!(bbt_co_await ReadCommand('a')))
+        return Fail("missing hot activation command");
+    if (!(bbt_co_await app->CoBindRole(good.value(), "cache", dep.value())) ||
+        !(bbt_co_await app->CoBindRole(bad.value(), "cache", dep.value())) ||
+        !(bbt_co_await app->CoStartObject(dep.value())))
+        return Fail("wire or start hot dependency");
+    auto failed = bbt_co_await app->CoStartObject(bad.value());
+    if (failed || failed.error().message.find("injected hot service start failure") == std::string::npos ||
+        !state_is(bad, fw::ObjectState::Failed))
+        return Fail("hot failure must be isolated in Failed");
+    const auto failures = app->LifecycleFailures();
+    if (std::none_of(failures.begin(), failures.end(), [&](const fw::LifecycleFailure& record) {
+            return record.object_id == bad.value().Id() && record.generation == bad.value().Generation() &&
+                   record.phase == "start" && record.code == fw::ErrorCode::InternalError;
+        }))
+        return Fail("missing start failure for exact hot object and generation");
+    if (!(bbt_co_await app->CoStartObject(good.value())) || !state_is(good, fw::ObjectState::Running))
+        return Fail("independent hot service failed to start");
+    std::puts("hot-started failed-phase=start");
+    if (!(bbt_co_await ReadCommand('x')) || !(bbt_co_await app->CoUninstall(bad.value())) ||
+        app->FindService("probe.failed"))
+        return Fail("failed hot service must be explicitly uninstallable");
+    std::puts("failed-uninstalled");
+    return 0;
+}
+
 bbt_co_async int RunServices(const std::shared_ptr<fw::CoApp>& app) {
     std::printf("ready=%s\n", app->BoundEndpoint().c_str());
+    auto first = app->FindService("probe.first");
+    if (!first || !(bbt_co_await ReadCommand('p')))
+        return Fail("missing first service or pause command");
+    auto paused = bbt_co_await app->CoPauseObject(first.value());
+    if (!paused || first.value().Info().value().state != fw::ObjectState::Paused)
+        return Fail("first service did not confirm its pause safe point");
+    std::puts("first-paused");
+    if (!(bbt_co_await ReadCommand('r')) || !(bbt_co_await app->CoResumeObject(first.value())))
+        return Fail("first service resume failed");
+    std::puts("first-resumed");
+    if (!(bbt_co_await ReadCommand('t')) || !(bbt_co_await app->CoStopObject(first.value())) ||
+        first.value().Info().value().state != fw::ObjectState::Stopped)
+        return Fail("first service stop failed");
+    std::puts("first-stopped");
     if (!(bbt_co_await ReadCommand('u')))
         return Fail("missing uninstall command");
     auto removed = bbt_co_await app->CoUninstallService<ProbeService<17>>();
     if (!removed || app->FindService("probe.first") || !app->FindService("probe.second"))
         return Fail(removed ? "service registry not updated" : removed.error().message.c_str());
     std::puts("first-uninstalled");
+    if (!(bbt_co_await ReadCommand('h')))
+        return Fail("missing hot install command");
+    if (const auto status = bbt_co_await RunHotServices(app); status != 0)
+        return status;
+    g_release_held_request.store(true);
     if (!(bbt_co_await ReadCommand('s')))
         return Fail("missing stop command");
     auto stopped = bbt_co_await app->CoStop();
@@ -126,11 +231,13 @@ bbt_co_async int ProbeMain(int argc, char** argv) {
     if (mode == "pending")
         return bbt_co_await RunPending();
 
-    const auto listen = argc == 3 ? std::string("127.0.0.1:") + argv[2] : "127.0.0.1:0";
+    const auto listen = (mode == "conflict" && argc == 3) ? std::string("127.0.0.1:") + argv[2] : "127.0.0.1:0";
+    auto routes = std::make_shared<fw::DynamicRouteTable>();
     fw::AppLimits limits{64, 64, 64, 64};
     auto app = fw::CoApp::Create(fw::AppOptions{}
                                      .Listen(listen)
                                      .SetAppLimits(limits)
+                                     .SetDynamicRoutes(routes)
                                      .SetNetworkLimits({64, 64, 16 * 1024, 64 * 1024, 3000ms})
                                      .SetLifecycleBudget(10s)
                                      .SetShutdownBudget(3s)
@@ -153,8 +260,11 @@ bbt_co_async int ProbeMain(int argc, char** argv) {
     }
     if (!started)
         return Fail(started.error().message.c_str());
-    if (mode == "services")
+    if (mode == "services") {
+        if (argc != 3 || !routes->Replace("probe.peer", 1, {argv[2]}))
+            return Fail("configure outbound peer route");
         return bbt_co_await RunServices(app);
+    }
 
     /**
      * 仅测试包装在等待登记回调里消费此 TLS 标志，避免依赖固定 sleep。

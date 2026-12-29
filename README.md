@@ -55,7 +55,7 @@ bbt::framework::AppLimits limits;
 limits.max_objects = 64;
 limits.max_bindings = 64;
 limits.max_observers = 64;
-limits.observer_queue_capacity = 64;
+limits.max_tasks = 64;
 auto app = bbt::framework::CoApp::Create(
     bbt::framework::AppOptions{}
         .SetAppLimits(limits)
@@ -80,8 +80,8 @@ auto stopped = bbt_co_await app->CoStop();
 return stopped ? waited : stopped;
 ```
 
-- 对象只能经 `CoApp::CoInstall*` 创建。业务不能栈构造、`new` 或 `make_shared`。
-- `AppLimits::observer_queue_capacity` 当前只参与启动的正值校验，观察派发不据此限制队列。
+- 对象只能经 `CoApp` 的注册与装配入口创建。业务不能栈构造、`new` 或 `make_shared`。
+- 不启用网络的应用可直接使用 `AppOptions{}` 默认额度与预算，无需配置 RPC、监听或观察队列。
 - 配置监听时必须给非零 `SetNetworkLimits`：`bbt::infra::NetworkLimits` 默认全零，
   会被 `CoStart` 的网络配置校验以 `max_connections out of range` 拒绝。
 - `Co` 前缀方法必须在受管协程内调用，宿主/非协程上下文返回 `InvalidContext`。

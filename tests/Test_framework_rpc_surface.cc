@@ -220,7 +220,7 @@ using StubNetHost = framework_test::NetworkHostStub;
 
 fw::AppOptions AppOpts() {
     return fw::AppOptions{}
-        .SetLimits(64, 64, 64, 64)
+        .SetAppLimits({64, 64, 64})
         .SetShutdownBudget(std::chrono::milliseconds{2000})
         .SetLifecycleBudget(std::chrono::milliseconds{2000})
         .SetNetworkLimits(bbt::infra::NetworkLimits{

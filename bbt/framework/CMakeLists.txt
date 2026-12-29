@@ -21,6 +21,7 @@ add_library(bbt_framework STATIC
     host/InfraHttpHost.cc
     host/Object.cc
     host/Registry.cc
+    host/ObjectTasks.cc
     host/RequestScope.cc
     host/RpcBridge.cc
     host/Service.cc)

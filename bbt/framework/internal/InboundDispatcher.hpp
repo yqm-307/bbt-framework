@@ -113,6 +113,7 @@ public:
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
         std::uint64_t service_generation{0};
 #endif
+        std::function<bool()> accepting{};
     };
 
     struct ServiceBinding {
@@ -150,6 +151,7 @@ public:
      * 已经进入处理函数的请求由服务卸载流程等待，此处不等待。
      */
     void RemoveService(const std::string& service);
+    bool AddService(const std::string& service, ServiceBinding binding);
 
     /**
      * 在受管协程内调用（infra 派发的 handler 上下文）。完成 envelope

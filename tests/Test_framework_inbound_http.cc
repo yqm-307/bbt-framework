@@ -1097,7 +1097,7 @@ AppBox StartApp(std::chrono::milliseconds incoming_timeout,
              limits, step_budget, routed, send = std::move(send)]() mutable {
                 try {
                     auto opts = fw::AppOptions{}
-                                    .SetLimits(64, 64, 64, 64)
+                                    .SetAppLimits({64, 64, 64})
                                     .SetShutdownBudget(step_budget)
                                     .SetLifecycleBudget(step_budget)
                                     .SetNetworkLimits(limits)
@@ -1174,7 +1174,7 @@ AppBox StartDispatchApp(const std::function<fw::result<void>(fw::CoApp&)>& regis
     const auto app_slot = box.app_slot;
     BOOST_REQUIRE(RunInManagedCoroutine([app_slot] {
         auto options = fw::AppOptions{}
-                           .SetLimits(64, 64, 64, 64)
+                           .SetAppLimits({64, 64, 64})
                            .SetShutdownBudget(std::chrono::milliseconds{2000})
                            .SetLifecycleBudget(std::chrono::milliseconds{2000})
                            .SetNetworkLimits(Limits(kWait))

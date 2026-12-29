@@ -403,7 +403,7 @@ fw::ServiceOptions ConcurrentOpts(std::size_t max_inflight) {
  */
 fw::AppOptions AppOpts(std::chrono::milliseconds lifecycle_budget) {
     return fw::AppOptions{}
-        .SetLimits(64, 64, 64, 64)
+        .SetAppLimits({64, 64, 64})
         .SetShutdownBudget(lifecycle_budget)
         .SetLifecycleBudget(lifecycle_budget)
         .SetNetworkLimits(inf::NetworkLimits{
