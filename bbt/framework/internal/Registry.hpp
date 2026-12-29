@@ -38,6 +38,7 @@
 
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 #include <bbt/coroutine/sync/WaitTypes.hpp>
+#include <bbt/coroutine/syntax/Async.hpp>
 
 #include <bbt/framework/Address.hpp>
 #include <bbt/framework/Object.hpp>
@@ -47,6 +48,10 @@
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
 #include <bbt/framework/internal/DiagHooks.hpp>
 #endif
+
+namespace bbt::infra::net {
+class ISource;
+}
 
 namespace bbt::framework {
 
@@ -141,6 +146,9 @@ public:
      * 超时不预扣，收口须等真实终态。
      */
     std::size_t hooks_in_flight = 0;
+
+    /* 仅在组件 OnStart 窗口内发放拨号源，复用调用方的绝对期限。 */
+    std::optional<bbt::co::Deadline> component_start_deadline;
 
     /* 收口重试跳过已完成的 hook，包括等待超时后才成功的 OnStop。 */
     bool stop_hook_done = false;
@@ -469,6 +477,9 @@ public:
      */
     static std::shared_ptr<Registry> FromObjectHandle(const ObjectHandle& handle) noexcept;
 
+    void SetNetworkOwner(const std::shared_ptr<CoApp>& app) { m_network_owner = app; }
+    bbt_co_async result<std::shared_ptr<bbt::infra::net::ISource>> BorrowNetworkSource(const ObjectHandle& subject);
+
     /**
      * 入站业务执行 RAII：构造时在当前协程登记，析构时注销并释放 Registry
      * 强引用。registry 为空或当前不在协程上下文时登记为空操作。
@@ -552,6 +563,9 @@ public:
     static void DeleteManaged(T* p) noexcept;
 
 private:
+    /* 创建 App 时安装一次；迟到的 hook 不得反向保活 App。 */
+    std::weak_ptr<CoApp> m_network_owner;
+
     class WaitList {
     public:
         bbt::co::WaitStatus WaitUntilReady(std::mutex& mutex,

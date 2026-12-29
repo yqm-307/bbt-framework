@@ -25,6 +25,10 @@
 #include <bbt/framework/OrderedSession.hpp>
 #include <bbt/framework/Result.hpp>
 
+namespace bbt::infra::net {
+class ISource;
+}
+
 namespace bbt::framework {
 
 class CoApp;
@@ -52,6 +56,7 @@ using RpcSendAppFn = std::function<result<bbt::infra::rpc::Response>(
 struct CoAppSeam {
     std::shared_ptr<INetworkHost> host;
     RpcSendAppFn rpc_send;
+    std::shared_ptr<bbt::infra::net::ISource> network_source{};
 };
 
 /**

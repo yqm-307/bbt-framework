@@ -189,7 +189,7 @@ protected:
     /**
      * infra 关闭是同步契约：Close() 返回即物理释放、幂等、noexcept。
      */
-    result<void> OnStop() override {
+    result<void> OnStop(bbt::co::Deadline) override {
         m_s->close_calls.fetch_add(1);
         if (m_s->on_close)
             m_s->on_close();
@@ -774,7 +774,7 @@ protected:
         m_s->start_calls.fetch_add(1);
         throw std::runtime_error("start threw");
     }
-    result<void> OnStop() override {
+    result<void> OnStop(bbt::co::Deadline) override {
         m_s->close_calls.fetch_add(1);
         m_s->closed.store(true);
         return result<void>::ok();

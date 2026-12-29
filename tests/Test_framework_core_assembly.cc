@@ -122,7 +122,7 @@ protected:
         ++start_count;
         return result<void>::ok();
     }
-    result<void> OnStop() override {
+    result<void> OnStop(bbt::co::Deadline) override {
         ++stop_count;
         return result<void>::ok();
     }
@@ -318,7 +318,7 @@ protected:
         }
         return result<void>::ok();
     }
-    result<void> OnStop() override {
+    result<void> OnStop(bbt::co::Deadline) override {
         if (bbt::co::GetLocalCoroutineId() != 0)
             ++s_onstop_co;
         return result<void>::ok();
@@ -376,7 +376,7 @@ protected:
         s_order.push_back("start:" + std::to_string(m_tag));
         return result<void>::ok();
     }
-    result<void> OnStop() override {
+    result<void> OnStop(bbt::co::Deadline) override {
         if (bbt::co::GetLocalCoroutineId() != 0)
             ++s_stop_co;
         const int ms = s_suspend_ms.load();
@@ -424,7 +424,7 @@ protected:
         DepComponent::s_order.push_back("start:U");
         return result<void>::ok();
     }
-    result<void> OnStop() override {
+    result<void> OnStop(bbt::co::Deadline) override {
         std::lock_guard<std::mutex> lk(DepComponent::s_order_mtx);
         DepComponent::s_order.push_back("stop:U");
         return result<void>::ok();
@@ -751,7 +751,7 @@ public:
 protected:
     ~PhaseService() noexcept override = default;
 
-    result<void> OnStop() override {
+    result<void> OnStop(bbt::co::Deadline) override {
         s_stop_seq.store(s_seq.fetch_add(1, std::memory_order_relaxed) + 1,
                          std::memory_order_relaxed);
         ++s_stop_entered;
@@ -1759,7 +1759,7 @@ protected:
             s_start_gate->Wait();
         return result<void>::ok();
     }
-    result<void> OnStop() override {
+    result<void> OnStop(bbt::co::Deadline) override {
         if (bbt::co::GetLocalCoroutineId() != 0)
             s_onstop_co.store(true);
         ++s_onstop_entered;
@@ -2270,7 +2270,7 @@ public:
 
 protected:
     ~StopCtlComponent() noexcept override = default;
-    result<void> OnStop() override {
+    result<void> OnStop(bbt::co::Deadline) override {
         ++s_stop_calls;
         {
             std::lock_guard<std::mutex> lk(s_mtx);
@@ -2318,7 +2318,7 @@ protected:
         s_order.push_back("start:" + std::to_string(m_tag));
         return result<void>::ok();
     }
-    result<void> OnStop() override {
+    result<void> OnStop(bbt::co::Deadline) override {
         std::lock_guard<std::mutex> lk(s_order_mtx);
         s_order.push_back("stop:" + std::to_string(m_tag));
         if (s_fail_tag.load(std::memory_order_relaxed) == m_tag)
@@ -2346,7 +2346,7 @@ public:
 
 protected:
     ~DepRetainService() noexcept override = default;
-    result<void> OnStop() override {
+    result<void> OnStop(bbt::co::Deadline) override {
         ++s_stop;
         return result<void>::ok();
     }
@@ -2414,7 +2414,7 @@ private:
 
 protected:
     ~GateStopComponent() noexcept override = default;
-    result<void> OnStop() override {
+    result<void> OnStop(bbt::co::Deadline) override {
         s_stop_enter.Open();
         if (s_stop_release)
             s_stop_release->Wait();
@@ -2964,7 +2964,7 @@ public:
 
 protected:
     ~DrainRetryService() noexcept override { ++s_destroyed; }
-    result<void> OnStop() override {
+    result<void> OnStop(bbt::co::Deadline) override {
         ++s_onstop;
         return result<void>::ok();
     }
@@ -3090,7 +3090,7 @@ public:
 
 protected:
     ~ClosingService() noexcept override = default;
-    result<void> OnStop() override {
+    result<void> OnStop(bbt::co::Deadline) override {
         ++s_onstop_entered;
         if (s_gate)
             s_gate->Wait();

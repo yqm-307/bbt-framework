@@ -20,11 +20,13 @@ ComponentHandle<C> MakeComponentHandle(ComponentBindingSnapshot binding) {
 
 template <class C>
 ComponentBorrow<C>::~ComponentBorrow() noexcept {
-    _Release();
+    Release();
 }
 
 template <class C>
-C& ComponentBorrow<C>::Get() const noexcept {
+C& ComponentBorrow<C>::Get() const {
+    if (!Valid())
+        throw std::logic_error("component borrow is no longer valid");
     return *m_obj;
 }
 
@@ -67,7 +69,7 @@ ComponentBorrow<C>::ComponentBorrow(ComponentBorrow&& o) noexcept
 template <class C>
 ComponentBorrow<C>& ComponentBorrow<C>::operator=(ComponentBorrow&& o) noexcept {
     if (this != &o) {
-        _Release();
+        Release();
         m_binding = std::move(o.m_binding);
         m_obj = o.m_obj;
         o.m_obj = nullptr;
@@ -76,9 +78,9 @@ ComponentBorrow<C>& ComponentBorrow<C>::operator=(ComponentBorrow&& o) noexcept 
 }
 
 template <class C>
-void ComponentBorrow<C>::_Release() noexcept {
-    m_binding.reset();
+void ComponentBorrow<C>::Release() noexcept {
     m_obj = nullptr;
+    m_binding.reset();
 }
 
 template <class C>

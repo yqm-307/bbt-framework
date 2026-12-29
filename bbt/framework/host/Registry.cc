@@ -849,8 +849,10 @@ void Registry::_NoteExecutionSettled(const ObjectId& id, bool stop_completed,
             e->stop_hook_done = true;
         if (e && e->hooks_in_flight > 0)
             --e->hooks_in_flight;
-        if (e && e->hooks_in_flight == 0)
+        if (e && e->hooks_in_flight == 0) {
+            e->component_start_deadline.reset();
             w = e->hook_settled_waiter;
+        }
     }
     /**
      * Notify 在锁外：Notify 链路会触发协程唤醒/驱动回调，不阻塞 Registry

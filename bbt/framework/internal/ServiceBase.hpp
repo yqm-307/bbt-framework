@@ -124,11 +124,16 @@ protected:
      * @return 第一个返回的错误会中止恢复，后续服务保持原状态。
      */
     virtual result<void> OnResume() { return result<void>::ok(); }
+
     /**
      * @brief 停止应用或卸载服务时，在已有借用归还后调用。
+     * @param deadline 本轮停止或卸载的绝对期限；重试使用新一轮的期限。
      * @return 失败时记录 LifecycleFailures 并保留服务，以便重试。
      */
-    virtual result<void> OnStop() { return result<void>::ok(); }
+    virtual result<void> OnStop(bbt::co::Deadline deadline) {
+        (void)deadline;
+        return result<void>::ok();
+    }
     /**
      * @brief 卸载钩子，在 OnStop 之后、服务登记移除前执行。
      *

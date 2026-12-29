@@ -188,7 +188,8 @@ public:
             return fw::result<void>::err(std::move(b.error()));
         const inf::CallOptions o{
             std::chrono::steady_clock::now() + kRedisConnectBudget};
-        auto connected = bbt_co_await b.value().Get().Connect(o);
+        auto connected = bbt_co_await b.value().Get().WithClient(
+            [&](auto& cli) { return bbt_co_await cli.Connect(o); });
         if (!connected)
             return fw::result<void>::err(std::move(connected.error()));
         return fw::result<void>::ok();
@@ -232,17 +233,24 @@ public:
         /**
          * 真实双写：Redis SET 与 Mongo 写入都确认才回复成功；两者不具备原子性。
          */
-        if (auto r = bbt_co_await cache_b.value().Get().Set(key, value, o); !r)
+        if (auto r = bbt_co_await cache_b.value().Get().WithClient(
+                [&](auto& cli) { return bbt_co_await cli.Set(key, value, o); });
+            !r)
             return fw::CoRpcResp::Error(r.error());
-        auto& mongo = docs_b.value().Get();
-        auto changed = bbt_co_await mongo.UpdateOne(DocKey(key), DocSet(value), o);
+        auto coll = docs_b.value().Get().DefaultCollection();
+        if (!coll)
+            return fw::CoRpcResp::Error(coll.error());
+        auto changed = bbt_co_await coll.value()->UpdateOne(DocKey(key), DocSet(value), o);
         if (!changed)
             return fw::CoRpcResp::Error(changed.error());
         if (!changed.value().acknowledged || !changed.value().matched_count.has_value())
             return fw::CoRpcResp::Error(fw::MakeError(fw::ErrorCode::OutcomeUnknown, "storage.put: mongo match count unknown"));
         if (*changed.value().matched_count == 0) {
-            if (auto inserted = bbt_co_await mongo.InsertOne(DocValue(key, value), o); !inserted)
+            auto inserted = bbt_co_await coll.value()->InsertOne(DocValue(key, value), o);
+            if (!inserted)
                 return fw::CoRpcResp::Error(inserted.error());
+            if (!inserted.value().acknowledged)
+                return fw::CoRpcResp::Error(fw::MakeError(fw::ErrorCode::OutcomeUnknown, "storage.put: mongo insert unacknowledged"));
         }
         std::printf("[svc_a] put key=%s (redis+mongo)\n", key.c_str());
         return fw::CoRpcResp::From(value);
@@ -273,13 +281,16 @@ public:
         /**
          * 真实读路径：Redis GET 命中即回；miss 回退 Mongo FindOne。
          */
-        auto hit = bbt_co_await cache_b.value().Get().Get(args.value(), o);
+        auto hit = bbt_co_await cache_b.value().Get().WithClient(
+            [&](auto& cli) { return bbt_co_await cli.Get(args.value(), o); });
         if (!hit)
             return fw::CoRpcResp::Error(hit.error());
         if (hit.value().has_value())
             return fw::CoRpcResp::From(hit.value().value());
-        auto doc = bbt_co_await docs_b.value().Get().FindOne(
-            DocKey(args.value()), o);
+        auto coll = docs_b.value().Get().DefaultCollection();
+        if (!coll)
+            return fw::CoRpcResp::Error(coll.error());
+        auto doc = bbt_co_await coll.value()->FindOne(DocKey(args.value()), o);
         if (!doc)
             return fw::CoRpcResp::Error(doc.error());
         if (doc.value().has_value()) {
@@ -317,14 +328,19 @@ public:
         if (!budget)
             return fw::CoRpcResp::Error(budget.error());
         const inf::CallOptions& o = budget.value();
-        auto rn = bbt_co_await cache_b.value().Get().Delete({args.value()}, o);
+        auto rn = bbt_co_await cache_b.value().Get().WithClient(
+            [&](auto& cli) { return bbt_co_await cli.Delete({args.value()}, o); });
         if (!rn)
             return fw::CoRpcResp::Error(rn.error());
-        auto mn = bbt_co_await docs_b.value().Get().DeleteOne(
-            DocKey(args.value()), o);
+        auto coll = docs_b.value().Get().DefaultCollection();
+        if (!coll)
+            return fw::CoRpcResp::Error(coll.error());
+        auto mn = bbt_co_await coll.value()->DeleteOne(DocKey(args.value()), o);
         if (!mn)
             return fw::CoRpcResp::Error(mn.error());
-        const bool removed = rn.value() > 0 || mn.value() > 0;
+        if (!mn.value().acknowledged || !mn.value().deleted_count.has_value())
+            return fw::CoRpcResp::Error(fw::MakeError(fw::ErrorCode::OutcomeUnknown, "storage.del: mongo delete count unknown"));
+        const bool removed = rn.value() > 0 || *mn.value().deleted_count > 0;
         return fw::CoRpcResp::From(static_cast<std::int32_t>(removed ? 1 : 0));
     }
 

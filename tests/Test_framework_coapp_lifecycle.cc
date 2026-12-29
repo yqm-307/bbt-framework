@@ -1343,7 +1343,7 @@ public:
     std::atomic<int> uninstall_runs{0};
     std::atomic<const void*> stop_instance{nullptr};
 
-    fw::result<void> OnStop() override {
+    fw::result<void> OnStop(bbt::co::Deadline) override {
         stop_instance.store(this, std::memory_order_release);
         stop_runs.fetch_add(1, std::memory_order_acq_rel);
         return fw::result<void>::ok();

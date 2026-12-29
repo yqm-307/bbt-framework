@@ -117,7 +117,7 @@ private:
     friend class bbt::framework::detail::Registry;
 
 protected:
-    fw::result<void> OnStop() override {
+    fw::result<void> OnStop(bbt::co::Deadline) override {
         const int n = s_stop_calls.fetch_add(1) + 1;
         if (n == 1)
             Journal(std::string("event=resource_close auth_state=") + kAuthState);

@@ -53,6 +53,16 @@ ObjectInfo CoComponent::Info() const {
     return _ObjectInfo();
 }
 
+bbt_co_async result<std::shared_ptr<bbt::infra::net::ISource>> CoComponent::BorrowNetworkSource() const {
+    using Source = result<std::shared_ptr<bbt::infra::net::ISource>>;
+    if (!bbt::co::IsInCoroutineContext())
+        return Source::err(MakeError(ErrorCode::InvalidContext, "network source requires a coroutine"));
+    auto registry = detail::Registry::FromObjectHandle(_ObjectHandle());
+    if (!registry)
+        return Source::err(MakeError(ErrorCode::Closed, "component is not installed"));
+    return bbt_co_await registry->BorrowNetworkSource(_ObjectHandle());
+}
+
 ObjectInfo CoServiceBase::Info() const {
     return _ObjectInfo();
 }

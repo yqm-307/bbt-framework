@@ -13,6 +13,12 @@ result<void> CoApp::_ValidateNetworkConfig() const {
     if (m_options.ListenUri() && m_options.ListenAddr().host.empty())
         return result<void>::err(MakeError(ErrorCode::InvalidArgument,
                                            "CoApp: listen host is empty"));
+    const bool protocol_enabled =
+        m_default_host == nullptr || m_options.ListenUri().has_value() ||
+        !m_options.StaticRoutes().empty() || m_options.DynamicRoutes() != nullptr ||
+        !m_options.LocalIdentity().empty();
+    if (!protocol_enabled)
+        return result<void>::ok();
     if (auto r = bbt::infra::ValidateNetworkLimits(m_options.NetworkLimits()); !r)
         return r;
     bbt::infra::rpc::ClientOptions client_options;

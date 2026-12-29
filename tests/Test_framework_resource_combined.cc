@@ -97,8 +97,10 @@
 #include <bbt/framework/CoApp.hpp>
 #include <bbt/framework/CoRpc.hpp>
 #include <bbt/framework/RequestContext.hpp>
+#include <bbt/framework/internal/CoAppSeam.hpp>
 #include <bbt/framework/internal/InfraHttpHost.hpp>
 #include <bbt/framework/internal/RpcBridge.hpp>
+#include "TestEngineFixture.hpp"
 
 namespace fw = bbt::framework;
 namespace co = bbt::co;
@@ -254,7 +256,7 @@ CliResult RunRedisCli(const std::vector<std::string>& args) {
  * 故测试借用必须走独立 subject）。借出的 ComponentBorrow 持有对象
  * 版本 lease：跨 CoStop 持有即「资源未收口」的正面证据（borrow 排空
  * 先于 OnStop，owner 保留落 StopIncomplete），同时保活对象本体供
- * IsClosed/engine_stopped/coll_closed 观测口读取。──
+ * IsClosed 观测口读取。──
  */
 class CombinedPeek final : public fw::CoService<fw::RedisNetResource,
                                                 fw::MongoDbResource> {
@@ -346,6 +348,8 @@ bool RunInManagedCoroutine(F&& fn,
 }
 
 struct CombinedBox {
+    std::unique_ptr<framework_test::TestEngineFixture> server_engine;
+    std::unique_ptr<framework_test::TestEngineFixture> client_engine;
     std::shared_ptr<fw::CoApp> app;
     fw::ObjectHandle svc_handle;
     std::shared_ptr<fw::InfraHttpHost> client_rt;
@@ -378,7 +382,7 @@ struct CombinedBox {
         cache_h.reset();
         docs_h.reset();
         if (client_rt)
-            client_rt->Close();
+            framework_test::CloseTestHost(*client_rt);
         if (app) {
             app->RequestShutdown();
             auto a = app;
@@ -454,9 +458,10 @@ void BindPeek(CombinedBox& box) {
 CombinedBox StartCombined(std::chrono::milliseconds incoming_timeout,
                           std::chrono::milliseconds shutdown_budget) {
     CombinedBox box;
+    box.server_engine = std::make_unique<framework_test::TestEngineFixture>();
     BOOST_REQUIRE(RunInManagedCoroutine([&] {
-        box.app = fw::CoApp::Create(
-            AppOpts(incoming_timeout, shutdown_budget), "combined-server");
+        box.app = fw::MakeCoAppWithHostGateForTest(
+            AppOpts(incoming_timeout, shutdown_budget), "combined-server", box.server_engine->Gate());
         RegisterResources(box.app);
         BOOST_REQUIRE(bbt_co_await box.app->CoInstallService<KvSvc>(
             ConcurrentOpts()
@@ -473,7 +478,7 @@ CombinedBox StartCombined(std::chrono::milliseconds incoming_timeout,
          * 后续命令面（ready 先于入站接纳）；deadline 有界、无自动重试。
          */
         inf::CallOptions connect_options{Clock::now() + kWait};
-        auto connected = bbt_co_await box.cache->Get().Connect(connect_options);
+        auto connected = bbt_co_await box.cache->Get().WithClient([&](auto& client) { return bbt_co_await client.Connect(connect_options); });
         /**
          * BOOST_REQUIRE_MESSAGE 的消息在断言通过时同样求值，ok result 读
          * error() 会抛 logic_error；失败细节只在失败分支取出。
@@ -492,13 +497,9 @@ CombinedBox StartCombined(std::chrono::milliseconds incoming_timeout,
      * 测试客户端是互异 identity 的第二个会话 owner：复用目标服务自己的
      * owner 会被 V2 self-connection 拒绝。
      */
-    auto crt = std::make_shared<fw::InfraHttpHost>(
-        Limits(incoming_timeout), inf::ListenAddress{"127.0.0.1", 0},
-        "combined-client");
-    BOOST_REQUIRE(crt);
-    box.client_rt = crt;
-    BOOST_REQUIRE(box.client_rt->Create());
-    BOOST_REQUIRE(box.client_rt->Start());
+    box.client_engine = std::make_unique<framework_test::TestEngineFixture>();
+    box.client_rt = box.client_engine->MakeHost(Limits(incoming_timeout), {}, "combined-client");
+    BOOST_REQUIRE(framework_test::StartTestHost(*box.client_rt));
     BOOST_REQUIRE(box.client_rt->has_rpc_client());
     box.client = std::make_shared<fw::RpcEgress>(box.client_rt);
     return box;
@@ -735,7 +736,7 @@ BOOST_AUTO_TEST_CASE(combined_cache_mongo_business) {
      */
     auto del = RunInCoroutine([&box, &id] {
         inf::CallOptions o{Clock::now() + kWait};
-        return bbt_co_await box.cache->Get().Delete({"kv:" + id}, o);
+        return bbt_co_await box.cache->Get().WithClient([&](auto& client) { return bbt_co_await client.Delete({"kv:" + id}, o); });
     });
     BOOST_REQUIRE(del);
     /**
@@ -789,7 +790,7 @@ BOOST_AUTO_TEST_CASE(combined_cache_mongo_business) {
     {
         auto alive = RunInCoroutine([&box] {
             inf::CallOptions o{Clock::now() + std::chrono::milliseconds{5000}};
-            return bbt_co_await box.cache->Get().Ping(o);
+            return bbt_co_await box.cache->Get().WithClient([&](auto& client) { return bbt_co_await client.Ping(o); });
         });
         BOOST_REQUIRE_MESSAGE(alive.has_value() && *alive,
                               "StopIncomplete 期间真实 Ping 应成功（owner 保留）");
@@ -812,7 +813,7 @@ BOOST_AUTO_TEST_CASE(combined_cache_mongo_business) {
         BOOST_CHECK(!gone2);
     }
     if (box.client_rt)
-        box.client_rt->Close();
+        box.client_rt->Close(framework_test::TestCloseReason());
     box.app.reset();
 }
 
@@ -861,7 +862,7 @@ BOOST_AUTO_TEST_CASE(combined_finite_deadline_propagation) {
     {
         auto ping = RunInCoroutine([&box] {
             inf::CallOptions o{Clock::now() + std::chrono::milliseconds{5000}};
-            return bbt_co_await box.cache->Get().Ping(o);
+            return bbt_co_await box.cache->Get().WithClient([&](auto& client) { return bbt_co_await client.Ping(o); });
         });
         BOOST_REQUIRE_MESSAGE(ping.has_value() && *ping,
                               "C2：同一连接未重连应可 Ping");
@@ -1015,7 +1016,7 @@ BOOST_AUTO_TEST_CASE(combined_shutdown_drains_inflight) {
     {
         auto alive = RunInCoroutine([&box] {
             inf::CallOptions o{Clock::now() + std::chrono::milliseconds{5000}};
-            return bbt_co_await box.cache->Get().Ping(o);
+            return bbt_co_await box.cache->Get().WithClient([&](auto& client) { return bbt_co_await client.Ping(o); });
         });
         BOOST_REQUIRE_MESSAGE(alive.has_value() && *alive,
                               "StopIncomplete 期间真实 Ping 应成功（资源未收口）");
@@ -1082,7 +1083,7 @@ BOOST_AUTO_TEST_CASE(combined_shutdown_drains_inflight) {
     BOOST_CHECK_MESSAGE(!svc_handle.IsValid(),
                         "收口完成（对象销毁）后 Service 句柄应失效");
     if (box.client_rt)
-        box.client_rt->Close();
+        box.client_rt->Close(framework_test::TestCloseReason());
     box.app.reset();
 
     /**
@@ -1162,7 +1163,7 @@ BOOST_AUTO_TEST_CASE(combined_backend_inflight_held_by_pause) {
     {
         auto ping = RunInCoroutine([&box] {
             inf::CallOptions o{Clock::now() + std::chrono::milliseconds{5000}};
-            return bbt_co_await box.cache->Get().Ping(o);
+            return bbt_co_await box.cache->Get().WithClient([&](auto& client) { return bbt_co_await client.Ping(o); });
         });
         BOOST_REQUIRE_MESSAGE(ping.has_value() && *ping,
                               "C4a：预热后 Ping 应成功（连接健康）");
@@ -1199,7 +1200,7 @@ BOOST_AUTO_TEST_CASE(combined_backend_inflight_held_by_pause) {
     {
         auto ping = RunInCoroutine([&box] {
             inf::CallOptions o{Clock::now() + std::chrono::milliseconds{5000}};
-            return bbt_co_await box.cache->Get().Ping(o);
+            return bbt_co_await box.cache->Get().WithClient([&](auto& client) { return bbt_co_await client.Ping(o); });
         });
         BOOST_REQUIRE_MESSAGE(ping.has_value() && *ping,
                               "C4a：pause 放开后连接应仍健康（Ping 应成功）");
@@ -1223,7 +1224,7 @@ BOOST_AUTO_TEST_CASE(combined_backend_inflight_deadline) {
     {
         auto ping = RunInCoroutine([&box] {
             inf::CallOptions o{Clock::now() + std::chrono::milliseconds{5000}};
-            return bbt_co_await box.cache->Get().Ping(o);
+            return bbt_co_await box.cache->Get().WithClient([&](auto& client) { return bbt_co_await client.Ping(o); });
         });
         BOOST_REQUIRE_MESSAGE(ping.has_value() && *ping,
                               "C4b：装配后 Ping 应成功（连接健康）");
@@ -1261,7 +1262,7 @@ BOOST_AUTO_TEST_CASE(combined_backend_inflight_deadline) {
     {
         auto after = RunInCoroutine([&box] {
             inf::CallOptions o{Clock::now() + std::chrono::milliseconds{5000}};
-            return bbt_co_await box.cache->Get().Ping(o);
+            return bbt_co_await box.cache->Get().WithClient([&](auto& client) { return bbt_co_await client.Ping(o); });
         });
         BOOST_REQUIRE_MESSAGE(after.has_value() && !*after,
                               "C4b：在途 deadline 后连接应已退役（Ping 应失败），实际仍可用");
@@ -1280,7 +1281,7 @@ BOOST_AUTO_TEST_CASE(combined_backend_inflight_deadline) {
      */
     auto conn = RunInCoroutine([&box] {
         inf::CallOptions o{Clock::now() + std::chrono::milliseconds{5000}};
-        return bbt_co_await box.cache->Get().Connect(o);
+        return bbt_co_await box.cache->Get().WithClient([&](auto& client) { return bbt_co_await client.Connect(o); });
     });
     /**
      * 协程已返回
@@ -1293,7 +1294,7 @@ BOOST_AUTO_TEST_CASE(combined_backend_inflight_deadline) {
     {
         auto ping = RunInCoroutine([&box] {
             inf::CallOptions o{Clock::now() + std::chrono::milliseconds{5000}};
-            return bbt_co_await box.cache->Get().Ping(o);
+            return bbt_co_await box.cache->Get().WithClient([&](auto& client) { return bbt_co_await client.Ping(o); });
         });
         BOOST_REQUIRE_MESSAGE(ping.has_value() && *ping,
                               "C4b：显式 Connect 重建后 Ping 应成功");

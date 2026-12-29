@@ -44,24 +44,30 @@ result<void> InfraHttpHost::Create() {
     if (m_state->close_reason)
         return result<void>::err(*m_state->close_reason);
     if (m_dialer)
-        return result<void>::err(MakeError(ErrorCode::Closed, "network host already created"));
-    if (auto valid = bbt::infra::ValidateNetworkLimits(m_limits); !valid)
-        return valid;
-    if (m_state->http && m_state->rpc)
-        return result<void>::err(MakeError(ErrorCode::InvalidArgument, "host: HTTP and RPC cannot share a listener"));
+        return result<void>::ok();
 
-    rpc::ClientOptions client_options;
-    client_options.SetLocalIdentity(m_local_identity)
-        .SetTrustedNetworkPlaintext(true)
-        .SetMaxSessions(std::min(m_limits.max_connections, rpc::kMaxMaxSessions))
-        .SetMaxFrameBytes(m_limits.max_body_bytes);
-    if (auto valid = client_options.Validate(); !valid)
-        return valid;
+    const bool protocol_enabled = !m_listen.host.empty() || !m_local_identity.empty();
+    std::optional<rpc::ClientOptions> client_options;
+    if (protocol_enabled) {
+        if (auto valid = bbt::infra::ValidateNetworkLimits(m_limits); !valid)
+            return valid;
+        if (!m_listen.host.empty() && m_state->http && m_state->rpc)
+            return result<void>::err(MakeError(ErrorCode::InvalidArgument, "host: HTTP and RPC cannot share a listener"));
+
+        rpc::ClientOptions opts;
+        opts.SetLocalIdentity(m_local_identity)
+            .SetTrustedNetworkPlaintext(true)
+            .SetMaxSessions(std::min(m_limits.max_connections, rpc::kMaxMaxSessions))
+            .SetMaxFrameBytes(m_limits.max_body_bytes);
+        if (auto valid = opts.Validate(); !valid)
+            return valid;
+        client_options = std::move(opts);
+    }
 
     net::EngineConfig config;
     config.runtime_progress = net::RuntimeProgress::Independent;
     config.options.num_event_loop = 1;
-    if (m_state->http || m_state->rpc) {
+    if (!m_listen.host.empty() && (m_state->http || m_state->rpc)) {
         std::error_code ec;
         auto address = net::Address::Ip(m_listen.host, m_listen.port, ec);
         if (ec)
@@ -69,7 +75,7 @@ result<void> InfraHttpHost::Create() {
         config.listen_addresses.push_back(std::move(address));
     }
     std::optional<rpc::ServerOptions> server_options;
-    if (m_state->rpc) {
+    if (m_state->rpc && !config.listen_addresses.empty()) {
         server_options.emplace()
             .SetListenAddress(config.listen_addresses.front())
             .SetMaxFrameBytes(m_limits.max_body_bytes)
@@ -394,11 +400,13 @@ bbt_co_async result<void> InfraHttpHost::_Start(bbt::co::Deadline deadline) {
         return running;
 
     std::vector<net::Address> addresses;
-    if (auto error = engine->LocalAddresses(addresses); error || (m_acceptor && addresses.empty())) {
-        const auto run_error = engine->LastError();
-        return result<void>::err(EngineError(run_error ? run_error : error, "LocalAddresses failed"));
+    if (m_acceptor) {
+        if (auto error = engine->LocalAddresses(addresses); error || addresses.empty()) {
+            const auto run_error = engine->LastError();
+            return result<void>::err(EngineError(run_error ? run_error : error, "LocalAddresses failed"));
+        }
     }
-    if (m_state->http) {
+    if (m_acceptor && m_state->http) {
         {
             std::lock_guard<std::mutex> lock(m_state->mtx);
             if (m_state->close_reason)
@@ -415,21 +423,26 @@ bbt_co_async result<void> InfraHttpHost::_Start(bbt::co::Deadline deadline) {
         if (!*m_state->http_start)
             return *m_state->http_start;
     }
-    {
+    if (m_rpc_client_options) {
+        {
+            std::lock_guard<std::mutex> lock(m_state->mtx);
+            if (m_state->close_reason)
+                return result<void>::err(*m_state->close_reason);
+            m_state->rpc_owner_pending = true;
+        }
+        _SubmitRpcOwner(m_state, m_dialer, m_acceptor, *m_rpc_client_options, m_rpc_server_options);
+        auto waited = bbt_co_await _WaitFor(deadline, [this] { return m_state->rpc_start || m_state->close_reason; }, "RPC owner startup timed out");
+        if (!waited)
+            return waited;
         std::lock_guard<std::mutex> lock(m_state->mtx);
         if (m_state->close_reason)
             return result<void>::err(*m_state->close_reason);
-        m_state->rpc_owner_pending = true;
+        if (!*m_state->rpc_start)
+            return *m_state->rpc_start;
     }
-    _SubmitRpcOwner(m_state, m_dialer, m_acceptor, m_rpc_client_options, m_rpc_server_options);
-    auto waited = bbt_co_await _WaitFor(deadline, [this] { return m_state->rpc_start || m_state->close_reason; }, "RPC owner startup timed out");
-    if (!waited)
-        return waited;
     std::lock_guard<std::mutex> lock(m_state->mtx);
     if (m_state->close_reason)
         return result<void>::err(*m_state->close_reason);
-    if (!*m_state->rpc_start)
-        return *m_state->rpc_start;
     if (engine->Phase() != net::EnginePhase::Running)
         return result<void>::err(EngineError(engine->LastError(), "Engine exited during protocol startup"));
     if (m_acceptor && !addresses.empty()) {

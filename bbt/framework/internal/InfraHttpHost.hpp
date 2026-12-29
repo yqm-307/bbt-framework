@@ -93,6 +93,10 @@ public:
         std::string_view target, const bbt::infra::rpc::Request& request, const bbt::infra::CallOptions& options);
     bbt_co_async result<void> RpcSend(
         std::string_view target, const bbt::infra::rpc::Request& request, const bbt::infra::rpc::SendOptions& options);
+
+    /**
+     * @brief 幂等装配拨号源；无监听地址时不装配入站角色。Start 才发布并等待共享 Engine。
+     */
     result<void> Create() override;
     bbt_co_async result<void> Start(bbt::co::Deadline deadline) override;
     void StopAccepting() noexcept override;
@@ -205,7 +209,7 @@ private:
     std::shared_ptr<bbt::infra::net::TcpServer> m_acceptor;
     std::shared_ptr<bbt::infra::net::TcpClient> m_dialer;
     bbt::infra::net::EngineConfig m_config;
-    bbt::infra::rpc::ClientOptions m_rpc_client_options;
+    std::optional<bbt::infra::rpc::ClientOptions> m_rpc_client_options;
     std::optional<bbt::infra::rpc::ServerOptions> m_rpc_server_options;
     bool m_started{false};
     bool m_bound_ready{false};

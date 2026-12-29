@@ -8,9 +8,14 @@
 #include <type_traits>
 #include <typeinfo>
 
+#include <bbt/coroutine/syntax/Async.hpp>
 #include <bbt/framework/Object.hpp>
 #include <bbt/framework/Result.hpp>
 #include <bbt/framework/internal/ObjectBase.hpp>
+
+namespace bbt::infra::net {
+class ISource;
+}
 
 namespace bbt::framework {
 
@@ -60,6 +65,15 @@ protected:
     result<ComponentBorrow<C>> BorrowComponent(std::string_view name) const;
 
     /**
+     * @brief 在 OnStart 的受管协程内借用所属 App 的出站拨号源，不取得网络关闭权。
+     * 初次启动时只装配拨号源，CoStart 完成后才可拨号；热装时按本次启动期限等待就绪。
+     *
+     * @return 未安装或已关闭时返回 Closed，未配置拨号源时返回 RuntimeUnavailable。
+     *         非协程或不在 OnStart 窗口时返回 InvalidContext。
+     */
+    bbt_co_async result<std::shared_ptr<bbt::infra::net::ISource>> BorrowNetworkSource() const;
+
+    /**
      * @brief 安装钩子，在组件登记为 Installing 之后、Installed 之前执行。
      *
      * 调用点：CoApp::CoInstallComponent。在调用协程中同步执行，
@@ -81,11 +95,16 @@ protected:
      * @return 成功返回 ok；失败返回的错误即启动失败原因。
      */
     virtual result<void> OnStart() { return result<void>::ok(); }
+
     /**
      * @brief 停止应用或卸载组件时，在受管协程中停止该组件。
+     * @param deadline 本轮停止或卸载的绝对期限；重试使用新一轮的期限。
      * @return 失败时框架记录 LifecycleFailures 并保留组件，以便重试。
      */
-    virtual result<void> OnStop() { return result<void>::ok(); }
+    virtual result<void> OnStop(bbt::co::Deadline deadline) {
+        (void)deadline;
+        return result<void>::ok();
+    }
     /**
      * @brief OnStop 之后、移除组件之前调用。抛出的异常记入 LifecycleFailures。
      */

@@ -54,6 +54,7 @@ result<bbt::infra::rpc::Response> DispatchInboundForTest(
  * Registry 拥有业务对象；App self entry 与观察索引均不反向保活 App。
  */
 class CoApp : public bbt::co::CoRuntimeOnly {
+    friend class detail::Registry;
     /**
      * 测试缝构造与测试侧入站分发观察口（internal/CoAppSeam.hpp）。
      */
@@ -374,11 +375,10 @@ private:
      * Service/Component 共用执行体，仅在 App.cc 实例化；hook 成员指针保留类型。
      * 调度器执行的 hook 由任务持有 owner，调用方用 CoWaiter 挂起等待。
      */
-    template <class T>
+    template <class T, class... Args>
     result<void> _RunHookCo(
-        const ObjectId& id, result<void> (T::*hook)(),
-        const char* phase, bbt::co::Deadline deadline,
-        bool remember_stop = false);
+        const ObjectId& id, result<void> (T::*hook)(Args...),
+        const char* phase, bbt::co::Deadline deadline);
     /**
      * 安装/卸载 hook 在已通过门禁的调用协程内、Registry 锁外执行。
      */
@@ -400,7 +400,7 @@ private:
      */
     template <class T, class Abort>
     result<void> _EnsureHookSettled(
-        const ObjectId& id, result<void> (T::*hook)(),
+        const ObjectId& id, result<void> (T::*hook)(bbt::co::Deadline),
         const char* op_name, bbt::co::Deadline deadline,
         Abort&& abort);
     /**
@@ -487,6 +487,8 @@ private:
      * 任何失败都在启动任何组件回退之前返回。
      */
     result<void> _ValidateNetworkConfig() const;
+    bbt_co_async result<std::shared_ptr<bbt::infra::net::ISource>>
+    _BorrowNetworkSource(bbt::co::Deadline deadline);
     /**
      * 出站发送注入点（CoServiceBase::RpcSendFn 的供给者）：回调复制
      * AppRuntimeState 的 shared_ptr——不捕获 this、不借用 CoApp 成员；
@@ -578,6 +580,7 @@ private:
      * 测试缝注入路径为空。
      */
     std::shared_ptr<InfraHttpHost> m_default_host;
+    std::shared_ptr<bbt::infra::net::ISource> m_seam_network_source;
     /**
      * 测试缝注入路径标记：缝宿主不要求显式 listen（桩宿主自证）。
      */
@@ -595,6 +598,7 @@ private:
         m_service_descriptions;
     std::vector<OrderedGrant> m_pending_ordered_grants;
     bool m_network_published{false};
+    std::atomic_bool m_network_needed{false};
     std::atomic_bool m_lifecycle_active{false};
     ObjectHandle m_self;
     bool m_app_entry_registered = false;

@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <typeinfo>
@@ -447,19 +448,29 @@ public:
     ComponentBorrow& operator=(const ComponentBorrow&) = delete;
 
     /**
-     * @brief 被借用的组件引用；只在本 borrow 生存期内有效。
+     * @brief 立即归还借用；重复归还无效。
      */
-    C& Get() const noexcept;
+    void Release() noexcept;
+
+    /**
+     * @brief 是否仍持有借用；归还或移出后为 false。
+     */
+    bool Valid() const noexcept { return m_obj != nullptr; }
+
+    /**
+     * @brief 借用失效时返回 nullptr；成功时指针只在借用有效期间可用。
+     */
+    C* TryGet() const noexcept { return m_obj; }
+
+    /**
+     * @brief 被借用的组件引用；归还或移出后抛出 std::logic_error。
+     */
+    C& Get() const;
 
 private:
     ComponentBorrow(std::shared_ptr<void> binding_lease, C* obj);
 
-    void _Release() noexcept;
-
-    /**
-     * 保持 binding lease（内部为 detail::BindingLease，析构把 borrow 计数
-     * 归还 Registry）；对象本体由 Registry 持有，这里只放非拥有指针。
-     */
+    /* binding lease 归还 Registry 的计数；组件对象由 Registry 持有。 */
     std::shared_ptr<void> m_binding;
     C* m_obj = nullptr;
 

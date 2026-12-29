@@ -225,7 +225,7 @@ protected:
     virtual result<void> OnStart() { return {}; }    // 协程，可 bbt_co_await
     virtual result<void> OnPause() { return {}; }    // 协程
     virtual result<void> OnResume() { return {}; }   // 协程
-    virtual result<void> OnStop() { return {}; }     // 协程
+    virtual result<void> OnStop(bbt::co::Deadline) { return {}; }     // 协程
     virtual void OnUninstall() {}                   // 宿主，无 I/O
     virtual void OnActorCreated(const ActorInfo&) {}
     virtual void OnActorDestroyed(const ActorInfo&) {}
@@ -642,7 +642,13 @@ return app.Run();
 | `ServiceOptions{...}` 位置参数 | `ServiceOptions{}.SetExecution(...).SetMaxInflight(...).BindComponent<C>(name)` | 链式 setter |
 | `run()` / `request_shutdown()` | `CoWaitShutdownRequest()` + `CoStop()`；外部线程 `RequestShutdown()` | `RequestShutdown` 只置位，不执行 hook、不等待 |
 | `shutdown_state()` | `State()`（`AppState`） | 枚举值：Created/Starting/Running/Paused/Stopping/StopIncomplete/Stopped |
-| `ICoCloseable` 资源 | `CoComponent::OnStop()` | 组件收口在 borrow 排空之后、销毁之前 |
+| `ICoCloseable` 资源 | `CoComponent::OnStop(bbt::co::Deadline)` | 组件收口在 borrow 排空之后、销毁之前，显式接收本次关闭截止期限 |
+
+### 11.1 内置资源组件借用与关闭权契约（`RedisNetResource` / `MongoDbResource`）
+
+- **薄组件边界**：资源组件不复制底层客户端的命令子集，也不向调用方转移底层客户端的所有权或关闭权；调用方须在 `ComponentBorrow<T>` 存活期内消费完整底层能力，借用释放或组件关闭后均不得继续操作。
+- **`RedisNetResource`（共享宿主网络）**：通过 `CoComponent::BorrowNetworkSource()` 借用所属 `CoApp` 的唯一共享网络拨号源，绝不私建独立 `Engine` 或异步线程；通过 `WithClient(fn)` 在回调（含挂起）期间保活 `bbt::infra::redis::CoRedisCli&` 且绝不泄露 `shared_ptr<CoRedisCli>`。`OnStop(deadline)` 仅摘除发布槽并关闭本组件客户端，不影响同宿主上的其他网络服务或共享 `Engine`。
+- **`MongoDbResource`（超时保留同实例续等）**：独占 `bbt::infra::mongo::MongoClient` 关闭权且不对外暴露客户端本体，通过 `Database`/`DefaultDatabase`/`Collection`/`DefaultCollection`/`Stats` 提供完整数据库与集合能力。`OnStop(deadline)` 首次进入先摘除发布句柄、封口客户端以立即拒绝新操作，再以本次显式 `deadline` 调用 `MongoClient::Shutdown(deadline)`；超时或未竟时保留同一 `m_closing_client` 实例并返回错误（`IsClosed() == true` 且 `IsReclaimed() == false`），供后续生命周期重试以更晚期限续等同一实例直到物理回收确认，不重复创建、不重复释放。
 | `find_route` 静态路由 | `AppOptions::AddRoute(service, endpoint)`；动态路由 `AppOptions::SetDynamicRoutes` | 动态配置的服务名优先且不回退；未配置则 `NotFound` |
 
 ### 12.2 `RequestShutdown` 与 `CoWaitShutdownRequest`

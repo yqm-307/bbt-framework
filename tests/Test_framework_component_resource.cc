@@ -4,9 +4,8 @@
  * （lock() 分享安装控制块）不阻塞成功关闭，关闭后经同一强引用发起
  * 命令得到 Closed——关闭只释放资源，对象寿命仍由最后强引用决定。
  *
- * 不连接真实后端：Closed 判定发生在已发布客户端清空之后（组件关闭
- * 即同步物理收口），装配与启停只涉及本组件自有网络线程；真实后端
- * 往返验收由 framework.resource_live_* 承担。
+ * 不连接真实后端：组件只装配并封口自己的客户端，拨号源由 App 的共享宿主网络提供。
+ * 真实后端往返由 framework.resource_live_* 验证。
  */
 
 #define BOOST_TEST_MODULE framework.component_resource
@@ -26,6 +25,8 @@
 
 #include <bbt/framework/Framework.hpp>
 #include <bbt/framework/RedisNetResource.hpp>
+#include <bbt/framework/internal/CoAppSeam.hpp>
+#include "TestEngineFixture.hpp"
 
 namespace fw = bbt::framework;
 namespace inf = bbt::infra;
@@ -98,11 +99,11 @@ bool RunInManagedCoroutine(F&& fn,
 
 }
 
-static void resource_close_releases_published_client_body() {
-    auto app = fw::CoApp::Create(MakeAppOptions());
+static void resource_close_releases_published_client_body(const framework_test::TestEngineFixture& engine) {
+    auto app = fw::MakeCoAppWithHostGateForTest(MakeAppOptions(), "component-resource", engine.Gate());
 
     /*
-     * 数值地址（不拨号）：组件启动只装配自有网络线程与客户端，不连接。
+     * 数值地址（不拨号）：组件只装配共用宿主网络的客户端。
      */
     std::error_code addr_ec;
     auto address = inf::net::Address::Ip("127.0.0.1", 6379, addr_ec);
@@ -195,15 +196,15 @@ static void resource_close_releases_published_client_body() {
      */
     BOOST_CHECK(owner);
     BOOST_CHECK(h.value().lock());
-    auto late = bbt_co_await owner->Ping(inf::CallOptions{
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(200)});
+    auto late = bbt_co_await owner->WithClient([](auto& client) { return client.Stats(); });
     BOOST_REQUIRE(!late);
     BOOST_CHECK(late.error().code == ErrorCode::Closed);
+    BOOST_REQUIRE(bbt_co_await app->CoStop());
 }
 
 BOOST_AUTO_TEST_CASE(resource_close_releases_published_client) {
-    BOOST_REQUIRE(
-        RunInManagedCoroutine(resource_close_releases_published_client_body));
+    framework_test::TestEngineFixture engine;
+    BOOST_REQUIRE(RunInManagedCoroutine([&] { resource_close_releases_published_client_body(engine); }));
 }
 
 /** 动态卸载 Service 收口其 Service-scope 组件：目标仍有挂载关系时卸载被拒
@@ -211,8 +212,8 @@ BOOST_AUTO_TEST_CASE(resource_close_releases_published_client) {
  * 旧强引用上的命令返回 Closed，App-scope 组件不受影响、仍可绑定借用。
  * 不连接真实后端。
  */
-static void service_uninstall_collects_service_scope_component_body() {
-    auto app = fw::CoApp::Create(MakeAppOptions());
+static void service_uninstall_collects_service_scope_component_body(const framework_test::TestEngineFixture& engine) {
+    auto app = fw::MakeCoAppWithHostGateForTest(MakeAppOptions(), "component-resource", engine.Gate());
 
     std::error_code addr_ec;
     auto address = inf::net::Address::Ip("127.0.0.1", 6379, addr_ec);
@@ -262,8 +263,7 @@ static void service_uninstall_collects_service_scope_component_body() {
     BOOST_CHECK(!gone);
 
     /** 旧强引用上的命令返回 Closed（资源面已关闭）。 */
-    auto late = bbt_co_await owner->Ping(inf::CallOptions{
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(200)});
+    auto late = bbt_co_await owner->WithClient([](auto& client) { return client.Stats(); });
     BOOST_REQUIRE(!late);
     BOOST_CHECK(late.error().code == ErrorCode::Closed);
 
@@ -279,9 +279,11 @@ static void service_uninstall_collects_service_scope_component_body() {
     BOOST_CHECK(h2.value().IsBound());
     auto borrow2 = h2.value().Borrow();
     BOOST_REQUIRE(borrow2);
+    borrow2.value().Release();
+    BOOST_REQUIRE(bbt_co_await app->CoStop());
 }
 
 BOOST_AUTO_TEST_CASE(service_uninstall_collects_service_scope_component) {
-    BOOST_REQUIRE(
-        RunInManagedCoroutine(service_uninstall_collects_service_scope_component_body));
+    framework_test::TestEngineFixture engine;
+    BOOST_REQUIRE(RunInManagedCoroutine([&] { service_uninstall_collects_service_scope_component_body(engine); }));
 }

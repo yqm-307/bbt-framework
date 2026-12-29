@@ -183,7 +183,7 @@ protected:
         return result<void>::ok();
     }
 
-    result<void> OnStop() override {
+    result<void> OnStop(bbt::co::Deadline) override {
         ++s_stop;
         /**
          * 真实挂起：证明 hook 在受管协程中执行，有限 deadline 覆盖它。
@@ -268,7 +268,7 @@ protected:
         return result<void>::ok();
     }
 
-    result<void> OnStop() override {
+    result<void> OnStop(bbt::co::Deadline) override {
         Emit("event=service_hook service=catalog phase=stop");
         return result<void>::ok();
     }
@@ -320,7 +320,7 @@ protected:
         return result<void>::ok();
     }
 
-    result<void> OnStop() override {
+    result<void> OnStop(bbt::co::Deadline) override {
         Emit("event=service_hook service=cart phase=stop");
         return result<void>::ok();
     }

@@ -35,7 +35,8 @@ result<void> CatalogService::OnStart() {
         return result<void>::err(std::move(borrow.error()));
     const auto budget = bbt::infra::CallOptions{
         std::chrono::steady_clock::now() + std::chrono::seconds{3}};
-    auto connected = bbt_co_await borrow.value().Get().Connect(budget);
+    auto connected = bbt_co_await borrow.value().Get().WithClient(
+        [&](auto& cli) { return bbt_co_await cli.Connect(budget); });
     if (!connected)
         return result<void>::err(MakeError(ErrorCode::Unavailable,
                                            "redis startup: " + connected.error().message));
@@ -91,7 +92,8 @@ CoRpcResp CatalogService::Price(CoRpcReq req) {
         if (!budget)
             return fail(budget.error());
         const std::string key = Storage().key_prefix + ":price:" + sku;
-        auto value = bbt_co_await borrow.value().Get().Get(key, budget.value());
+        auto value = bbt_co_await borrow.value().Get().WithClient(
+            [&](auto& cli) { return bbt_co_await cli.Get(key, budget.value()); });
         if (!value)
             return fail(value.error());
         if (value.value()) {
@@ -100,7 +102,8 @@ CoRpcResp CatalogService::Price(CoRpcReq req) {
             if (parsed_price.ec != std::errc{} || parsed_price.ptr != text.data() + text.size() || unit <= 0)
                 return fail(MakeError(ErrorCode::ProtocolError, "invalid cached price"));
         } else {
-            auto set = bbt_co_await borrow.value().Get().Set(key, std::to_string(unit), budget.value());
+            auto set = bbt_co_await borrow.value().Get().WithClient(
+                [&](auto& cli) { return bbt_co_await cli.Set(key, std::to_string(unit), budget.value()); });
             if (!set)
                 return fail(set.error());
         }

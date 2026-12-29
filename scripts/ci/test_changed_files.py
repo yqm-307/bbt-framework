@@ -209,6 +209,23 @@ class FocusedMapTests(unittest.TestCase):
             with self.subTest(paths=paths):
                 self.assertEqual(changed_files.focused_regex(paths), "")
 
+    def test_resource_changes_select_their_integration_test(self):
+        resource_cases = {
+            "component_resource": ("tests/Test_framework_component_resource.cc",
+                                   "tests/redis_component_probe.cc", "tests/test_redis_component.py",
+                                   "tests/rpc_v2_wire.py", "bbt/framework/RedisNetResource.cc",
+                                   "bbt/framework/RedisNetResource.hpp"),
+            "mongo_resource": ("tests/Test_framework_mongo_resource.cc",
+                               "bbt/framework/MongoDbResource.cc", "bbt/framework/MongoDbResource.hpp"),
+        }
+        resource_names = {f"framework.{name}" for name in resource_cases}
+        for name, paths in resource_cases.items():
+            for path in paths:
+                with self.subTest(path=path):
+                    self.assertEqual(changed_files.focused_names([path]) & resource_names,
+                                     {f"framework.{name}"})
+        self.assertLessEqual(resource_names, changed_files.focused_names(["tests/CMakeLists.txt"]))
+
     def test_regex_matches_exact_test_names(self):
         # 生成的正则必须精确锚定 ctest 名：re.fullmatch 通过、不匹配相似名。
         # examples/two_service/ 同时命中兜底段 examples/，正则含三段 alternation。

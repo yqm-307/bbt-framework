@@ -89,7 +89,10 @@ result<v1::Record> ReadRecord(MongoDbResource& db, const std::string& id,
     auto filter = Filter(id);
     if (!filter)
         return result<v1::Record>::err(filter.error());
-    auto found = bbt_co_await db.FindOne(filter.value(), options);
+    auto coll = db.DefaultCollection();
+    if (!coll)
+        return result<v1::Record>::err(coll.error());
+    auto found = bbt_co_await coll.value()->FindOne(filter.value(), options);
     if (!found)
         return result<v1::Record>::err(found.error());
     if (!found.value())
@@ -105,9 +108,15 @@ result<v1::Record> InsertRecord(MongoDbResource& db, const v1::Record& r,
                                   "\",\"record\":\"" + Encode(r) + "\"}");
     if (!doc)
         return result<v1::Record>::err(doc.error());
-    auto inserted = bbt_co_await db.InsertOne(doc.value(), options);
-    if (inserted)
+    auto coll = db.DefaultCollection();
+    if (!coll)
+        return result<v1::Record>::err(coll.error());
+    auto inserted = bbt_co_await coll.value()->InsertOne(doc.value(), options);
+    if (inserted) {
+        if (!inserted.value().acknowledged)
+            return result<v1::Record>::err(MakeError(ErrorCode::OutcomeUnknown, "mongo insert unacknowledged"));
         return result<v1::Record>::ok(r);
+    }
     /**
      * 只在确认重复键时读回，未知结果和其他错误原样返回。
      */
@@ -123,7 +132,10 @@ result<void> MarkSettled(MongoDbResource& db, const v1::Record& r,
     auto update = Document::FromJson("{\"$set\":{\"state\":\"settled\",\"record\":\"" + Encode(r) + "\"}}");
     if (!update)
         return result<void>::err(update.error());
-    auto changed = bbt_co_await db.UpdateOne(filter.value(), update.value(), options);
+    auto coll = db.DefaultCollection();
+    if (!coll)
+        return result<void>::err(coll.error());
+    auto changed = bbt_co_await coll.value()->UpdateOne(filter.value(), update.value(), options);
     if (!changed)
         return result<void>::err(changed.error());
     if (!changed.value().acknowledged || !changed.value().matched_count.has_value())

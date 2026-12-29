@@ -180,20 +180,39 @@ add_test(NAME framework.resource_lifecycle
 set_tests_properties(framework.resource_lifecycle PROPERTIES
     TIMEOUT 30 LABELS "smoke;unit")
 
-# 内置资源组件的关闭收口与强引用寿命：真实 RedisNetResource 经 CoApp
-# 装配/启动/绑定；lock() 强引用不阻塞成功关闭，关闭后经同一强引用发起
-# 命令返回 Closed（Closed 判定不依赖真实后端；真实往返见 resource_live_*，
-# 仅在 bbt::infra_redis_net 在场时注册）。
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+
+# Redis 组件寿命，以及在本机 redis-server 可用时同一宿主上的真实
+# 双借用读写与独立 RPC；runner 独占 Redis 子进程和临时目录。
 if(TARGET bbt::infra_redis_net)
     add_executable(Test_framework_component_resource
         Test_framework_component_resource.cc)
     target_link_libraries(Test_framework_component_resource PRIVATE
         bbt::framework bbt::infra_redis_net)
     target_compile_options(Test_framework_component_resource PRIVATE -Wall -Wextra)
+    add_executable(redis_component_probe redis_component_probe.cc)
+    target_link_libraries(redis_component_probe PRIVATE bbt::framework bbt::infra_redis_net)
+    target_compile_options(redis_component_probe PRIVATE -Wall -Wextra)
     add_test(NAME framework.component_resource
-        COMMAND Test_framework_component_resource)
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/test_redis_component.py"
+                --component "$<TARGET_FILE:Test_framework_component_resource>" "$<TARGET_FILE:redis_component_probe>")
     set_tests_properties(framework.component_resource PROPERTIES
-        TIMEOUT 30 LABELS "smoke;integration")
+        TIMEOUT 45 LABELS "smoke;integration")
+endif()
+
+# 真实 Mongo driver + 静默 loopback；仅本目标观测客户端实例和物理收口结果。
+if(TARGET bbt::infra_mongo)
+    add_executable(Test_framework_mongo_resource Test_framework_mongo_resource.cc)
+    target_link_libraries(Test_framework_mongo_resource PRIVATE bbt::framework bbt::infra_mongo)
+    target_compile_options(Test_framework_mongo_resource PRIVATE -Wall -Wextra)
+    set(mongo_probe_create _ZN3bbt5infra5mongo11MongoClient6CreateENS1_18MongoClientOptionsE)
+    set(mongo_probe_shutdown _ZN3bbt5infra5mongo11MongoClient8ShutdownENSt6chrono10time_pointINS3_3_V212steady_clockENS3_8durationIlSt5ratioILl1ELl1000000000EEEEEESt8optionalINS0_5ErrorEE)
+    target_compile_definitions(Test_framework_mongo_resource PRIVATE
+        MONGO_CREATE=${mongo_probe_create} MONGO_SHUTDOWN=${mongo_probe_shutdown})
+    target_link_options(Test_framework_mongo_resource PRIVATE
+        "LINKER:--wrap=${mongo_probe_create}" "LINKER:--wrap=${mongo_probe_shutdown}")
+    add_test(NAME framework.mongo_resource COMMAND Test_framework_mongo_resource)
+    set_tests_properties(framework.mongo_resource PROPERTIES TIMEOUT 20 LABELS "smoke;integration")
 endif()
 
 # 强制 live 验收开关（默认 OFF）：live runner/CI 显式
@@ -309,7 +328,6 @@ if(NOT TARGET bbt_infra_rpc_net)
         "libprotobuf，详见 infra docs/dependencies/protobuf-3.21.12.provenance.md），"
         "使 bbt_infra_rpc_net 目标被注册后重新配置。")
 endif()
-find_package(Python3 COMPONENTS Interpreter REQUIRED)
 find_package(Boost REQUIRED)
 find_package(Threads REQUIRED)
 

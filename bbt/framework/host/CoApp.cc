@@ -32,6 +32,7 @@
 #include <bbt/framework/internal/InboundDispatcher.hpp>
 #include <bbt/framework/internal/InfraHttpHost.hpp>
 #include <bbt/framework/internal/RpcBridge.hpp>
+#include <bbt/infra/net/TcpClient.hpp>
 
 namespace bbt::framework {
 
@@ -131,6 +132,7 @@ std::shared_ptr<CoApp> CoApp::_Create(AppOptions options, std::string name, std:
     auto armed = std::make_shared<std::atomic<bool>>(false);
     auto app = MakeEntityOwner<ObjectKind::App>(
         new CoApp(std::move(options), std::move(name), std::move(gate)), std::default_delete<CoApp>{}, armed);
+    app->m_registry->SetNetworkOwner(app);
     CommitEntity(ObjectKind::App, *armed);
     return app;
 }
@@ -228,6 +230,7 @@ CoApp::CoApp(AppOptions options, struct CoAppSeam seam)
      * 测试缝装配：显式注入宿主与出站发送；路由/策略仍来自 AppOptions。
      */
     m_network_host = std::move(seam.host);
+    m_seam_network_source = std::move(seam.network_source);
     m_seam_host = true;
     m_runtime = std::make_shared<AppRuntimeState>();
     m_runtime->seam_send = std::move(seam.rpc_send);
@@ -242,6 +245,7 @@ std::shared_ptr<CoApp> MakeCoAppForTest(AppOptions options, CoAppSeam seam) {
     auto armed = std::make_shared<std::atomic<bool>>(false);
     auto app = MakeEntityOwner<ObjectKind::App>(
         new CoApp(std::move(options), std::move(seam)), std::default_delete<CoApp>{}, armed);
+    app->m_registry->SetNetworkOwner(app);
     CommitEntity(ObjectKind::App, *armed);
     return app;
 }
@@ -514,6 +518,73 @@ struct LifecycleActiveGuard {
     ~LifecycleActiveGuard() { active.store(false, std::memory_order_release); }
 };
 
+bbt_co_async result<std::shared_ptr<bbt::infra::net::ISource>>
+detail::Registry::BorrowNetworkSource(const ObjectHandle& subject) {
+    using Source = result<std::shared_ptr<bbt::infra::net::ISource>>;
+    auto app = m_network_owner.lock();
+    if (!app || IsStopState(app->m_state.load()))
+        return Source::err(MakeError(ErrorCode::Closed, "network owner is closed"));
+    bbt::co::Deadline deadline;
+    {
+        std::lock_guard<std::mutex> lock(Mutex());
+        const auto* entry = FindEntryLocked(subject.Id());
+        if (!entry || entry->generation != subject.Generation() || entry->gate_closed)
+            return Source::err(MakeError(ErrorCode::Closed, "component is closed"));
+        if (entry->state != ObjectState::Starting || !entry->component_start_deadline)
+            return Source::err(MakeError(ErrorCode::InvalidContext, "network source requires component OnStart"));
+        deadline = *entry->component_start_deadline;
+    }
+    return bbt_co_await app->_BorrowNetworkSource(deadline);
+}
+
+bbt_co_async result<std::shared_ptr<bbt::infra::net::ISource>>
+CoApp::_BorrowNetworkSource(bbt::co::Deadline deadline) {
+    using Source = result<std::shared_ptr<bbt::infra::net::ISource>>;
+    const auto state = m_state.load();
+    if (state != AppState::Starting && state != AppState::Running)
+        return Source::err(MakeError(ErrorCode::Closed, "network owner is not starting or running"));
+    if (std::chrono::steady_clock::now() >= deadline)
+        return Source::err(MakeError(ErrorCode::TimedOut, "network source startup deadline expired"));
+    if (!m_default_host) {
+        if (!m_network_host || !m_seam_network_source)
+            return Source::err(MakeError(ErrorCode::RuntimeUnavailable, "no shared network source installed"));
+        if (auto closed = m_network_host->CloseReason())
+            return Source::err(std::move(*closed));
+        return Source::ok(m_seam_network_source);
+    }
+
+    if (state == AppState::Starting) {
+        if (auto created = m_default_host->Create(); !created)
+            return Source::err(std::move(created.error()));
+        m_network_needed.store(true);
+        if (auto dialer = m_default_host->Dialer())
+            return Source::ok(std::move(dialer));
+        return Source::err(MakeError(ErrorCode::Closed, "shared dialer is closed"));
+    }
+
+    /**
+     * 热装可能跨 worker；沿用 App 转换门，与 CoStop 及并发的首次网络启动互斥。
+     * 不持 Registry 锁等待 Engine，迟到的 hook 也不能替已停止的 App 启动网络。
+     */
+    if (m_lifecycle_active.exchange(true, std::memory_order_acq_rel))
+        return Source::err(MakeError(ErrorCode::Overloaded, "network: lifecycle transition in progress"));
+    LifecycleActiveGuard release{m_lifecycle_active};
+    if (m_state.load() != AppState::Running)
+        return Source::err(MakeError(ErrorCode::Closed, "network owner is no longer running"));
+    if (auto closed = m_default_host->CloseReason())
+        return Source::err(std::move(*closed));
+    if (!m_network_published) {
+        if (auto valid = _ValidateNetworkConfig(); !valid)
+            return Source::err(std::move(valid.error()));
+        if (auto started = bbt_co_await _StartNetworkPhase(deadline); !started)
+            return Source::err(std::move(started.error()));
+    }
+    auto engine = m_default_host->SharedEngine();
+    if (!engine || engine->Phase() != bbt::infra::net::EnginePhase::Running)
+        return Source::err(MakeError(ErrorCode::RuntimeUnavailable, "shared engine is not running"));
+    return Source::ok(m_default_host->Dialer());
+}
+
 bbt_co_async result<void> CoApp::CoStart(const LifecycleOptions& life) {
     if (auto ctx = _CheckCoContext(); !ctx)
         return result<void>::err(std::move(ctx.error()));
@@ -646,7 +717,7 @@ result<void> CoApp::_StartImpl(const LifecycleOptions& life) {
      * 回退（宿主 Close + 已启动对象按当前依赖收口）。
      */
     if (m_network_host != nullptr &&
-        (m_default_host == nullptr || m_options.ListenUri().has_value())) {
+        (m_default_host == nullptr || m_options.ListenUri().has_value() || m_network_needed.load())) {
         if (auto r = _ValidateNetworkConfig(); !r) {
             _RollbackStart(started, deadline);
             return r;
@@ -1076,11 +1147,11 @@ void CoApp::_AbortDestroy(const ObjectId& id, const char* operation,
  */
 template <class T, class Abort>
 result<void> CoApp::_EnsureHookSettled(
-    const ObjectId& id, result<void> (T::*hook)(),
+    const ObjectId& id, result<void> (T::*hook)(bbt::co::Deadline),
     const char* op_name, bbt::co::Deadline deadline,
     Abort&& abort) {
     {
-        auto r = _RunHookCo(id, hook, "stop", deadline, true);
+        auto r = _RunHookCo(id, hook, "stop", deadline);
         if (!r) {
             Error err = std::move(r.error());
             abort("onstop", err);
@@ -1317,10 +1388,11 @@ result<void> CoApp::_DestroyComponent(const ObjectId& id,
  * 才可能销毁）；超时结束等待，不悬空 App/对象引用。
  */
 
-template <class T>
+template <class T, class... Args>
 result<void> CoApp::_RunHookCo(
-    const ObjectId& id, result<void> (T::*hook)(),
-    const char* phase, bbt::co::Deadline deadline, bool remember_stop) {
+    const ObjectId& id, result<void> (T::*hook)(Args...),
+    const char* phase, bbt::co::Deadline deadline) {
+    constexpr bool is_stop = sizeof...(Args) != 0;
     T* object = nullptr;
     std::shared_ptr<void> owner;
     auto slot = std::make_shared<Completion>();
@@ -1337,8 +1409,12 @@ result<void> CoApp::_RunHookCo(
         /**
          * 已消失：跳过
          */
-        if (!e || (remember_stop && e->stop_hook_done))
+        if (!e || (is_stop && e->stop_hook_done))
             return result<void>::ok();
+        if constexpr (std::is_same_v<T, CoComponent> && !is_stop) {
+            if (hook == &CoComponent::OnStart)
+                e->component_start_deadline = deadline;
+        }
         object = static_cast<T*>(e->object.get());
         owner = e->object;
         ++e->hooks_in_flight;
@@ -1362,12 +1438,17 @@ result<void> CoApp::_RunHookCo(
      */
     auto reg = m_registry;
     auto hook_co = m_hook_co;
-    auto task = [object, hook, slot, reg, id, hook_co, owner, remember_stop]() {
+    auto task = [object, hook, slot, reg, id, hook_co, owner, deadline]() {
         hook_co->store(bbt::co::GetLocalCoroutineId(),
                        std::memory_order_release);
-        auto r = RunHookCaught([&] { return (object->*hook)(); });
+        auto r = RunHookCaught([&] {
+            if constexpr (is_stop)
+                return (object->*hook)(deadline);
+            else
+                return (object->*hook)();
+        });
         hook_co->store(0, std::memory_order_release);
-        reg->NoteHookSettled(id, remember_stop && static_cast<bool>(r));
+        reg->NoteHookSettled(id, is_stop && static_cast<bool>(r));
         slot->Publish(std::move(r));
     };
     try {
