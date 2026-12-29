@@ -40,6 +40,7 @@ class InboundDispatcher;
 struct CoAppSeam;
 namespace detail {
 class HostGate;
+struct CoAppTestAccess;
 }
 
 /**
@@ -47,15 +48,9 @@ class HostGate;
  */
 class CoApp : public bbt::co::CoRuntimeOnly {
     friend class detail::Registry;
+    friend class CoComponent;
 
-    /**
-     * 命名空间级的测试缝声明只放在 internal/CoAppSeam.hpp。
-     */
-    friend std::shared_ptr<detail::Registry> RegistryForTest(const CoApp&);
-    friend std::shared_ptr<CoApp> MakeCoAppForTest(AppOptions, CoAppSeam);
-    friend std::shared_ptr<CoApp> MakeCoAppWithHostGateForTest(AppOptions, std::string, std::shared_ptr<detail::HostGate>);
-    friend result<bbt::infra::rpc::Response> DispatchInboundForTest(
-        CoApp&, const bbt::infra::rpc::Request&);
+    friend struct detail::CoAppTestAccess;
 
 public:
     /**
@@ -489,6 +484,10 @@ private:
      */
     CoApp(AppOptions options, CoAppSeam seam);
 
+    result<TypeId> _RegisterType(detail::RegisteredType type);
+    result<std::shared_ptr<const detail::RegisteredType>> _GetType(std::string_view key) const;
+    result<std::shared_ptr<const detail::RegisteredType>> _GetType(TypeId id) const;
+    std::shared_ptr<const detail::RegisteredType> _FindCppTypeLocked(const std::type_info& type) const;
     std::shared_ptr<const detail::RegisteredType> _FindRegisteredType(const std::type_info& type) const;
 
     /**
@@ -629,6 +628,8 @@ private:
      */
     result<void> _ValidateNetworkConfig() const;
     bbt_co_async result<std::shared_ptr<bbt::infra::net::ISource>>
+    _BorrowNetworkSourceForComponent(const ObjectHandle& subject);
+    bbt_co_async result<std::shared_ptr<bbt::infra::net::ISource>>
     _BorrowNetworkSource(bbt::co::Deadline deadline);
     bool _NeedsNetwork() const noexcept;
     result<void> _PublishDispatch();
@@ -646,7 +647,7 @@ private:
      * 受管协程内调用；未启动/已收束 → err(RuntimeUnavailable)。
      * 业务不直接调用本入口。
      */
-    result<bbt::infra::rpc::Response> dispatch_inbound(
+    bbt_co_async result<bbt::infra::rpc::Response> dispatch_inbound(
         const bbt::infra::rpc::Request& request);
 
     /**
@@ -666,6 +667,8 @@ private:
                                               bool uninstall = false, bool retain = false);
     bbt_co_async result<void> _FinishService(const ObjectId& id, bbt::co::Deadline deadline,
                                              const char* operation, ObjectState incomplete_state);
+    class ComponentClosePass;
+
     bbt_co_async result<void> _DestroyComponent(const ObjectId& id,
                                                 bbt::co::Deadline deadline, bool uninstall = false, bool retain = false);
     bbt_co_async result<void> _DrainObject(const ObjectId& id, bbt::co::Deadline deadline,

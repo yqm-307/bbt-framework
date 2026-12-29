@@ -27,7 +27,7 @@ class MonitorWriter;
  * Handle() 不延长组件寿命；访问组件时须保留 Borrow() 返回的借用对象。
  * 通过 CoApp::CoInstallComponent 安装。派生类用 detail::ConstructKey 构造，析构函数不对外开放。
  */
-class CoComponent : public detail::ObjectBase {
+class CoComponent : public ObjectBase {
 public:
     /**
      * @brief 返回本组件的非拥有对象句柄。
@@ -39,13 +39,13 @@ public:
     ObjectInfo Info() const;
 
 protected:
-    using detail::ObjectBase::SpawnTask;
+    using ObjectBase::SpawnTask;
 
     /**
      * @brief 受控构造，只接受 Registry 发放的 ConstructKey。
      */
     explicit CoComponent(detail::ConstructKey) {}
-    ~CoComponent() noexcept override = default;
+    bbt_co_domain_only ~CoComponent() noexcept override = default;
 
     /**
      * @brief 取本组件已绑定依赖的类型化句柄。

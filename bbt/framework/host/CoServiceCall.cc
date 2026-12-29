@@ -105,8 +105,7 @@ bbt_co_async result<std::vector<std::uint8_t>> ServiceCaller::_CallSend(
      */
     std::shared_ptr<OrderedSession> ordered_session;
     if (options.ordered.has_value()) {
-        if (options.ordered->state_)
-            ordered_session = options.ordered->state_->session.lock();
+        ordered_session = OrderedSession::LockFromStamp(*options.ordered);
         if (!ordered_session)
             return Err::err(MakeError(ErrorCode::InvalidArgument,
                                       "call: ordered stamp has no live session"));

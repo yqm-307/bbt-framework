@@ -115,9 +115,9 @@ bbt_co_async result<void> CoApp::_StartNetworkPhase(bbt::co::Deadline deadline) 
     return result<void>::ok();
 }
 
-result<bbt::infra::rpc::Response> CoApp::dispatch_inbound(
+bbt_co_async result<bbt::infra::rpc::Response> CoApp::dispatch_inbound(
     const bbt::infra::rpc::Request& request) {
-    return m_net->runtime->Dispatch(request);
+    return bbt_co_await m_net->runtime->Dispatch(request);
 }
 
 bbt_co_domain_only result<void> CoApp::grant_ordered_stream(OrderedGrant grant) {

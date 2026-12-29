@@ -256,7 +256,7 @@ void InboundDispatcher::RemoveService(const std::string& service) {
         mb->Close();
 }
 
-result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
+bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
     const bbt::infra::rpc::Request& request, const std::function<void()>& on_dispatched,
     [[maybe_unused]] std::uint64_t local_attempt_id, bool local) {
     using bbt::co::WaitOptions;

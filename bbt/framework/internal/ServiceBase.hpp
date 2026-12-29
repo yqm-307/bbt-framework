@@ -38,7 +38,7 @@ class MonitorWriter;
  * 业务通过 CoService<Components...> 派生使用，不得直接构造或销毁
  * CoServiceBase 派生对象。
  */
-class CoServiceBase : public detail::ObjectBase {
+class CoServiceBase : public ObjectBase {
 public:
     /**
      * @brief 返回本服务的非拥有对象句柄。
@@ -55,13 +55,13 @@ public:
     ServiceCaller CreateServiceCaller() const { return ServiceCaller{Handle()}; }
 
 protected:
-    using detail::ObjectBase::SpawnTask;
+    using ObjectBase::SpawnTask;
 
     /**
      * @brief 受控构造，只接受 Registry 发放的 ConstructKey。
      */
     explicit CoServiceBase(detail::ConstructKey) {}
-    ~CoServiceBase() noexcept override = default;
+    bbt_co_domain_only ~CoServiceBase() noexcept override = default;
 
     /**
      * @brief 按服务名和方法名发送请求，等待回复。custom 只传路由字段。

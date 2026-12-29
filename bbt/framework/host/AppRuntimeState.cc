@@ -78,7 +78,7 @@ bbt_co_async result<bbt::infra::rpc::Response> AppRuntimeState::Send(
     if (local) {
         auto request = std::make_unique<bbt::infra::rpc::Request>(env);
         bbt::infra::rpc::detail::RequestContextAccess::Set(*request, {opt.deadline, local_identity, local_identity});
-        return Dispatch(*request, {}, 0, true);
+        return bbt_co_await Dispatch(*request, {}, 0, true);
     }
     if (default_egress)
         return bbt_co_await default_egress->Call(target, env, opt);
@@ -115,7 +115,7 @@ void AppRuntimeState::RemoveDispatch(const std::string& service) noexcept {
         dispatcher->RemoveService(service);
 }
 
-result<bbt::infra::rpc::Response> AppRuntimeState::Dispatch(
+bbt_co_async result<bbt::infra::rpc::Response> AppRuntimeState::Dispatch(
     const bbt::infra::rpc::Request& request, const std::function<void()>& on_dispatched,
     std::uint64_t local_attempt_id, bool local) const {
     auto dispatcher = GetDispatcher();
@@ -123,7 +123,7 @@ result<bbt::infra::rpc::Response> AppRuntimeState::Dispatch(
         return result<bbt::infra::rpc::Response>::err(MakeError(
             ErrorCode::RuntimeUnavailable,
             "dispatch runtime not published or already released"));
-    auto reply = dispatcher->Dispatch(request, on_dispatched, local_attempt_id, local);
+    auto reply = bbt_co_await dispatcher->Dispatch(request, on_dispatched, local_attempt_id, local);
     if (!reply) {
         if (auto valid = ValidateErrorAtBoundary(reply.error()); !valid)
             return result<bbt::infra::rpc::Response>::err(std::move(valid.error()));

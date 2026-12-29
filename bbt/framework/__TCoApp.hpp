@@ -101,7 +101,7 @@ bbt_co_domain_only result<TypeId> CoApp::RegisterServiceType(std::string type_ke
     auto type = _MakeType<S, CoServiceBase>(std::move(type_key), std::move(spec));
     if (!type)
         return result<TypeId>::err(std::move(type.error()));
-    return m_registry->RegisterType(std::move(type.value()));
+    return _RegisterType(std::move(type.value()));
 }
 
 template <class C>
@@ -111,7 +111,7 @@ bbt_co_domain_only result<TypeId> CoApp::RegisterComponentType(std::string type_
     auto type = _MakeType<C, CoComponent>(std::move(type_key), std::move(spec));
     if (!type)
         return result<TypeId>::err(std::move(type.error()));
-    return m_registry->RegisterType(std::move(type.value()));
+    return _RegisterType(std::move(type.value()));
 }
 
 template <class C>

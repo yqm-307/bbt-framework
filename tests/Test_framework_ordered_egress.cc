@@ -232,10 +232,16 @@ BOOST_AUTO_TEST_CASE(one_sender_per_grant) {
     BOOST_REQUIRE(r1);
     auto r2 = fw::OrderedSession::Open(g);
     BOOST_REQUIRE(r2);
-    /**
-     * 同一实例
-     */
-    BOOST_CHECK(r1.value().get() == r2.value().get());
+
+    /* 共享同一底层序号与绑定状态。 */
+    auto s1 = r1.value()->prepare();
+    BOOST_REQUIRE(s1);
+    BOOST_CHECK_EQUAL(s1.value().sequence(), 1u);
+    auto s2 = r2.value()->prepare();
+    BOOST_REQUIRE(s2);
+    BOOST_CHECK_EQUAL(s2.value().sequence(), 2u);
+    BOOST_REQUIRE(r2.value()->BindForSend(s1.value(), MakeContent("t5")));
+    BOOST_CHECK(r1.value()->IsTicketSent(s1.value()));
 
     auto conflict = g;
     conflict.peer_principal = "other-peer";
@@ -250,7 +256,7 @@ BOOST_AUTO_TEST_CASE(one_sender_per_grant) {
      */
     auto ro = fw::OrderedSession::Open(MakeGrant("t5b"));
     BOOST_REQUIRE(ro);
-    BOOST_CHECK(ro.value().get() != r1.value().get());
+    BOOST_CHECK(!ro.value()->IsTicketSent(s1.value()));
     BOOST_CHECK_EQUAL(ro.value()->prepare().value().sequence(), 1u);
 
     /**
@@ -259,10 +265,11 @@ BOOST_AUTO_TEST_CASE(one_sender_per_grant) {
     fw::OrderedSession::SPtr keep = r1.value();
     auto r3 = fw::OrderedSession::Open(g);
     BOOST_REQUIRE(r3);
+
     /**
-     * 仍有存活实例 → 共享
+     * 仍有存活实例 → 共享同一序号空间
      */
-    BOOST_CHECK(r3.value().get() == keep.get());
+    BOOST_CHECK_EQUAL(r3.value()->prepare().value().sequence(), 3u);
     keep.reset();
     r1.value().reset();
     r2.value().reset();

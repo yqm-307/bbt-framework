@@ -19,7 +19,9 @@ struct AppRuntimeState;
  * @brief CoApp 拥有网络装配与发布簿；入站与出站回调独立持有 runtime，不借用 CoApp。
  * 同时访问发布簿和 Registry 时先取发布锁，不持锁跨协程等待。
  */
-struct CoApp::NetworkState {
+struct CoApp::NetworkState : public bbt::co::CoRuntimeOnly {
+    std::weak_ptr<CoApp> self_app;
+    std::vector<std::shared_ptr<const detail::RegisteredType>> types;
     std::mutex publication_mutex;
     std::shared_ptr<INetworkHost> host;
 

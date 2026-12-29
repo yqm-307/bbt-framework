@@ -28,8 +28,8 @@ bool RpcMethodTable::Remove(std::string_view name) {
     return false;
 }
 
-result<void> ValidateActorKeying(const RpcMethodTable& table,
-                                 ExecutionPolicy execution) {
+bbt_co_domain_only result<void> ValidateActorKeying(const RpcMethodTable& table,
+                                                    ExecutionPolicy execution) {
     if (execution != ExecutionPolicy::ActorSerial)
         return result<void>::ok();
     for (const auto& m : table.methods()) {

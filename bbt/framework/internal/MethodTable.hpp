@@ -20,6 +20,8 @@
 
 #include <bbt/infra/common/PositionalCodec.hpp>
 
+#include <bbt/coroutine/object/CoRuntimeOnly.hpp>
+
 #include <bbt/framework/ExecutionPolicy.hpp>
 #include <bbt/framework/CoRpc.hpp>
 #include <bbt/framework/Component.hpp>
@@ -33,11 +35,23 @@ namespace bbt::framework {
  * invoke 调用实际服务对象的方法；需要按 key 派发时，extract_key 从请求中取 key。
  */
 
-struct RpcMethod {
+struct RpcMethod : public bbt::co::CoRuntimeOnly {
     using Invoker = std::function<result<std::vector<std::uint8_t>>(
         CoServiceBase&, const std::vector<std::uint8_t>&)>;
     using KeyExtractor = std::function<result<std::string>(
         const std::vector<std::uint8_t>&)>;
+
+    RpcMethod() = default;
+    RpcMethod(std::string method_name, std::string req_schema, std::string resp_schema,
+              Invoker invoker, KeyExtractor key_extractor = {}, std::string method_role = {},
+              const std::type_info* comp_type = nullptr)
+        : name(std::move(method_name)),
+          request_schema(std::move(req_schema)),
+          response_schema(std::move(resp_schema)),
+          invoke(std::move(invoker)),
+          extract_key(std::move(key_extractor)),
+          role(std::move(method_role)),
+          component_type(comp_type) {}
 
     std::string name;
     std::string request_schema;
@@ -51,7 +65,7 @@ struct RpcMethod {
 /**
  * 单个服务实例的方法快照。发布后只读，变更时复制。
  */
-class RpcMethodTable {
+class RpcMethodTable : public bbt::co::CoRuntimeOnly {
 public:
     const RpcMethod* find(std::string_view name) const noexcept;
     const std::vector<RpcMethod>& methods() const noexcept { return m_methods; }
@@ -71,18 +85,18 @@ private:
  * 展开声明清单。空名和重名在构建期抛 std::invalid_argument。
  */
 template <class... D>
-RpcMethodTable BuildMethodTable(const detail::MethodList<D...>& list);
+bbt_co_domain_only RpcMethodTable BuildMethodTable(const detail::MethodList<D...>& list);
 
 template <class T>
-RpcMethodTable BuildMethodTable();
+bbt_co_domain_only RpcMethodTable BuildMethodTable();
 
 /**
  * 启动期校验——ActorSerial 服务的每个方法都必须经 ActorMethod 安装
  * key 提取器。缺失 → err(InvalidArgument)，message 指明方法名。
  * Concurrent 不要求提取器；Concurrent 下声明 ActorMethod 此处不拒绝。
  */
-result<void> ValidateActorKeying(const RpcMethodTable& table,
-                                 ExecutionPolicy execution);
+bbt_co_domain_only result<void> ValidateActorKeying(const RpcMethodTable& table,
+                                                    ExecutionPolicy execution);
 
 }
 

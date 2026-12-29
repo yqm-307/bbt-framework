@@ -51,14 +51,18 @@ struct Registry::ManagedTask {
     std::shared_ptr<Registry> reg;
 };
 
+}
+
 result<void> ObjectBase::SpawnTask(std::string_view name, std::function<void(ObjectStopToken)> task) {
     if (!bbt::co::IsInCoroutineContext())
         return result<void>::err(MakeError(ErrorCode::InvalidContext, "SpawnTask: requires a managed coroutine"));
-    auto registry = Registry::FromObjectHandle(m_handle);
+    auto registry = detail::Registry::FromObjectHandle(m_handle);
     if (!registry)
         return result<void>::err(MakeError(ErrorCode::Closed, "SpawnTask: registry closed"));
     return registry->SpawnTask(m_handle, name, std::move(task));
 }
+
+namespace detail {
 
 result<void> Registry::SpawnTask(const ObjectHandle& handle, std::string_view name,
                                  std::function<void(ObjectStopToken)> task) {

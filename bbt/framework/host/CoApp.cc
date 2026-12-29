@@ -89,6 +89,17 @@ std::shared_ptr<T> MakeEntityOwner(T* object, Destroy destroy,
     });
 }
 
+template <ObjectKind Kind, class T, class Destroy>
+std::shared_ptr<void> MakeManagedObjectOwner(T* object, Destroy destroy,
+                                             const std::shared_ptr<std::atomic<bool>>& armed) {
+    return std::shared_ptr<void>(static_cast<void*>(object),
+                                 [object, armed, destroy = std::move(destroy)](void*) noexcept {
+                                     destroy(object);
+                                     if (armed->exchange(false, std::memory_order_acq_rel))
+                                         OnEntityDestroyed(Kind);
+                                 });
+}
+
 void CommitEntity(ObjectKind kind, std::atomic<bool>& armed) noexcept {
     OnEntityCreated(kind);
     armed.store(true, std::memory_order_release);
@@ -133,9 +144,27 @@ std::shared_ptr<CoApp> CoApp::Create(AppOptions options, std::string name) {
     return _Create(std::move(options), std::move(name), {});
 }
 
-std::shared_ptr<CoApp> MakeCoAppWithHostGateForTest(AppOptions options, std::string name,
-                                                    std::shared_ptr<detail::HostGate> gate) {
-    return CoApp::_Create(std::move(options), std::move(name), std::move(gate));
+struct detail::CoAppTestAccess {
+    bbt_co_domain_only static std::shared_ptr<CoApp> CreateWithGate(
+        AppOptions options, std::string name, std::shared_ptr<detail::HostGate> gate) {
+        return CoApp::_Create(std::move(options), std::move(name), std::move(gate));
+    }
+
+    bbt_co_domain_only static std::shared_ptr<CoApp> Create(AppOptions options, CoAppSeam seam);
+
+    bbt_co_async static result<bbt::infra::rpc::Response> Dispatch(
+        CoApp& app, const bbt::infra::rpc::Request& request) {
+        return bbt_co_await app.dispatch_inbound(request);
+    }
+
+    bbt_co_domain_only static std::shared_ptr<Registry> GetRegistry(const CoApp& app) {
+        return app.m_registry;
+    }
+};
+
+bbt_co_domain_only std::shared_ptr<CoApp> MakeCoAppWithHostGateForTest(AppOptions options, std::string name,
+                                                                       std::shared_ptr<detail::HostGate> gate) {
+    return detail::CoAppTestAccess::CreateWithGate(std::move(options), std::move(name), std::move(gate));
 }
 
 std::shared_ptr<CoApp> CoApp::_Create(AppOptions options, std::string name, std::shared_ptr<detail::HostGate> gate) {
@@ -143,7 +172,7 @@ std::shared_ptr<CoApp> CoApp::_Create(AppOptions options, std::string name, std:
     auto armed = std::make_shared<std::atomic<bool>>(false);
     auto app = MakeEntityOwner<ObjectKind::App>(
         new CoApp(std::move(options), std::move(name), std::move(gate)), std::default_delete<CoApp>{}, armed);
-    app->m_registry->SetNetworkOwner(app);
+    app->m_net->self_app = app;
     CommitEntity(ObjectKind::App, *armed);
     return app;
 }
@@ -256,17 +285,21 @@ CoApp::CoApp(AppOptions options, CoAppSeam seam)
         m_net->runtime->routes.emplace(r.service_name, r.address);
 }
 
-std::shared_ptr<CoApp> MakeCoAppForTest(AppOptions options, CoAppSeam seam) {
+bbt_co_domain_only std::shared_ptr<CoApp> MakeCoAppForTest(AppOptions options, CoAppSeam seam) {
+    return detail::CoAppTestAccess::Create(std::move(options), std::move(seam));
+}
+
+bbt_co_domain_only std::shared_ptr<CoApp> detail::CoAppTestAccess::Create(AppOptions options, CoAppSeam seam) {
     bbt::co::RequireCoroutineContext();
     auto armed = std::make_shared<std::atomic<bool>>(false);
     auto app = MakeEntityOwner<ObjectKind::App>(
         new CoApp(std::move(options), std::move(seam)), std::default_delete<CoApp>{}, armed);
-    app->m_registry->SetNetworkOwner(app);
+    app->m_net->self_app = app;
     CommitEntity(ObjectKind::App, *armed);
     return app;
 }
 
-result<bbt::infra::rpc::Response> DispatchInboundForTest(
+bbt_co_async result<bbt::infra::rpc::Response> DispatchInboundForTest(
     CoApp& app,
     const bbt::infra::rpc::Request& request) {
     /**
@@ -274,7 +307,7 @@ result<bbt::infra::rpc::Response> DispatchInboundForTest(
      * 链路（envelope 校验 → 上下文落地 → 执行策略分发 → 回复封包），
      * 不绕过 InboundDispatcher 直接触 handler。
      */
-    return app.dispatch_inbound(request);
+    return bbt_co_await detail::CoAppTestAccess::Dispatch(app, request);
 }
 
 /**
@@ -282,9 +315,62 @@ result<bbt::infra::rpc::Response> DispatchInboundForTest(
  */
 CoApp::~CoApp() = default;
 
+result<TypeId> CoApp::_RegisterType(detail::RegisteredType type) {
+    const auto& key = type.info.type_key;
+    if (key.empty())
+        return result<TypeId>::err(MakeError(ErrorCode::InvalidArgument, "RegisterType: empty type key"));
+    std::unordered_set<std::string_view> roles;
+    for (const auto& dep : type.info.dependencies) {
+        if (dep.role.empty() || !roles.insert(dep.role).second || (!dep.cpp_type && dep.type_key.empty()))
+            return result<TypeId>::err(MakeError(ErrorCode::InvalidArgument,
+                                                 "RegisterType '" + key + "': invalid or duplicate role '" + dep.role + "'"));
+    }
+
+    /* 工厂可能持有业务捕获；局部 owner 比锁先构造，失败时也在锁外析构。 */
+    auto entry = std::make_shared<detail::RegisteredType>(std::move(type));
+    const auto& entry_key = entry->info.type_key;
+    std::lock_guard<std::mutex> lk(m_registry->Mutex());
+    for (const auto& existing : m_net->types) {
+        if (existing->info.type_key == entry_key || *existing->cpp_type == *entry->cpp_type)
+            return result<TypeId>::err(MakeError(ErrorCode::InvalidArgument,
+                                                 "RegisterType '" + entry_key + "': conflicts with '" + existing->info.type_key + "'"));
+    }
+    entry->info.id = TypeId{detail::Registry::NextTypeId()};
+    m_net->types.push_back(entry);
+    return result<TypeId>::ok(entry->info.id);
+}
+
+result<std::shared_ptr<const detail::RegisteredType>> CoApp::_GetType(std::string_view key) const {
+    std::lock_guard<std::mutex> lk(m_registry->Mutex());
+    for (const auto& type : m_net->types) {
+        if (type->info.type_key == key)
+            return result<std::shared_ptr<const detail::RegisteredType>>::ok(type);
+    }
+    return result<std::shared_ptr<const detail::RegisteredType>>::err(MakeError(
+        ErrorCode::NotFound, "type key not registered: '" + std::string(key) + "'"));
+}
+
+result<std::shared_ptr<const detail::RegisteredType>> CoApp::_GetType(TypeId id) const {
+    std::lock_guard<std::mutex> lk(m_registry->Mutex());
+    for (const auto& type : m_net->types) {
+        if (type->info.id == id)
+            return result<std::shared_ptr<const detail::RegisteredType>>::ok(type);
+    }
+    return result<std::shared_ptr<const detail::RegisteredType>>::err(MakeError(
+        ErrorCode::NotFound, "type ID not registered in this App: " + std::to_string(id.value)));
+}
+
+std::shared_ptr<const detail::RegisteredType> CoApp::_FindCppTypeLocked(const std::type_info& type) const {
+    for (const auto& entry : m_net->types) {
+        if (*entry->cpp_type == type)
+            return entry;
+    }
+    return {};
+}
+
 std::shared_ptr<const detail::RegisteredType> CoApp::_FindRegisteredType(const std::type_info& type) const {
     std::lock_guard lock(m_registry->Mutex());
-    return m_registry->FindCppTypeLocked(type);
+    return _FindCppTypeLocked(type);
 }
 
 RegistryStats CoApp::GetRegistryStats() const noexcept {
@@ -366,14 +452,14 @@ result<ObjectHandle> CoApp::FindComponent(std::string_view name, const Component
 }
 
 result<TypeInfo> CoApp::FindType(std::string_view type_key) const {
-    auto type = m_registry->GetType(type_key);
+    auto type = _GetType(type_key);
     if (!type)
         return result<TypeInfo>::err(std::move(type.error()));
     return result<TypeInfo>::ok(type.value()->info);
 }
 
 result<TypeInfo> CoApp::FindType(TypeId id) const {
-    auto type = m_registry->GetType(id);
+    auto type = _GetType(id);
     if (!type)
         return result<TypeInfo>::err(std::move(type.error()));
     return result<TypeInfo>::ok(type.value()->info);
@@ -655,22 +741,21 @@ struct LifecycleActiveGuard {
 };
 
 bbt_co_async result<std::shared_ptr<bbt::infra::net::ISource>>
-detail::Registry::BorrowNetworkSource(const ObjectHandle& subject) {
+CoApp::_BorrowNetworkSourceForComponent(const ObjectHandle& subject) {
     using Source = result<std::shared_ptr<bbt::infra::net::ISource>>;
-    auto app = m_network_owner.lock();
-    if (!app || IsStopState(app->m_state.load()))
+    if (IsStopState(m_state.load()))
         return Source::err(MakeError(ErrorCode::Closed, "network owner is closed"));
     bbt::co::Deadline deadline;
     {
-        std::lock_guard<std::mutex> lock(Mutex());
-        const auto* entry = FindEntryLocked(subject.Id());
+        std::lock_guard<std::mutex> lock(m_registry->Mutex());
+        const auto* entry = m_registry->FindEntryLocked(subject.Id());
         if (!entry || entry->generation != subject.Generation() || entry->gate_closed)
             return Source::err(MakeError(ErrorCode::Closed, "component is closed"));
         if (entry->state != ObjectState::Starting || !entry->component_start_deadline)
             return Source::err(MakeError(ErrorCode::InvalidContext, "network source requires component OnStart"));
         deadline = *entry->component_start_deadline;
     }
-    return bbt_co_await app->_BorrowNetworkSource(deadline);
+    return bbt_co_await _BorrowNetworkSource(deadline);
 }
 
 bbt_co_async result<std::shared_ptr<bbt::infra::net::ISource>>
@@ -1153,19 +1238,26 @@ bbt_co_async result<void> CoApp::CoWaitShutdownRequest(
 }
 
 namespace {
+bool ServiceOwnerReady(detail::Registry& registry, const ObjectId& id,
+                       const std::vector<const ObjectId*>& ready);
+}
 
-class ComponentClosePass {
+class CoApp::ComponentClosePass {
 public:
     explicit ComponentClosePass(const detail::Registry::ComponentDependencies& deps)
         : m_deps(deps) {}
 
-    template <class Close>
-    bbt_co_async std::optional<Error> Run(const std::vector<ObjectId>& order, Close close) {
+    bbt_co_async std::optional<Error> Run(CoApp& app, const std::vector<ObjectId>& order,
+                                          bbt::co::Deadline deadline, bool retain = false,
+                                          const std::vector<const ObjectId*>* ready = nullptr) {
         std::optional<Error> first_error;
         for (const auto& id : order) {
             if (m_kept.count(id))
                 continue;
-            if (auto r = bbt_co_await close(id); !r) {
+            auto r = ready && !ServiceOwnerReady(*app.m_registry, id, *ready)
+                         ? result<void>::err(MakeError(ErrorCode::Overloaded, "component cleanup: service owner not settled"))
+                         : bbt_co_await app._DestroyComponent(id, deadline, false, retain);
+            if (!r) {
                 KeepDependencies(id);
                 if (!first_error)
                     first_error = std::move(r.error());
@@ -1185,6 +1277,8 @@ private:
     const detail::Registry::ComponentDependencies& m_deps;
     std::unordered_set<ObjectId> m_kept;
 };
+
+namespace {
 
 /**
  * 只释放本次已取得的收口资格；回退异常不能让下一次 CoStop 永久 Busy。
@@ -1265,11 +1359,7 @@ bbt_co_async void CoApp::_RollbackStart(const std::vector<ObjectId>& started,
                 incomplete = true;
         }
         ComponentClosePass pass(deps);
-        if (bbt_co_await pass.Run(components, [&](const ObjectId& id) {
-                if (!ServiceOwnerReady(*m_registry, id, services_to_finish))
-                    return result<void>::err(MakeError(ErrorCode::Overloaded, "component cleanup: service owner not settled"));
-                return bbt_co_await _DestroyComponent(id, deadline);
-            }))
+        if (bbt_co_await pass.Run(*this, components, deadline, false, &services_to_finish))
             incomplete = true;
         for (auto*& id : services_to_finish) {
             if (!(bbt_co_await _FinishService(*id, deadline, "stop", ObjectState::StopIncomplete)))
@@ -1312,17 +1402,13 @@ bbt_co_async void CoApp::_StopAll(bbt::co::Deadline deadline) {
             services_to_finish.push_back(&id);
     }
     ComponentClosePass pass(deps);
-    (void)bbt_co_await pass.Run(scoped, [&](const ObjectId& id) {
-        if (!ServiceOwnerReady(*m_registry, id, services_to_finish))
-            return result<void>::err(MakeError(ErrorCode::Overloaded, "component cleanup: service owner not settled"));
-        return bbt_co_await _DestroyComponent(id, deadline);
-    });
+    (void)bbt_co_await pass.Run(*this, scoped, deadline, false, &services_to_finish);
     for (auto*& id : services_to_finish) {
         (void)bbt_co_await _FinishService(*id, deadline, "stop", ObjectState::StopIncomplete);
         id = nullptr;
     }
     release.set_active(false);
-    (void)bbt_co_await pass.Run(app_scope, [&](const ObjectId& id) { return bbt_co_await _DestroyComponent(id, deadline); });
+    (void)bbt_co_await pass.Run(*this, app_scope, deadline);
 }
 
 /**
@@ -1663,9 +1749,9 @@ result<bool> CoApp::_SubmitHookCo(
             hook_co->store(bbt::co::GetLocalCoroutineId(), std::memory_order_release);
             auto r = RunHookCaught([&] {
                 if constexpr (is_stop)
-                    return bbt_co_await (object->*hook)(deadline);
+                    return bbt_co_await(object->*hook)(deadline);
                 else
-                    return bbt_co_await (object->*hook)();
+                    return bbt_co_await(object->*hook)();
             });
             hook_co->store(0, std::memory_order_release);
             reg->NoteHookSettled(id, is_stop && static_cast<bool>(r));
@@ -1856,10 +1942,9 @@ result<ObjectHandle> CoApp::_InstallComponentImpl(
         auto built = make(detail::ConstructKey{});
         if (!built)
             return Installed::err(std::move(built.error()));
-        auto component = MakeEntityOwner<ObjectKind::Component>(
-            built.value(), destroy, armed);
-        component->m_object_info = bbt::co::CreateObjectInfo("framework.CoComponent", name);
-        obj = std::move(component);
+        CoComponent* const raw = built.value();
+        obj = MakeManagedObjectOwner<ObjectKind::Component>(raw, destroy, armed);
+        raw->m_object_info = bbt::co::CreateObjectInfo("framework.CoComponent", name);
     } catch (const std::exception& e) {
         return Installed::err(MakeError(ErrorCode::InternalError,
                                         std::string("InstallComponent: construction failed: ") + e.what()));
@@ -1888,9 +1973,11 @@ result<ObjectHandle> CoApp::_InstallComponentImpl(
         if (m_registry->FindComponentLocked(placement.Scope(), owner_id,
                                             ctype, name))
             return Installed::err(MakeError(ErrorCode::InvalidArgument, "InstallComponent: duplicate component '" + name + "'"));
+        const auto registered = _FindCppTypeLocked(ctype);
+        const auto type_info = registered ? std::make_shared<const TypeInfo>(registered->info) : nullptr;
         auto r = m_registry->CreateEntryLocked(
             ObjectKind::Component, ctype.name(), name, placement.Scope(),
-            owner_id, ctype, obj, placement.CascadeLifecycle());
+            owner_id, ctype, obj, placement.CascadeLifecycle(), type_info);
         if (!r)
             return Installed::err(std::move(r.error()));
         CommitEntity(ObjectKind::Component, *armed);
@@ -1902,7 +1989,9 @@ result<ObjectHandle> CoApp::_InstallComponentImpl(
          */
         m_registry->BeginOpLocked(*e);
         handle = m_registry->MakeHandleLocked(*e);
-        static_cast<CoComponent*>(e->object.get())->_Bind(handle);
+        auto* const comp = static_cast<CoComponent*>(e->object.get());
+        comp->_Bind(handle);
+        comp->_BindApp(m_net->self_app);
         auto ev = m_registry->SetStateLocked(*e, ObjectState::Installing);
         lk.unlock();
         m_registry->DispatchEvents(std::move(ev));
@@ -1927,7 +2016,7 @@ bbt_co_async result<ObjectHandle> CoApp::CoCreateComponent(
     const ComponentOptions& placement, const LifecycleOptions& life) {
     if (auto ctx = _CheckCoContext(); !ctx)
         return result<ObjectHandle>::err(std::move(ctx.error()));
-    return _CreateComponentImpl(m_registry->GetType(key), std::move(name), std::move(config), placement, life);
+    return _CreateComponentImpl(_GetType(key), std::move(name), std::move(config), placement, life);
 }
 
 bbt_co_async result<ObjectHandle> CoApp::CoCreateComponent(
@@ -1935,7 +2024,7 @@ bbt_co_async result<ObjectHandle> CoApp::CoCreateComponent(
     const ComponentOptions& placement, const LifecycleOptions& life) {
     if (auto ctx = _CheckCoContext(); !ctx)
         return result<ObjectHandle>::err(std::move(ctx.error()));
-    return _CreateComponentImpl(m_registry->GetType(id), std::move(name), std::move(config), placement, life);
+    return _CreateComponentImpl(_GetType(id), std::move(name), std::move(config), placement, life);
 }
 
 result<ObjectHandle> CoApp::_CreateComponentImpl(
@@ -1952,13 +2041,13 @@ result<ObjectHandle> CoApp::_CreateComponentImpl(
 bbt_co_async result<ObjectHandle> CoApp::CoCreateService(std::string_view key, std::string name, ServiceOptions options) {
     if (auto ctx = _CheckCoContext(); !ctx)
         return result<ObjectHandle>::err(std::move(ctx.error()));
-    return bbt_co_await _CreateServiceImpl(m_registry->GetType(key), std::move(name), std::move(options));
+    return bbt_co_await _CreateServiceImpl(_GetType(key), std::move(name), std::move(options));
 }
 
 bbt_co_async result<ObjectHandle> CoApp::CoCreateService(TypeId id, std::string name, ServiceOptions options) {
     if (auto ctx = _CheckCoContext(); !ctx)
         return result<ObjectHandle>::err(std::move(ctx.error()));
-    return bbt_co_await _CreateServiceImpl(m_registry->GetType(id), std::move(name), std::move(options));
+    return bbt_co_await _CreateServiceImpl(_GetType(id), std::move(name), std::move(options));
 }
 
 bbt_co_async result<ObjectHandle> CoApp::_CreateServiceImpl(
@@ -1996,14 +2085,16 @@ bbt_co_async result<ObjectHandle> CoApp::_InstallServiceImpl(
     if (options.ServiceAddress().empty())
         options.SetServiceAddress(service_name);
     std::shared_ptr<std::atomic<bool>> armed;
-    std::shared_ptr<CoServiceBase> obj;
+    std::shared_ptr<void> obj;
+    CoServiceBase* raw_service = nullptr;
     try {
         armed = std::make_shared<std::atomic<bool>>(false);
         auto built = type.make_service(detail::ConstructKey{}, type.parse, options.Config());
         if (!built)
             return Installed::err(std::move(built.error()));
-        obj = MakeEntityOwner<ObjectKind::Service>(built.value(), type.delete_service, armed);
-        obj->m_object_info = bbt::co::CreateObjectInfo("framework.CoService", service_name);
+        raw_service = built.value();
+        obj = MakeManagedObjectOwner<ObjectKind::Service>(raw_service, type.delete_service, armed);
+        raw_service->m_object_info = bbt::co::CreateObjectInfo("framework.CoService", service_name);
     } catch (const std::exception& e) {
         return Installed::err(MakeError(ErrorCode::InternalError,
                                         std::string("InstallService: construction failed: ") + e.what()));
@@ -2038,15 +2129,17 @@ bbt_co_async result<ObjectHandle> CoApp::_InstallServiceImpl(
                 continue;
             const auto& deps = type.info.dependencies;
             const auto dep = std::find_if(deps.begin(), deps.end(), [&](const auto& d) { return d.role == method.role; });
-            if (auto r = _ValidateRoleTypeLocked(*obj, dep == deps.end() ? nullptr : &*dep, method.role, *method.component_type); !r)
+            if (auto r = _ValidateRoleTypeLocked(*raw_service, dep == deps.end() ? nullptr : &*dep, method.role, *method.component_type); !r)
                 return Installed::err(std::move(r.error()));
             for (const auto& binding : service_options.ComponentBindings())
                 if (binding.role == method.role && *binding.component_type != *method.component_type)
                     return Installed::err(MakeError(ErrorCode::InvalidArgument, "InstallService: component binding has the wrong type for RPC role '" + method.role + "'"));
         }
+        const auto registered = _FindCppTypeLocked(*type.cpp_type);
+        const auto type_info = registered ? std::make_shared<const TypeInfo>(registered->info) : nullptr;
         auto r = m_registry->CreateEntryLocked(
             ObjectKind::Service, type.info.type_key.empty() ? type.cpp_type->name() : type.info.type_key, service_name,
-            ComponentScope::App, {}, *type.cpp_type, obj);
+            ComponentScope::App, {}, *type.cpp_type, obj, false, type_info);
         if (!r)
             return Installed::err(std::move(r.error()));
         CommitEntity(ObjectKind::Service, *armed);
@@ -2056,7 +2149,8 @@ bbt_co_async result<ObjectHandle> CoApp::_InstallServiceImpl(
         m_registry->BeginOpLocked(*e);
         m_net->service_descriptions.emplace(id, description);
         svc_handle = m_registry->MakeHandleLocked(*e);
-        obj->_Bind(svc_handle);
+        raw_service->_Bind(svc_handle);
+        raw_service->_BindApp(m_net->self_app);
         auto ev = m_registry->SetStateLocked(*e, ObjectState::Installing);
         lk.unlock();
         publication_lock.unlock();
@@ -2109,7 +2203,7 @@ bbt_co_async result<void> CoApp::CoUninstallById(const ObjectId& id, const Lifec
     auto handle = FindObject(id);
     if (!handle)
         return result<void>::err(std::move(handle.error()));
-    return CoUninstall(handle.value(), life);
+    return bbt_co_await CoUninstall(handle.value(), life);
 }
 
 bbt_co_async result<void> CoApp::CoUninstall(const ObjectHandle& handle, const LifecycleOptions& life) {
@@ -2155,9 +2249,7 @@ bbt_co_async result<void> CoApp::_CloseService(const ObjectId& id, bbt::co::Dead
         }
     }
     ComponentClosePass pass(deps);
-    if (auto failure = bbt_co_await pass.Run(owned, [&](const ObjectId& component) {
-            return bbt_co_await _DestroyComponent(component, deadline, false, !uninstall);
-        })) {
+    if (auto failure = bbt_co_await pass.Run(*this, owned, deadline, !uninstall)) {
         _AbortDestroy(id, operation, "owned_components", *failure, incomplete);
         release.set_active(false);
         return result<void>::err(std::move(*failure));
@@ -2216,7 +2308,7 @@ bbt_co_async result<void> CoApp::CoBindRoleById(
     auto target = FindObject(target_id);
     if (!target)
         return result<void>::err(std::move(target.error()));
-    return CoBindRole(subject.value(), role, target.value());
+    return bbt_co_await CoBindRole(subject.value(), role, target.value());
 }
 
 bbt_co_async result<void> CoApp::CoRebindRole(const ObjectHandle& subject, std::string_view role, const ObjectHandle& new_target) {
@@ -2291,12 +2383,12 @@ result<detail::ComponentBindingSnapshot> CoApp::_BindRoleImpl(
             return BindResult::err(MakeError(ErrorCode::InvalidArgument, "BindRole: target must be a component instance"));
 
         const auto* dependency = m_registry->FindDependencyLocked(*subj, role);
-        if (subj->registered_type) {
+        if (subj->type_info) {
             if (!dependency)
                 return BindResult::err(MakeError(ErrorCode::InvalidArgument, "BindRole: undeclared role '" + std::string(role) + "'"));
             if ((dependency->cpp_type && *dependency->cpp_type != *target->object_type) ||
                 (!dependency->type_key.empty() &&
-                 (!target->registered_type || dependency->type_key != target->registered_type->info.type_key)))
+                 (!target->type_info || dependency->type_key != target->type_info->type_key)))
                 return BindResult::err(MakeError(ErrorCode::InvalidArgument,
                                                  "BindRole: target '" + target->name + "' has the wrong type for role '" + std::string(role) + "'"));
             if ((subj->state == ObjectState::Starting || subj->state == ObjectState::Running || subj->state == ObjectState::Paused) &&
@@ -2502,7 +2594,7 @@ result<void> CoApp::_ValidateRoleTypeLocked(
                 "publish: component type mismatch for declared role '" +
                     std::string(role) + "'"));
         if (!dep->type_key.empty()) {
-            const auto registered = m_registry->FindCppTypeLocked(type);
+            const auto registered = _FindCppTypeLocked(type);
             if (!registered || registered->info.type_key != dep->type_key)
                 return result<void>::err(MakeError(
                     ErrorCode::InvalidArgument,
@@ -2554,7 +2646,7 @@ bbt_co_domain_only result<void> CoApp::_PublishComponentMethod(const ObjectHandl
             "PublishComponentMethod: duplicate method name '" + method.name + "'"));
 
     const auto* dep = m_registry->FindDependencyLocked(*entry, method.role);
-    if (entry->registered_type && !dep)
+    if (entry->type_info && !dep)
         return result<void>::err(MakeError(
             ErrorCode::InvalidArgument,
             "PublishComponentMethod: undeclared role '" + method.role + "'"));
@@ -2620,8 +2712,8 @@ result<std::vector<PublishedMethodInfo>> CoApp::PublishedMethods(const ObjectHan
     return Snapshot::ok(CopyPublishedMethods(table, table.size()));
 }
 
-std::shared_ptr<detail::Registry> RegistryForTest(const CoApp& app) {
-    return app.m_registry;
+bbt_co_domain_only std::shared_ptr<detail::Registry> RegistryForTest(const CoApp& app) {
+    return detail::CoAppTestAccess::GetRegistry(app);
 }
 
 }

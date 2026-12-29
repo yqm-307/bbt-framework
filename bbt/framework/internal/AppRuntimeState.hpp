@@ -31,6 +31,7 @@
 #include <bbt/infra/rpc/Request.hpp>
 #include <bbt/infra/rpc/Response.hpp>
 
+#include <bbt/coroutine/object/CoRuntimeOnly.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
 
 #include <bbt/framework/DynamicRouteTable.hpp>
@@ -45,7 +46,7 @@ namespace bbt::framework {
 class RpcEgress;
 class InboundDispatcher;
 
-struct AppRuntimeState {
+struct AppRuntimeState : public bbt::co::CoRuntimeOnly {
     /**
      * 装配期写入（构造/Publish，先于接纳），此后只读：出站依赖。
      */
@@ -98,7 +99,7 @@ struct AppRuntimeState {
      * 入站分发入口：取 dispatcher 本地强引用后锁外分发；未安装/已收束 →
      * RuntimeUnavailable，明确失败而非悬垂访问。
      */
-    result<bbt::infra::rpc::Response> Dispatch(
+    bbt_co_async result<bbt::infra::rpc::Response> Dispatch(
         const bbt::infra::rpc::Request& request,
         const std::function<void()>& on_dispatched = {},
         std::uint64_t local_attempt_id = 0, bool local = false) const;

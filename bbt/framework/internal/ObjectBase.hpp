@@ -8,6 +8,7 @@
  */
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <typeinfo>
@@ -19,7 +20,7 @@
 
 namespace bbt::framework {
 
-namespace detail {
+class CoApp;
 
 /**
  * @brief 受管对象的身份与簿记基类。
@@ -55,7 +56,7 @@ protected:
     {
         bbt::co::RequireCoroutineContext();
     }
-    virtual ~ObjectBase() noexcept = default;
+    bbt_co_domain_only virtual ~ObjectBase() noexcept = default;
 
     /**
      * 派生类公共 Handle()/Info() 的身份源（非拥有句柄）。
@@ -75,14 +76,17 @@ protected:
      * Registry 在安装时回填非拥有身份（weak reg + id + generation）。
      */
     void _Bind(ObjectHandle handle) { m_handle = std::move(handle); }
+    void _BindApp(std::weak_ptr<CoApp> app) noexcept { m_app = std::move(app); }
+    std::shared_ptr<CoApp> _LockApp() const noexcept { return m_app.lock(); }
 
     static result<void> _CheckGetComponentContext();
-    result<ComponentBindingSnapshot> _GetComponentLookup(
+    result<detail::ComponentBindingSnapshot> _GetComponentLookup(
         const std::type_info& type, std::string_view name) const;
 
 private:
     bbt::co::CoObjectInfo m_object_info;
     ObjectHandle m_handle;
+    std::weak_ptr<CoApp> m_app;
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
     [[maybe_unused]] std::uint8_t m_diag_flag : 1;
 #endif
@@ -91,5 +95,4 @@ private:
     friend class detail::Registry;
 };
 
-}
 }

@@ -54,7 +54,14 @@ struct CallTarget {
     }
 };
 
-struct CallOptions {
+namespace detail {
+struct OrderedSessionState;
+}
+
+/**
+ * @brief 单次协程调用的选项；若包含票据，副本仍只能留在受管协程域。
+ */
+struct CallOptions : public bbt::co::CoRuntimeOnly {
     std::optional<bbt::co::Deadline> deadline;
     std::optional<OrderedStamp> ordered;
     CallTarget target = CallTarget::Route();
@@ -67,13 +74,13 @@ struct CallOptions {
  */
 struct OrderedStamp::State : public bbt::co::CoRuntimeOnly {
     State(std::uint64_t sequence, std::string request_id,
-          std::weak_ptr<OrderedSession> issuer)
+          std::weak_ptr<detail::OrderedSessionState> issuer)
         : ticket(sequence, std::move(request_id)), session(std::move(issuer)) {}
 
     OrderedTicket ticket;
 
     /* 核对签发关系，同时允许会话析构释放 grant 占位。 */
-    const std::weak_ptr<OrderedSession> session;
+    const std::weak_ptr<detail::OrderedSessionState> session;
 };
 
 inline OrderedStamp::OrderedStamp(std::shared_ptr<State> state) noexcept

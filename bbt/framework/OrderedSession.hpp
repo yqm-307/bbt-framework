@@ -15,7 +15,7 @@
 
 namespace bbt::framework {
 
-class OrderedSession : public bbt::co::CoRuntimeOnly, public std::enable_shared_from_this<OrderedSession> {
+class OrderedSession : public bbt::co::CoRuntimeOnly {
 public:
     using SPtr = std::shared_ptr<OrderedSession>;
 
@@ -24,9 +24,9 @@ public:
     OrderedSession& operator=(const OrderedSession&) = delete;
 
     /**
-     * 打开授权流的发送实例：同一完整 grant 已有存活会话时返回该共享
-     * 会话；流标识相同但 grant 冲突 → err(RemoteError, domain_code=
-     * StreamRejected)。域外调用返回 InvalidContext。
+     * 打开授权流的发送实例：同一完整 grant 已有存活会话时共享同一底层
+     * 序号与水位状态；流标识相同但 grant 冲突 → err(RemoteError,
+     * domain_code=StreamRejected)。域外调用返回 InvalidContext。
      */
     static result<SPtr> Open(const OrderedGrant& grant);
 
@@ -51,25 +51,21 @@ public:
      */
     bool IsTicketSent(const OrderedStamp& stamp) const;
 
-    const OrderedGrant& grant() const noexcept { return grant_; }
+    const OrderedGrant& grant() const noexcept;
 
 private:
-    friend result<SPtr> OpenOrderedSessionForTest(const OrderedGrant& grant,
-                                                  std::uint64_t first_sequence);
+    friend struct OrderedSessionTestAccess;
+    friend class ServiceCaller;
 
-    OrderedSession(OrderedGrant grant, std::uint64_t first_sequence);
+    explicit OrderedSession(std::shared_ptr<detail::OrderedSessionState> state) noexcept;
 
+    static SPtr LockFromStamp(const OrderedStamp& stamp);
     static result<SPtr> OpenImpl(const OrderedGrant& grant,
                                  std::uint64_t first_sequence);
 
     std::string MakeRequestId(std::uint64_t sequence) const;
 
-    struct State;
-    const OrderedGrant grant_;
-
-    /* 进程内会话实例序号，用于构造 request_id。 */
-    const std::uint64_t instance_id_;
-    std::unique_ptr<State> state_;
+    std::shared_ptr<detail::OrderedSessionState> state_;
 };
 
 }

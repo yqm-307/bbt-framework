@@ -95,7 +95,7 @@ RpcMethod::Invoker MakeCoRpcInvoker(MemberPtr handler) {
 }
 
 template <auto Ptr>
-RpcMethod::Invoker MakeComponentCoRpcInvoker(std::string role) {
+bbt_co_domain_only RpcMethod::Invoker MakeComponentCoRpcInvoker(std::string role) {
     using Comp = typename rpc_traits<decltype(Ptr)>::service_type;
     static_assert(std::is_base_of_v<CoComponent, Comp>, "RoleMethod: handler must belong to a CoComponent");
     return [role = std::move(role)](CoServiceBase& service, const std::vector<std::uint8_t>& payload)
@@ -120,7 +120,7 @@ RpcMethod::Invoker MakeComponentCoRpcInvoker(std::string role) {
 }
 
 template <auto Ptr, class Req = void, class Resp = void>
-RpcMethod MakeRoleMethod(std::string_view role, std::string name) {
+bbt_co_domain_only RpcMethod MakeRoleMethod(std::string_view role, std::string name) {
     using Comp = typename rpc_traits<decltype(Ptr)>::service_type;
     std::string_view request_schema = kCoRpcPositionalSchema;
     std::string_view response_schema = kCoRpcPositionalSchema;
@@ -152,19 +152,19 @@ RpcMethod::KeyExtractor MakePositionalKeyExtractor() {
  */
 
 template <class MemberPtr>
-RpcMethod MakeRpcMethod(const char* name, MemberPtr handler,
-                        std::string_view request_schema, std::string_view response_schema,
-                        RpcMethod::KeyExtractor extract_key = {}) {
+bbt_co_domain_only RpcMethod MakeRpcMethod(const char* name, MemberPtr handler,
+                                           std::string_view request_schema, std::string_view response_schema,
+                                           RpcMethod::KeyExtractor extract_key = {}) {
     return {name, std::string(request_schema), std::string(response_schema), MakeCoRpcInvoker(handler), std::move(extract_key), {}, nullptr};
 }
 
 template <auto Ptr>
-RpcMethod BuildMethod(const MethodDecl<Ptr>& decl) {
+bbt_co_domain_only RpcMethod BuildMethod(const MethodDecl<Ptr>& decl) {
     return MakeRpcMethod(decl.name, Ptr, kCoRpcPositionalSchema, kCoRpcPositionalSchema);
 }
 
 template <auto Ptr, class Key, std::size_t Index>
-RpcMethod BuildMethod(const PositionalActorMethodDecl<Ptr, Key, Index>& decl) {
+bbt_co_domain_only RpcMethod BuildMethod(const PositionalActorMethodDecl<Ptr, Key, Index>& decl) {
     return MakeRpcMethod(decl.name, Ptr, kCoRpcPositionalSchema, kCoRpcPositionalSchema,
                          MakePositionalKeyExtractor<Key, Index>());
 }
@@ -176,14 +176,14 @@ RpcMethod BuildMethod(const PositionalActorMethodDecl<Ptr, Key, Index>& decl) {
  * protobuf 头。
  */
 template <auto Ptr, class Req, class Resp>
-RpcMethod BuildMethod(const ProtoMethodDecl<Ptr, Req, Resp>& decl) {
+bbt_co_domain_only RpcMethod BuildMethod(const ProtoMethodDecl<Ptr, Req, Resp>& decl) {
     const auto& request_schema = Req::descriptor()->full_name();
     const auto& response_schema = Resp::descriptor()->full_name();
     return MakeRpcMethod(decl.name, Ptr, request_schema, response_schema);
 }
 
 template <auto Ptr, class Req, class Resp>
-RpcMethod BuildMethod(const RoleMethodDecl<Ptr, Req, Resp>& decl) {
+bbt_co_domain_only RpcMethod BuildMethod(const RoleMethodDecl<Ptr, Req, Resp>& decl) {
     return MakeRoleMethod<Ptr, Req, Resp>(decl.role ? decl.role : "", decl.name ? decl.name : "");
 }
 
@@ -193,7 +193,7 @@ RpcMethod BuildMethod(const RoleMethodDecl<Ptr, Req, Resp>& decl) {
  * 声明清单 → 方法表；重名/空名在构建期抛 std::invalid_argument。
  */
 template <class... D>
-RpcMethodTable BuildMethodTable(const detail::MethodList<D...>& list) {
+bbt_co_domain_only RpcMethodTable BuildMethodTable(const detail::MethodList<D...>& list) {
     RpcMethodTable table;
     std::apply(
         [&](const auto&... d) {
@@ -204,7 +204,7 @@ RpcMethodTable BuildMethodTable(const detail::MethodList<D...>& list) {
 }
 
 template <class T>
-RpcMethodTable BuildMethodTable() {
+bbt_co_domain_only RpcMethodTable BuildMethodTable() {
     if constexpr (has_rpc_methods_v<T>)
         return BuildMethodTable(T::kRpcMethods);
     else

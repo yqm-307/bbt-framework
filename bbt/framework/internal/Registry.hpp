@@ -34,6 +34,7 @@
 #include <utility>
 #include <vector>
 
+#include <bbt/coroutine/object/CoRuntimeOnly.hpp>
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
@@ -62,9 +63,11 @@ namespace detail {
 
 using ConfigParser = std::function<result<std::any>(std::string_view)>;
 
-struct RegisteredType {
+struct RegisteredType : public bbt::co::CoRuntimeOnly {
+    RegisteredType() = default;
+
     TypeInfo info;
-    const std::type_info* cpp_type;
+    const std::type_info* cpp_type = nullptr;
     ConfigParser parse;
     result<CoComponent*> (*make_component)(ConstructKey, const ConfigParser&, std::any) = nullptr;
     void (*delete_component)(CoComponent*) = nullptr;
@@ -140,7 +143,7 @@ public:
      */
     std::shared_ptr<void> object;
     const std::type_info* object_type = nullptr;
-    std::shared_ptr<const RegisteredType> registered_type;
+    std::shared_ptr<const TypeInfo> type_info;
     bool cascade_lifecycle = false;
 
     /**
@@ -322,12 +325,10 @@ public:
         ObjectKind kind, std::string type_name, std::string name,
         ComponentScope scope, ObjectId owner_id,
         const std::type_info& object_type, const std::shared_ptr<void>& object,
-        bool cascade_lifecycle = false);
+        bool cascade_lifecycle = false,
+        std::shared_ptr<const TypeInfo> type_info = {});
 
-    result<TypeId> RegisterType(RegisteredType type);
-    result<std::shared_ptr<const RegisteredType>> GetType(std::string_view key) const;
-    result<std::shared_ptr<const RegisteredType>> GetType(TypeId id) const;
-    std::shared_ptr<const RegisteredType> FindCppTypeLocked(const std::type_info& type) const;
+    static std::uint64_t NextTypeId() noexcept;
 
     RegistryEntry* FindEntryLocked(std::string_view id);
     const RegistryEntry* FindEntryLocked(std::string_view id) const;
@@ -370,9 +371,9 @@ public:
     /**
      * ---- 观察 ----
      */
-    result<ObserverToken> Observe(const ObjectHandle& observer,
-                                  const ObjectHandle& target,
-                                  ObjectObserver callback);
+    bbt_co_domain_only result<ObserverToken> Observe(const ObjectHandle& observer,
+                                                     const ObjectHandle& target,
+                                                     ObjectObserver callback);
 
     /**
      * 逻辑撤销：标记 inactive；没有在途回调时立即退役，否则由最后一个租约退役。
@@ -415,8 +416,9 @@ public:
         bool pending_drain = false);
     const DependencySpec* FindDependencyLocked(const RegistryEntry& subject, std::string_view role) const;
     result<void> ValidateActivationLocked(const RegistryEntry& subject);
-    ComponentBindingSnapshot SnapshotBindingLocked(const RegistryEntry& target,
-                                                   std::uint64_t generation);
+    bbt_co_domain_only ComponentBindingSnapshot SnapshotBindingLocked(const RegistryEntry& target,
+                                                                      std::uint64_t generation);
+    bbt_co_domain_only result<std::pair<std::shared_ptr<void>, CoComponent*>> AcquireBindingBorrowLocked(RegistryEntry& entry, Binding& binding);
     result<std::uint64_t> BindLocked(RegistryEntry& target,
                                      const RegistryEntry& subject,
                                      std::string_view slot, RegistryEntry* previous,
@@ -494,9 +496,6 @@ public:
      */
     static std::shared_ptr<Registry> FromObjectHandle(const ObjectHandle& handle) noexcept;
 
-    void SetNetworkOwner(const std::shared_ptr<CoApp>& app) { m_network_owner = app; }
-    bbt_co_async result<std::shared_ptr<bbt::infra::net::ISource>> BorrowNetworkSource(const ObjectHandle& subject);
-
     /**
      * 入站业务执行 RAII：构造时在当前协程登记，析构时注销并释放 Registry
      * 强引用。registry 为空或当前不在协程上下文时登记为空操作。
@@ -553,6 +552,9 @@ public:
      */
     result<ObjectRuntimeSnapshot> InspectObjectLocked(const ObjectId& id) const;
     void InspectAppLocked(AppSnapshot& snapshot) const;
+    void RecordBorrowRejectedLocked() noexcept {
+        ++m_cumulative_stats.borrows_rejected_total;
+    }
 
     /**
      * ---- 子类使用的工具 ----
@@ -591,9 +593,6 @@ private:
     ObjectRuntimeSnapshot _MakeRuntimeSnapshotLocked(const RegistryEntry& entry, RuntimeActivity activity) const;
     static void _AppendCleanup(const RegistryEntry& entry, const RuntimeActivity& activity, std::vector<CleanupInfo>& out);
     RegistryStats _StatsLocked() const noexcept;
-
-    /* 创建 App 时安装一次；迟到的 hook 不得反向保活 App。 */
-    std::weak_ptr<CoApp> m_network_owner;
 
     class WaitList {
     public:
@@ -646,7 +645,6 @@ private:
     std::unordered_map<std::uint64_t, std::size_t> m_inbound_coroutines;
 
     std::deque<RegistryEntry> m_entries;
-    std::vector<std::shared_ptr<const RegisteredType>> m_types;
     /**
      * id → deque 下标
      */
@@ -662,11 +660,6 @@ private:
     RegistryStats m_cumulative_stats;
 
     friend struct BindingLease;
-    result<std::pair<std::shared_ptr<void>, CoComponent*>> AcquireBindingBorrowLocked(RegistryEntry& entry, Binding& binding);
-    friend result<std::pair<std::shared_ptr<void>, CoComponent*>> BorrowBoundComponent(
-        const ObjectHandle&, const std::type_info&, std::string_view);
-    friend result<std::pair<std::shared_ptr<void>, CoComponent*>> BorrowImpl(
-        const ObjectHandle&, std::uint64_t);
 };
 
 /**

@@ -319,6 +319,7 @@ class ObserverToken;
 
 template <class C> class ComponentBorrow;
 template <class C> class ComponentHandle;
+class ObjectBase;
 
 namespace detail {
 class Registry;
@@ -351,13 +352,13 @@ private:
  * @param binding_generation 发放 handle 时记录的绑定代。
  * @return 成功返回 (binding lease, 对象地址)；lease 归还计数由 BindingLease 析构驱动。
  */
-result<std::pair<std::shared_ptr<void>, CoComponent*>> BorrowImpl(
+bbt_co_domain_only result<std::pair<std::shared_ptr<void>, CoComponent*>> BorrowImpl(
     const ObjectHandle& object, std::uint64_t binding_generation);
 
 /**
  * 查找角色与取得当前绑定代的借用在同一临界区内完成。
  */
-result<std::pair<std::shared_ptr<void>, CoComponent*>> BorrowBoundComponent(
+bbt_co_domain_only result<std::pair<std::shared_ptr<void>, CoComponent*>> BorrowBoundComponent(
     const ObjectHandle& subject, const std::type_info& type, std::string_view role);
 
 /**
@@ -372,7 +373,6 @@ result<std::pair<std::shared_ptr<void>, CoComponent*>> BorrowBoundComponent(
 template <class C>
 result<ComponentBorrow<C>> MakeComponentBorrow(std::shared_ptr<void> lease,
                                                C* obj);
-class ObjectBase;
 struct ComponentBindingSnapshot;
 /**
  * @brief 构造携带绑定代的类型化组件句柄（Registry/CoApp 专用）。
@@ -533,15 +533,17 @@ private:
     ObjectKind m_kind = ObjectKind::App;
 
     friend class detail::Registry;
-    friend class detail::ObjectBase;
+    friend class ObjectBase;
     friend class CoApp;
     friend bool detail::IsComponentBound(const ObjectHandle&, std::uint64_t) noexcept;
-    friend result<std::pair<std::shared_ptr<void>, CoComponent*>>
-    detail::BorrowImpl(const ObjectHandle&, std::uint64_t);
 };
 
 namespace detail {
-struct ComponentBindingSnapshot {
+struct ComponentBindingSnapshot : public bbt::co::CoRuntimeOnly {
+    ComponentBindingSnapshot() = default;
+    ComponentBindingSnapshot(ObjectHandle obj, std::weak_ptr<CoComponent> inst, std::uint64_t gen)
+        : object(std::move(obj)), instance(std::move(inst)), binding_generation(gen) {}
+
     ObjectHandle object;
     std::weak_ptr<CoComponent> instance;
     std::uint64_t binding_generation = 0;

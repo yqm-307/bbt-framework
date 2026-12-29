@@ -4,6 +4,7 @@
 
 #include <mutex>
 
+#include <bbt/framework/CoApp.hpp>
 #include <bbt/framework/Component.hpp>
 #include <bbt/framework/CoService.hpp>
 #include <bbt/framework/internal/Registry.hpp>
@@ -11,7 +12,7 @@
 
 namespace bbt::framework {
 
-ObjectInfo detail::ObjectBase::_ObjectInfo() const {
+ObjectInfo ObjectBase::_ObjectInfo() const {
     auto r = m_handle.Info();
     if (r)
         return r.value();
@@ -25,7 +26,7 @@ ObjectInfo detail::ObjectBase::_ObjectInfo() const {
     return info;
 }
 
-result<void> detail::ObjectBase::_CheckGetComponentContext() {
+result<void> ObjectBase::_CheckGetComponentContext() {
     if (!bbt::co::IsInCoroutineContext())
         return result<void>::err(MakeError(
             ErrorCode::InvalidContext, "GetComponent requires coroutine context"));
@@ -33,16 +34,16 @@ result<void> detail::ObjectBase::_CheckGetComponentContext() {
 }
 
 result<detail::ComponentBindingSnapshot>
-detail::ObjectBase::_GetComponentLookup(const std::type_info& type,
-                                        std::string_view name) const {
+ObjectBase::_GetComponentLookup(const std::type_info& type,
+                                std::string_view name) const {
     if (auto registry = m_handle.m_reg.lock()) {
         std::lock_guard<std::mutex> lk(registry->Mutex());
         auto [component, binding] = registry->FindBindingLocked(m_handle.Id(), &type, name);
         if (component)
-            return result<ComponentBindingSnapshot>::ok(
+            return result<detail::ComponentBindingSnapshot>::ok(
                 registry->SnapshotBindingLocked(*component, binding->generation));
     }
-    return result<ComponentBindingSnapshot>::err(MakeError(
+    return result<detail::ComponentBindingSnapshot>::err(MakeError(
         ErrorCode::NotFound,
         "GetComponent: component '" + std::string(name) + "' is not bound"));
 }
@@ -55,10 +56,10 @@ bbt_co_async result<std::shared_ptr<bbt::infra::net::ISource>> CoComponent::Borr
     using Source = result<std::shared_ptr<bbt::infra::net::ISource>>;
     if (!bbt::co::IsInCoroutineContext())
         return Source::err(MakeError(ErrorCode::InvalidContext, "network source requires a coroutine"));
-    auto registry = detail::Registry::FromObjectHandle(_ObjectHandle());
-    if (!registry)
-        return Source::err(MakeError(ErrorCode::Closed, "component is not installed"));
-    return bbt_co_await registry->BorrowNetworkSource(_ObjectHandle());
+    auto app = _LockApp();
+    if (!app)
+        return Source::err(MakeError(ErrorCode::Closed, "network owner is closed"));
+    return bbt_co_await app->_BorrowNetworkSourceForComponent(_ObjectHandle());
 }
 
 ObjectInfo CoServiceBase::Info() const {
