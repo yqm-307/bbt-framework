@@ -147,8 +147,12 @@ class FocusedMapTests(unittest.TestCase):
             ("bbt/framework/host/CoApp.cc",
              "bbt/framework/actor/ActorMailbox.cc"):
                 "^framework\\.actor_mailbox$|^framework\\.close_gate$|"
-                "^framework\\.coapp_lifecycle$|^framework\\.core_assembly$|^framework\\.egress_request_phase$|"
-                "^framework\\.host_runtime$|^framework\\.inbound_http$|^framework\\.managed_tasks$|^framework\\.ordered_egress$|"
+                "^framework\\.coapp_lifecycle$|^framework\\.core_assembly$|"
+                "^framework\\.domain_and_observability$|^framework\\.domain_competition_multiple$|"
+                "^framework\\.domain_competition_single$|^framework\\.domain_drain_stop$|^framework\\.domain_drain_uninstall$|"
+                "^framework\\.egress_request_phase$|^framework\\.host_runtime$|^framework\\.inbound_http$|^framework\\.managed_tasks$|"
+                "^framework\\.observability_blockers$|^framework\\.observability_redaction$|^framework\\.observability_slow_observer$|"
+                "^framework\\.ordered_egress$|"
                 "^framework\\.ordered_ingress$|^framework\\.ordered_ingress_rpc$|"
                 "^framework\\.request_context$|^framework\\.resource_lifecycle$|"
                 "^framework\\.rpc_codec$|^framework\\.rpc_matrix$|"
@@ -183,7 +187,11 @@ class FocusedMapTests(unittest.TestCase):
                 self.assertLessEqual(old_names, new_names,
                                      f"{new_path} 选集不应少于 {old_path}")
                 # 只允许并表后的测试和 CoApp 直接耦合的装配、任务契约。
-                extra = {"framework.core_assembly", "framework.managed_tasks"} if new_path.endswith("/CoApp.cc") else set()
+                extra = set()
+                if new_path.endswith("/CoApp.cc"):
+                    extra = {"framework.core_assembly", "framework.managed_tasks", *changed_files.DOMAIN_OBSERVABILITY_TESTS}
+                elif new_path.endswith("/Registry.hpp"):
+                    extra = set(changed_files.DOMAIN_OBSERVABILITY_TESTS)
                 self.assertLessEqual(
                     new_names - old_names,
                     {"framework.coapp_lifecycle", "framework.resource_lifecycle",
@@ -216,6 +224,20 @@ class FocusedMapTests(unittest.TestCase):
         ):
             with self.subTest(path=path):
                 self.assertLessEqual(names, changed_files.focused_names([path]))
+
+    def test_domain_and_observability_sources_select_all_processes(self):
+        expected = {
+            "framework.domain_and_observability", "framework.domain_drain_stop",
+            "framework.domain_drain_uninstall", "framework.domain_competition_single",
+            "framework.domain_competition_multiple", "framework.observability_blockers",
+            "framework.observability_redaction", "framework.observability_slow_observer",
+        }
+        for path in ("tests/Test_framework_domain_and_observability.cc", "tests/CMakeLists.txt",
+                     "bbt/framework/Stats.hpp", "bbt/framework/internal/Registry.hpp",
+                     "bbt/framework/host/CoApp.cc", "bbt/framework/host/Registry.cc",
+                     "bbt/framework/host/InboundDispatcher.cc", "bbt/framework/host/ObjectTasks.cc"):
+            with self.subTest(path=path):
+                self.assertLessEqual(expected, changed_files.focused_names([path]))
 
     def test_unmatched_paths_yield_empty_string(self):
         for paths in (["docs/guides/ci.md"], ["README.md"],

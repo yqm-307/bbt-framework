@@ -88,12 +88,13 @@ target_link_libraries(Test_framework_public_surface_clean PRIVATE bbt::framework
 target_compile_options(Test_framework_public_surface_clean PRIVATE -Wall -Wextra)
 
 # 检查源文件中的直接 include，不把上游头的传递依赖判成框架公开面。
-file(GLOB _framework_public_headers CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/bbt/framework/*.hpp")
+file(GLOB _framework_public_headers CONFIGURE_DEPENDS
+    "${PROJECT_SOURCE_DIR}/bbt/framework/*.hpp" "${PROJECT_SOURCE_DIR}/bbt/framework/ext/*.hpp")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_framework_public_headers})
 set(_framework_native_wait_headers "")
 foreach(_header IN LISTS _framework_public_headers)
     file(STRINGS "${_header}" _native_wait_includes
-        REGEX "^[ \t]*#[ \t]*include[ \t]*<[ \t]*(mutex|shared_mutex|condition_variable|thread|future)[ \t]*>")
+        REGEX "^[ \t]*#[ \t]*include[ \t]*[<\"][ \t]*(mutex|shared_mutex|condition_variable|thread|future)[ \t]*[>\"]")
     if(_native_wait_includes)
         get_filename_component(_header_name "${_header}" NAME)
         string(APPEND _framework_native_wait_headers " ${_header_name}")
@@ -105,6 +106,22 @@ target_compile_definitions(Test_framework_public_surface_clean PRIVATE
 add_test(NAME framework.public_surface_clean COMMAND Test_framework_public_surface_clean)
 set_tests_properties(framework.public_surface_clean PROPERTIES
     TIMEOUT 30 LABELS "smoke;unit")
+
+add_executable(Test_framework_domain_and_observability Test_framework_domain_and_observability.cc)
+target_link_libraries(Test_framework_domain_and_observability PRIVATE bbt::framework)
+target_compile_options(Test_framework_domain_and_observability PRIVATE -Wall -Wextra)
+add_test(NAME framework.domain_and_observability COMMAND Test_framework_domain_and_observability domain 1)
+add_test(NAME framework.domain_drain_stop COMMAND Test_framework_domain_and_observability stop 1)
+add_test(NAME framework.domain_drain_uninstall COMMAND Test_framework_domain_and_observability uninstall 1)
+add_test(NAME framework.domain_competition_single COMMAND Test_framework_domain_and_observability competition 1)
+add_test(NAME framework.domain_competition_multiple COMMAND Test_framework_domain_and_observability competition 4)
+add_test(NAME framework.observability_blockers COMMAND Test_framework_domain_and_observability blockers 1)
+add_test(NAME framework.observability_redaction COMMAND Test_framework_domain_and_observability redaction 1)
+add_test(NAME framework.observability_slow_observer COMMAND Test_framework_domain_and_observability slow-observer 1)
+set_tests_properties(framework.domain_and_observability framework.domain_drain_stop framework.domain_drain_uninstall
+    framework.domain_competition_single framework.domain_competition_multiple
+    framework.observability_blockers framework.observability_redaction framework.observability_slow_observer
+    PROPERTIES TIMEOUT 15 LABELS "unit")
 
 # deadline 继承与受管请求上下文（RequestContext/RequestScope/
 # ResolveCallDeadline）；真实协程调度器 + 注入点断言。

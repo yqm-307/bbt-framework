@@ -109,10 +109,10 @@ result<void> Registry::SpawnTask(const ObjectHandle& handle, std::string_view na
                     lease->coroutine_id = bbt::co::GetLocalCoroutineId();
                 }
                 lease->task(ObjectStopToken(lease->signal));
-            } catch (const std::exception& ex) {
-                lease->reg->RecordTaskFailure(*lease, ex.what());
+            } catch (const std::exception&) {
+                lease->reg->RecordTaskFailure(*lease, "task threw exception");
             } catch (...) {
-                lease->reg->RecordTaskFailure(*lease, "non-standard exception");
+                lease->reg->RecordTaskFailure(*lease, "task threw non-standard exception");
             }
         };
         return result<void>::ok();

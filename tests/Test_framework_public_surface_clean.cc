@@ -23,7 +23,9 @@
 #include <cctype>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
+#include <regex>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -34,6 +36,7 @@
 #include <bbt/framework/Framework.hpp>
 #include <bbt/framework/HostRuntime.hpp>
 #include <bbt/framework/internal/AppRuntimeState.hpp>
+#include <bbt/framework/internal/InboundDispatcher.hpp>
 #include <bbt/framework/internal/RpcBridge.hpp>
 #include <bbt/infra/rpc/Request.hpp>
 #include <bbt/infra/rpc/Response.hpp>
@@ -75,12 +78,28 @@ CHECK_REMOVED_MEMBER(fw::CoApp, EntityUninstall, &T::template REMOVED_NAME(CoUni
 CHECK_REMOVED_MEMBER(fw::AppObjectAddress, EntityAddress, T::Actor(std::string{}, std::string{}));
 CHECK_REMOVED_MEMBER(fw::AppObjectAddress, EntityAddressWithApp, T::Actor(std::string{}, std::string{}, std::string{}));
 CHECK_REMOVED_MEMBER(fw::CoApp, LegacyRegistry, std::declval<const T&>().RegistryForTest());
+CHECK_REMOVED_MEMBER(fw::CoApp, MutableLegacyRegistry, std::declval<T&>().RegistryForTest());
 CHECK_REMOVED_MEMBER(fw::OrderedSession, LegacyOpen, T::OpenForTest(std::declval<const fw::OrderedGrant&>(), std::uint64_t{}));
+CHECK_REMOVED_MEMBER(fw::InboundDispatcher, LegacyServiceEntry, typename T::ServiceEntry{});
+CHECK_REMOVED_MEMBER(fw::InboundDispatcher, LegacyDispatch, T(std::declval<std::map<std::string, typename T::ServiceEntry>>()));
 #undef CHECK_REMOVED_MEMBER
 #undef REMOVED_NAME
 
 static_assert(std::string_view(BBT_FRAMEWORK_NATIVE_WAIT_HEADERS).empty(),
               "public headers directly including native wait primitives:" BBT_FRAMEWORK_NATIVE_WAIT_HEADERS);
+
+template <class... T>
+constexpr bool AllCoOnly = ((!bbt::co::IsCrossDomainSafe_v<T>) && ...);
+
+static_assert(AllCoOnly<fw::ComponentHandle<fw::CoComponent>, fw::ComponentBorrow<fw::CoComponent>,
+                        fw::ObserverToken, fw::OrderedSession, fw::OrderedTicket, fw::OrderedStamp,
+                        fw::ServiceCaller, fw::CallOptions>);
+static_assert(bbt::co::IsCrossDomainSafe_v<fw::ObjectHandle, fw::ObjectInfo, fw::TypeId, fw::TypeInfo,
+                                           fw::PublishedMethodInfo, fw::CleanupInfo, fw::LifecycleFailure,
+                                           fw::RegistryStats, fw::DispatcherStats, fw::RequestScopeStats,
+                                           fw::DynamicRouteSnapshot, fw::OrderedGrant, fw::BindingSnapshot,
+                                           fw::ObjectRuntimeSnapshot, fw::AppSnapshot, fw::CallTarget>);
+static_assert(std::is_constructible_v<fw::InboundDispatcher, std::map<std::string, fw::InboundDispatcher::ServiceBinding>>);
 
 template <class T, class = void> struct HasSetLimits4 : std::false_type {};
 template <class T>
@@ -219,6 +238,21 @@ std::string ReadAll(const fs::path& p) {
 }
 
 BOOST_AUTO_TEST_SUITE(framework_public_surface_clean)
+
+BOOST_AUTO_TEST_CASE(public_headers_do_not_name_native_sync_types) {
+    const auto root = fs::path(kSourceRoot) / "bbt/framework";
+    const std::regex native(R"(\bstd\s*::\s*(mutex|shared_mutex|condition_variable|thread|future)\b)");
+    std::size_t scanned = 0;
+    for (const auto& dir : {root, root / "ext"}) {
+        for (const auto& file : fs::directory_iterator(dir)) {
+            if (!file.is_regular_file() || file.path().extension() != ".hpp")
+                continue;
+            ++scanned;
+            BOOST_CHECK_MESSAGE(!std::regex_search(ReadAll(file.path()), native), file.path());
+        }
+    }
+    BOOST_REQUIRE_GT(scanned, 0u);
+}
 
 /**
  * 正向对照：唯一 bbt::framework 公开面可编译、可用（本 TU 已 include

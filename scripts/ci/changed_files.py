@@ -104,12 +104,31 @@ def classify_status(status: str, changed_files) -> str:
 # 根兜底段取旧 src 兜底（rpc_*）与旧 include 段（coapp_lifecycle、
 # resource_lifecycle）的并集；旧 framework/ 前缀保留，供迁移前的存量分支
 # 仍选到同一测试集。
+DOMAIN_OBSERVABILITY_TESTS = (
+    "framework.domain_and_observability",
+    "framework.domain_drain_stop",
+    "framework.domain_drain_uninstall",
+    "framework.domain_competition_single",
+    "framework.domain_competition_multiple",
+    "framework.observability_blockers",
+    "framework.observability_redaction",
+    "framework.observability_slow_observer",
+)
+
 FOCUSED_MAP = (
     ("bbt/framework/ext/", ("framework.diag_correlator",)),
     ("bbt/framework/diagnostic/", ("framework.diagnostics", "framework.diag_correlator")),
     ("tests/Test_framework_diag_correlator.cc", ("framework.diag_correlator",)),
     ("tests/Test_framework_diagnostics.cc", ("framework.diagnostics",)),
     ("tests/Test_framework_core_assembly.cc", ("framework.core_assembly",)),
+    ("tests/Test_framework_domain_and_observability.cc", DOMAIN_OBSERVABILITY_TESTS),
+    ("bbt/framework/Stats.hpp", DOMAIN_OBSERVABILITY_TESTS),
+    ("bbt/framework/internal/Registry.hpp", DOMAIN_OBSERVABILITY_TESTS),
+    ("bbt/framework/host/Registry.cc", DOMAIN_OBSERVABILITY_TESTS),
+    ("bbt/framework/host/CoApp.cc", DOMAIN_OBSERVABILITY_TESTS),
+    ("bbt/framework/host/InboundDispatcher.cc", DOMAIN_OBSERVABILITY_TESTS),
+    ("bbt/framework/host/ObjectTasks.cc", DOMAIN_OBSERVABILITY_TESTS),
+    ("tests/CMakeLists.txt", DOMAIN_OBSERVABILITY_TESTS),
     ("tests/Test_framework_coapp_lifecycle.cc", ("framework.coapp_lifecycle",)),
     ("tests/Test_framework_managed_tasks.cc", ("framework.managed_tasks",)),
     ("tests/Test_framework_component_resource.cc", ("framework.component_resource",)),

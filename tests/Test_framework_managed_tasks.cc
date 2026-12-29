@@ -83,12 +83,15 @@ fw::ObjectState StateOf(const fw::ObjectHandle& object) {
 }
 
 template <class Owner>
-bbt_co_async void CheckTaskException(fw::CoApp& app, const fw::ObjectHandle& handle, Owner& owner, const char* message) {
-    REQUIRE_TASK(owner.SpawnTask("throwing-task", [message](fw::ObjectStopToken) { throw std::runtime_error(message); }));
+bbt_co_async void CheckTaskException(fw::CoApp& app, const fw::ObjectHandle& handle, Owner& owner,
+                                     const char* task_name, const char* secret_payload) {
+    REQUIRE_TASK(owner.SpawnTask(task_name, [secret_payload](fw::ObjectStopToken) { throw std::runtime_error(secret_payload); }));
     REQUIRE_TASK(bbt_co_await WaitUntil([&] {
         for (const auto& record : app.LifecycleFailures()) {
             if (record.object_id == handle.Id() && record.generation == handle.Generation() && record.phase == "task" &&
-                record.code == fw::ErrorCode::InternalError && record.message.find(message) != std::string::npos)
+                record.code == fw::ErrorCode::InternalError &&
+                record.message.find(task_name) != std::string::npos &&
+                record.message.find(secret_payload) == std::string::npos)
                 return true;
         }
         return false;
@@ -115,8 +118,8 @@ bbt_co_async void VerifyManagedTasks() {
     auto worker_destroyed = autonomous->destroyed;
     auto dep_destroyed = GetOwner<AutonomousComponent>(*app, dependency.value())->destroyed;
 
-    bbt_co_await CheckTaskException(*app, service.value(), *local, "local task failure");
-    bbt_co_await CheckTaskException(*app, worker.value(), *autonomous, "autonomous task failure");
+    bbt_co_await CheckTaskException(*app, service.value(), *local, "throwing-local-task", "local task failure");
+    bbt_co_await CheckTaskException(*app, worker.value(), *autonomous, "throwing-autonomous-task", "autonomous task failure");
     auto local_gate = std::make_shared<TaskGate>();
     auto worker_gate = std::make_shared<TaskGate>();
     REQUIRE_TASK(local->SpawnTask("hold-local", [local_gate](fw::ObjectStopToken token) { bbt_co_await local_gate->Hold(token); }));
