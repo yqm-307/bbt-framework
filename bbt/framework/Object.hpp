@@ -473,9 +473,8 @@ struct ObjectStateEvent {
      * 事件时间。
      */
     std::chrono::system_clock::time_point observed_at;
-    /**
-     * 失败事件的错误摘要。
-     */
+
+    /* 错误码和相位，不包含自由文本。 */
     std::optional<ObjectError> error;
 };
 
@@ -1006,16 +1005,14 @@ struct CleanupInfo {
      * 收口相位。
      */
     std::string phase;
-    /**
-     * 未归还的 borrow 数。
-     */
+
+    /* 作为借用目标或发起方尚未归还的借用数，含退役绑定。 */
     std::size_t pending_borrows = 0;
 
     /* 尚未退出的受管任务数。 */
     std::size_t pending_tasks = 0;
-    /**
-     * 未派发回调数。
-     */
+
+    /* 尚未收口的 hook、绑定通知、入站执行和观察回调（含闭包析构）。 */
     std::size_t pending_callbacks = 0;
     /**
      * 稳定错误码。

@@ -17,6 +17,16 @@
 namespace bbt::framework {
 namespace detail {
 
+namespace {
+
+std::optional<ObjectError> CopyErrorMetadata(const std::optional<ObjectError>& error) {
+    if (!error)
+        return std::nullopt;
+    return ObjectError{error->code, error->phase, {}};
+}
+
+}
+
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
 namespace {
 
@@ -376,21 +386,21 @@ Registry::SetStateLocked(RegistryEntry& e, ObjectState s,
     }
 #endif
 
-    ObjectStateEvent ev;
-    ev.id = e.id;
-    ev.generation = e.generation;
-    ev.state = s;
-    ev.revision = e.revision;
-    ev.observed_at = std::chrono::system_clock::now();
-    ev.error = e.last_error;
-
+    std::optional<ObjectStateEvent> ev;
     ObserverEvents out;
     for (const auto& [tid, rec] : m_observers) {
         if (!rec.active)
             continue;
         if (rec.target_id != e.id || rec.target_generation != e.generation)
             continue;
-        out.emplace_back(tid, ev);
+        if (_ObserverAtCapacityLocked(rec)) {
+            ++m_cumulative_stats.observer_events_dropped_total;
+            continue;
+        }
+        if (!ev)
+            ev.emplace(ObjectStateEvent{e.id, e.generation, s, e.revision,
+                                        std::chrono::system_clock::now(), CopyErrorMetadata(e.last_error)});
+        out.emplace_back(tid, *ev);
     }
     return out;
 }
@@ -407,25 +417,34 @@ Registry::SetStateAndGetEvents(const ObjectId& id, ObjectState s,
     return SetStateLocked(*e, s, std::move(err));
 }
 
+bool Registry::_ObserverAtCapacityLocked(const ObserverRecord& observer) const noexcept {
+    return observer.in_flight.has_value() || m_observer_callbacks_inflight >= m_limits.max_observers;
+}
+
 void Registry::DispatchEvents(ObserverEvents events) {
     const auto coroutine_id = bbt::co::GetLocalCoroutineId();
     for (const auto& event : events) {
         const auto token = event.first;
         const auto& ev = event.second;
         try {
-            ObjectObserver callback;
+            const ObjectObserver* registered;
             {
                 std::lock_guard<std::mutex> lk(m_mtx);
                 auto it = m_observers.find(token);
                 if (it == m_observers.end() || !it->second.active)
                     continue;
-                callback = it->second.callback;
-                it->second.in_flight.push_back(coroutine_id);
+                if (_ObserverAtCapacityLocked(it->second)) {
+                    ++m_cumulative_stats.observer_events_dropped_total;
+                    continue;
+                }
+                it->second.in_flight = coroutine_id;
+                ++m_observer_callbacks_inflight;
+                registered = &it->second.callback;
             }
-            auto release = boost::scope::make_scope_exit([&] {
-                callback = nullptr;
-                _ReleaseObserver(token, coroutine_id);
-            });
+
+            /* 租约保住订阅记录；业务闭包的复制、调用和析构都在锁外。 */
+            auto release = boost::scope::make_scope_exit([&] { _ReleaseObserver(token); });
+            auto callback = *registered;
             callback(ev);
         } catch (...) {
             std::lock_guard<std::mutex> lk(m_mtx);
@@ -517,7 +536,7 @@ void Registry::RevokeObserver(std::uint64_t token_id) noexcept {
     if (it == m_observers.end())
         return;
     it->second.active = false;
-    if (it->second.in_flight.empty() && !it->second.retiring)
+    if (!it->second.in_flight && !it->second.retiring)
         _RetireObserverLocked(it, std::move(lk));
 }
 
@@ -535,12 +554,13 @@ void Registry::_RetireObserverLocked(ObserverMap::iterator observer, std::unique
     m_observer_waiters.NotifyAll(std::move(lock));
 }
 
-void Registry::_ReleaseObserver(std::uint64_t token_id, std::uint64_t coroutine_id) noexcept {
+void Registry::_ReleaseObserver(std::uint64_t token_id) noexcept {
     std::unique_lock<std::mutex> lk(m_mtx);
     auto it = m_observers.find(token_id);
     auto& rec = it->second;
-    rec.in_flight.erase(std::find(rec.in_flight.begin(), rec.in_flight.end(), coroutine_id));
-    if (!rec.active && rec.in_flight.empty())
+    rec.in_flight.reset();
+    --m_observer_callbacks_inflight;
+    if (!rec.active)
         _RetireObserverLocked(it, std::move(lk));
 }
 
@@ -553,8 +573,7 @@ bbt_co_async result<void> Registry::CoRevokeObserver(std::uint64_t token_id, bbt
         const auto it = m_observers.find(token_id);
         if (it == m_observers.end())
             return result<void>::ok();
-        const auto& in_flight = it->second.in_flight;
-        if (std::find(in_flight.begin(), in_flight.end(), coroutine_id) != in_flight.end())
+        if (it->second.in_flight == coroutine_id)
             return result<void>::err(MakeError(ErrorCode::InvalidContext, "observer callback cannot wait for itself"));
     }
     RevokeObserver(token_id);
@@ -581,7 +600,7 @@ void Registry::_EraseInactiveObserversOf(const ObjectId& observer_id) {
         std::unique_lock<std::mutex> lk(m_mtx);
         auto it = std::find_if(m_observers.begin(), m_observers.end(), [&](const auto& item) {
             const auto& rec = item.second;
-            return rec.observer_id == observer_id && !rec.active && rec.in_flight.empty() && !rec.retiring;
+            return rec.observer_id == observer_id && !rec.active && !rec.in_flight && !rec.retiring;
         });
         if (it == m_observers.end())
             return;
@@ -1126,32 +1145,140 @@ Registry::FinishDestroyLocked(RegistryEntry& e) {
     return {std::move(obj), std::move(events)};
 }
 
+struct Registry::RuntimeActivity {
+    std::size_t retiring_borrows{0};
+    std::size_t outgoing_borrows{0};
+    std::size_t observer_callbacks{0};
+    bool owned_components_remain{false};
+    std::vector<BindingSnapshot> bindings;
+};
+
+std::vector<Registry::RuntimeActivity> Registry::_CollectRuntimeActivityLocked(const RegistryEntry* only, bool include_bindings) const {
+    std::vector<RuntimeActivity> activity(only ? 1 : m_entries.size());
+    const auto for_id = [&](const ObjectId& id) -> RuntimeActivity* {
+        if (only)
+            return id == only->id ? &activity.front() : nullptr;
+        const auto it = m_index.find(id);
+        return it == m_index.end() ? nullptr : &activity[it->second];
+    };
+
+    for (std::size_t i = 0; i < m_entries.size(); ++i) {
+        const auto& target = m_entries[i];
+        auto* incoming = !only ? &activity[i] : (&target == only ? &activity.front() : nullptr);
+        for (const auto& binding : target.bindings) {
+            if (incoming && binding.retiring)
+                incoming->retiring_borrows += binding.borrows;
+            if (auto* subject = for_id(binding.subject_id)) {
+                subject->outgoing_borrows += binding.borrows;
+                if (include_bindings)
+                    subject->bindings.push_back({binding.slot, target.id, target.generation,
+                                                 binding.generation, binding.retiring, binding.borrows});
+            }
+        }
+        if (target.kind == ObjectKind::Component && target.scope == ComponentScope::Service && target.cascade_lifecycle) {
+            if (const auto* owner = FindEntryLocked(target.owner_id);
+                owner && (owner->uninstall_hook_done || target.state != ObjectState::Stopped)) {
+                if (auto* subject = for_id(target.owner_id))
+                    subject->owned_components_remain = true;
+            }
+        }
+    }
+    for (const auto& [_, observer] : m_observers) {
+        if (observer.in_flight || observer.retiring) {
+            const auto* owner = FindEntryLocked(observer.observer_id);
+            if (owner && owner->generation == observer.observer_generation) {
+                if (auto* subject = for_id(owner->id))
+                    ++subject->observer_callbacks;
+            }
+        }
+    }
+    return activity;
+}
+
+ObjectRuntimeSnapshot Registry::_MakeRuntimeSnapshotLocked(const RegistryEntry& e, RuntimeActivity activity) const {
+    ObjectRuntimeSnapshot snapshot;
+    snapshot.id = e.id;
+    snapshot.generation = e.generation;
+    snapshot.kind = e.kind;
+    snapshot.type_name = e.type_name;
+    snapshot.name = e.name;
+    snapshot.service_address = e.service_address;
+    snapshot.state = e.state;
+    snapshot.accepting = !e.gate_closed && e.state == ObjectState::Running;
+    snapshot.gate_closed = e.gate_closed;
+    snapshot.hook_in_flight = e.hooks_in_flight > e.exec_leases;
+    snapshot.active_borrows = e.component_borrows - activity.retiring_borrows;
+    snapshot.retiring_borrows = activity.retiring_borrows;
+    snapshot.active_tasks = e.managed_tasks_in_flight;
+    snapshot.active_exec_leases = e.exec_leases;
+    snapshot.pending_callbacks = activity.observer_callbacks;
+    snapshot.bindings = std::move(activity.bindings);
+    snapshot.last_error = CopyErrorMetadata(e.last_error);
+
+    const auto add_count = [&](const char* label, std::size_t count) {
+        if (count != 0)
+            snapshot.blockers.push_back(label + std::to_string(count));
+    };
+    add_count("active_borrows=", snapshot.active_borrows);
+    add_count("retiring_borrows=", snapshot.retiring_borrows);
+    add_count("outgoing_borrows=", activity.outgoing_borrows);
+    add_count("pending_tasks=", snapshot.active_tasks);
+    add_count("active_exec_leases=", snapshot.active_exec_leases);
+    add_count("pending_callbacks=", snapshot.pending_callbacks);
+    if (snapshot.hook_in_flight)
+        snapshot.blockers.emplace_back("hook_in_flight");
+    if (activity.owned_components_remain &&
+        (e.destroy_phase == "owned_components" || (e.stop_hook_done && !e.destroy_phase.empty())))
+        snapshot.blockers.emplace_back("owned_components_remain");
+    return snapshot;
+}
+
+void Registry::_AppendCleanup(const RegistryEntry& e, const RuntimeActivity& activity, std::vector<CleanupInfo>& out) {
+    const auto borrows = e.component_borrows + activity.outgoing_borrows;
+    const auto callbacks = e.hooks_in_flight + activity.observer_callbacks;
+    if (borrows == 0 && callbacks == 0 && e.managed_tasks_in_flight == 0 && e.destroy_phase.empty() &&
+        e.state != ObjectState::StopIncomplete && e.state != ObjectState::UninstallIncomplete)
+        return;
+    out.push_back({e.id, e.generation, e.destroy_phase, borrows, e.managed_tasks_in_flight,
+                   callbacks, e.last_error ? e.last_error->code : ErrorCode::TimedOut});
+}
+
+result<ObjectRuntimeSnapshot> Registry::InspectObjectLocked(const ObjectId& id) const {
+    const auto* entry = FindEntryLocked(id);
+    if (!entry)
+        return result<ObjectRuntimeSnapshot>::err(MakeError(ErrorCode::NotFound, "InspectObject: instance not registered"));
+    auto activity = _CollectRuntimeActivityLocked(entry, true);
+    return result<ObjectRuntimeSnapshot>::ok(_MakeRuntimeSnapshotLocked(*entry, std::move(activity.front())));
+}
+
+void Registry::InspectAppLocked(AppSnapshot& snapshot) const {
+    snapshot.registry = _StatsLocked();
+    auto activity = _CollectRuntimeActivityLocked(nullptr, true);
+    snapshot.objects.reserve(m_entries.size());
+    for (std::size_t i = 0; i < m_entries.size(); ++i) {
+        _AppendCleanup(m_entries[i], activity[i], snapshot.pending_cleanup);
+        snapshot.objects.push_back(_MakeRuntimeSnapshotLocked(m_entries[i], std::move(activity[i])));
+    }
+    snapshot.lifecycle_failures.reserve(m_failures.size());
+    for (const auto& failure : m_failures)
+        snapshot.lifecycle_failures.push_back({failure.object_id, failure.generation, failure.operation, failure.phase, failure.code, failure.at, {}});
+}
+
 std::vector<CleanupInfo> Registry::PendingCleanup() const {
     std::lock_guard<std::mutex> lk(m_mtx);
+    const auto activity = _CollectRuntimeActivityLocked(nullptr, false);
     std::vector<CleanupInfo> out;
-    for (const auto& e : m_entries) {
-        const bool pending = e.component_borrows > 0 || e.exec_leases > 0 ||
-                             e.hooks_in_flight > 0 || e.managed_tasks_in_flight > 0 ||
-                             !e.destroy_phase.empty() ||
-                             e.state == ObjectState::StopIncomplete ||
-                             e.state == ObjectState::UninstallIncomplete;
-        if (!pending)
-            continue;
-        CleanupInfo ci;
-        ci.object_id = e.id;
-        ci.generation = e.generation;
-        ci.phase = e.destroy_phase;
-        ci.pending_borrows = e.component_borrows;
-        ci.pending_tasks = e.managed_tasks_in_flight;
-        ci.pending_callbacks = e.hooks_in_flight;
-        ci.code = e.last_error ? e.last_error->code : ErrorCode::TimedOut;
-        out.push_back(std::move(ci));
-    }
+    for (std::size_t i = 0; i < m_entries.size(); ++i)
+        _AppendCleanup(m_entries[i], activity[i], out);
     return out;
 }
 
 RegistryStats Registry::Stats() const noexcept {
     std::lock_guard<std::mutex> lk(m_mtx);
+    return _StatsLocked();
+}
+
+RegistryStats Registry::_StatsLocked() const noexcept {
     auto stats = m_cumulative_stats;
     for (const auto& e : m_entries) {
         KindInventory* inventory = nullptr;
@@ -1210,10 +1337,10 @@ RegistryStats Registry::Stats() const noexcept {
         stats.active_exec_leases += e.exec_leases;
         stats.hooks_in_flight += e.hooks_in_flight;
     }
+    stats.observer_callbacks_inflight = m_observer_callbacks_inflight;
     for (const auto& [_, observer] : m_observers) {
         if (observer.active)
             ++stats.active_observers;
-        stats.observer_callbacks_inflight += observer.in_flight.size();
     }
     return stats;
 }

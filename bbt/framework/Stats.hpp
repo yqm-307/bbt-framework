@@ -2,10 +2,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
+#include <bbt/coroutine/object/CoRuntimeOnly.hpp>
 #include <bbt/framework/Object.hpp>
+#include <bbt/framework/RpcMethods.hpp>
 
 namespace bbt::framework {
 
@@ -72,6 +75,9 @@ struct RegistryStats {
     std::uint64_t exec_leases_rejected_total{0};
     std::uint64_t lifecycle_failures_recorded_total{0};
     std::uint64_t lifecycle_failures_dropped_total{0};
+
+    /* 因单订阅或全局在途额度耗尽而丢弃的事件数，按订阅分别计。 */
+    std::uint64_t observer_events_dropped_total{0};
 };
 
 /**
@@ -133,6 +139,10 @@ struct ServiceDispatchStats {
     std::uint64_t mailbox_failed_total{0};
     std::uint64_t mailbox_rejected_overloaded_total{0};
     std::uint64_t mailbox_rejected_closed_total{0};
+
+    /* InspectApp 中的在途上限及每个串行邮箱的等候上限；非串行服务的后者为零。 */
+    std::size_t max_inflight{0};
+    std::size_t serial_queue_capacity{0};
 };
 
 /**
@@ -161,6 +171,76 @@ struct DispatcherStats {
     std::uint64_t ordered_replayed_total{0};
     std::vector<ServiceDispatchStats> services;
 };
+
+/**
+ * @brief 一代角色绑定的独立值，退役后仍可报告尚未归还的借用。
+ */
+struct BindingSnapshot {
+    std::string role;
+    ObjectId target_id;
+    std::uint64_t target_generation{0};
+    std::uint64_t binding_generation{0};
+    bool retiring{false};
+    std::size_t active_borrows{0};
+};
+
+/**
+ * @brief 单个登记实例的运行状态和当前收口责任，不保活对象。
+ */
+struct ObjectRuntimeSnapshot {
+    ObjectId id;
+    std::uint64_t generation{0};
+    ObjectKind kind{ObjectKind::Component};
+    std::string type_name;
+    std::string name;
+
+    /* 服务的逻辑发布地址；其他类别为空。 */
+    std::string service_address;
+    ObjectState state{ObjectState::Unknown};
+
+    /* 运行态常规接纳门，不含装配借用特例和分发额度。 */
+    bool accepting{false};
+    bool gate_closed{false};
+
+    /* 生命周期 hook 或绑定通知尚未返回；不含入站执行租约。 */
+    bool hook_in_flight{false};
+
+    /* 本组件收到的借用，按绑定是否退役分桶。 */
+    std::size_t active_borrows{0};
+    std::size_t retiring_borrows{0};
+    std::size_t active_tasks{0};
+    std::size_t active_exec_leases{0};
+
+    /* 本对象订阅的在途观察回调及尚在析构的观察者闭包。 */
+    std::size_t pending_callbacks{0};
+
+    /* 本对象发起的绑定；已换绑但未排空的旧代也在其中。 */
+    std::vector<BindingSnapshot> bindings;
+
+    /* 方法角色经 bindings 中未退役的同名角色解析；每实例最多返回 256 项。 */
+    std::vector<PublishedMethodInfo> published_methods;
+    std::size_t published_methods_omitted{0};
+    std::vector<std::string> blockers;
+
+    /* 只复制错误码和相位，不复制自由文本。 */
+    std::optional<ObjectError> last_error;
+};
+
+/**
+ * @brief 不依赖高级诊断的 App 快照；分发和 Registry 独立采样。
+ */
+struct AppSnapshot {
+    AppState state{AppState::Created};
+    RegistryStats registry;
+    DispatcherStats dispatcher;
+    std::vector<ObjectRuntimeSnapshot> objects;
+    std::vector<CleanupInfo> pending_cleanup;
+
+    /* 来自有界失败记录；message 不对快照开放。 */
+    std::vector<LifecycleFailure> lifecycle_failures;
+};
+
+static_assert(bbt::co::IsCrossDomainSafe_v<BindingSnapshot, ObjectRuntimeSnapshot, AppSnapshot>);
 
 /**
  * @brief 进程内请求作用域的存量及累计次数，嵌套作用域分别计数。

@@ -470,6 +470,9 @@ BOOST_AUTO_TEST_CASE(component_reinstall_keeps_generations_distinct) {
         BOOST_REQUIRE(bbt_co_await app->CoUnbindComponent<SharedComponent>(borrower.value(), "shared"));
         BOOST_REQUIRE(bbt_co_await app->CoUninstallComponent<SharedComponent>("shared"));
         BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<SharedComponent>("shared", {}));
+        auto reinstalled = app->FindComponent<SharedComponent>("shared");
+        BOOST_REQUIRE(reinstalled);
+        BOOST_REQUIRE(bbt_co_await app->CoStartObject(reinstalled.value()));
         const auto second = bind_shared();
         BOOST_REQUIRE(second);
         {

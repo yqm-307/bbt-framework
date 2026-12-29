@@ -206,8 +206,8 @@ struct ObserverRecord {
     ObjectObserver callback;
     bool active = true;
 
-    /* 每次回调一条，允许同一协程重入；用于拒绝等待自身的租约。 */
-    std::vector<std::uint64_t> in_flight;
+    /* 单一在途租约；保存派发协程 ID，用于拒绝等待自身。 */
+    std::optional<std::uint64_t> in_flight;
 
     /* 闭包正在锁外析构；排空方仍须等待摘除。 */
     bool retiring = false;
@@ -549,6 +549,12 @@ public:
     RegistryStats Stats() const noexcept;
 
     /**
+     * 调用方持 Registry 锁；如同时读取发布表，须先持发布锁。
+     */
+    result<ObjectRuntimeSnapshot> InspectObjectLocked(const ObjectId& id) const;
+    void InspectAppLocked(AppSnapshot& snapshot) const;
+
+    /**
      * ---- 子类使用的工具 ----
      */
     std::size_t CountObjectsLocked() const { return m_entries.size(); }
@@ -580,6 +586,12 @@ public:
     static void DeleteManaged(T* p) noexcept;
 
 private:
+    struct RuntimeActivity;
+    std::vector<RuntimeActivity> _CollectRuntimeActivityLocked(const RegistryEntry* only, bool include_bindings) const;
+    ObjectRuntimeSnapshot _MakeRuntimeSnapshotLocked(const RegistryEntry& entry, RuntimeActivity activity) const;
+    static void _AppendCleanup(const RegistryEntry& entry, const RuntimeActivity& activity, std::vector<CleanupInfo>& out);
+    RegistryStats _StatsLocked() const noexcept;
+
     /* 创建 App 时安装一次；迟到的 hook 不得反向保活 App。 */
     std::weak_ptr<CoApp> m_network_owner;
 
@@ -612,8 +624,9 @@ private:
     void _NoteExecutionSettled(const ObjectId& id, bool stop_completed,
                                bool dispatch_lease) noexcept;
     using ObserverMap = std::map<std::uint64_t, ObserverRecord>;
+    bool _ObserverAtCapacityLocked(const ObserverRecord& observer) const noexcept;
     void _RetireObserverLocked(ObserverMap::iterator observer, std::unique_lock<std::mutex> lock) noexcept;
-    void _ReleaseObserver(std::uint64_t token_id, std::uint64_t coroutine_id) noexcept;
+    void _ReleaseObserver(std::uint64_t token_id) noexcept;
     void _EraseInactiveObserversOf(const ObjectId& observer_id);
     WaitList m_borrow_waiters;
     WaitList m_observer_waiters;
@@ -639,6 +652,7 @@ private:
      */
     std::unordered_map<std::string, std::size_t> m_index;
     ObserverMap m_observers;
+    std::size_t m_observer_callbacks_inflight = 0;
     std::uint64_t m_next_observer_id = 1;
     std::uint64_t m_next_generation = 1;
     /**

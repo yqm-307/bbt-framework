@@ -391,6 +391,106 @@ ObjectHandle CoApp::Handle() const {
     return m_self;
 }
 
+namespace {
+
+std::vector<PublishedMethodInfo> CopyPublishedMethods(const RpcMethodTable& table, std::size_t count) {
+    std::vector<PublishedMethodInfo> methods;
+    methods.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& method = table.methods()[i];
+        methods.push_back({method.name, method.request_schema, method.response_schema, method.role});
+    }
+    return methods;
+}
+
+void CopyInspectedMethods(ObjectRuntimeSnapshot& snapshot, const RpcMethodTable& table) {
+    constexpr std::size_t max_inspected_methods = 256;
+    const auto count = std::min(table.size(), max_inspected_methods);
+    snapshot.published_methods = CopyPublishedMethods(table, count);
+    snapshot.published_methods_omitted = table.size() - count;
+}
+
+void SetAppObjectState(ObjectRuntimeSnapshot& snapshot, AppState state) {
+    switch (state) {
+    case AppState::Created:
+        snapshot.state = ObjectState::Created;
+        break;
+    case AppState::Starting:
+        snapshot.state = ObjectState::Starting;
+        break;
+    case AppState::Running:
+        snapshot.state = ObjectState::Running;
+        break;
+    case AppState::Paused:
+        snapshot.state = ObjectState::Paused;
+        break;
+    case AppState::Stopping:
+        snapshot.state = ObjectState::Stopping;
+        break;
+    case AppState::StopIncomplete:
+        snapshot.state = ObjectState::StopIncomplete;
+        break;
+    case AppState::Stopped:
+        snapshot.state = ObjectState::Stopped;
+        break;
+    }
+    snapshot.accepting = state == AppState::Running;
+    snapshot.gate_closed = state == AppState::Stopping || state == AppState::StopIncomplete || state == AppState::Stopped;
+}
+
+}
+
+result<ObjectRuntimeSnapshot> CoApp::InspectObject(const ObjectId& id) const {
+    std::lock_guard publication_lock(m_net->publication_mutex);
+    auto result = [&] {
+        std::lock_guard lock(m_registry->Mutex());
+        return m_registry->InspectObjectLocked(id);
+    }();
+    if (!result)
+        return result;
+    auto& snapshot = result.value();
+    if (snapshot.kind == ObjectKind::App)
+        SetAppObjectState(snapshot, State());
+    else if (const auto it = m_net->service_descriptions.find(id); it != m_net->service_descriptions.end())
+        CopyInspectedMethods(snapshot, *it->second->table);
+    return result;
+}
+
+AppSnapshot CoApp::InspectApp() const {
+    AppSnapshot snapshot;
+    std::lock_guard publication_lock(m_net->publication_mutex);
+    snapshot.state = State();
+    snapshot.dispatcher = GetDispatcherStats();
+    {
+        std::lock_guard lock(m_registry->Mutex());
+        m_registry->InspectAppLocked(snapshot);
+    }
+    for (auto& object : snapshot.objects) {
+        if (object.kind == ObjectKind::App) {
+            SetAppObjectState(object, snapshot.state);
+            continue;
+        }
+        const auto description = m_net->service_descriptions.find(object.id);
+        if (description == m_net->service_descriptions.end())
+            continue;
+        CopyInspectedMethods(object, *description->second->table);
+
+        /* 分发明细按逻辑地址有序，未发布的服务不伪造零负载记录。 */
+        auto& services = snapshot.dispatcher.services;
+        const auto service = std::lower_bound(services.begin(), services.end(), object.service_address,
+                                              [](const ServiceDispatchStats& stats, const std::string& address) {
+                                                  return stats.service_name < address;
+                                              });
+        if (service != services.end() && service->service_name == object.service_address) {
+            const auto& options = description->second->options;
+            service->max_inflight = options.MaxInflight();
+            if (options.Execution() == ExecutionPolicy::ActorSerial)
+                service->serial_queue_capacity = options.SerialQueueCapacity();
+        }
+    }
+    return snapshot;
+}
+
 std::vector<CleanupInfo> CoApp::PendingCleanup() const {
     return m_registry->PendingCleanup();
 }
@@ -1625,6 +1725,7 @@ void CoApp::_RunVoidHook(
     const ObjectId& id, void (T::*hook)(),
     const char* phase) noexcept {
     T* object = nullptr;
+    std::uint64_t generation = 0;
     std::shared_ptr<void> owner;
     {
         std::unique_lock<std::mutex> lk(m_registry->Mutex());
@@ -1632,13 +1733,20 @@ void CoApp::_RunVoidHook(
         if (!e)
             return;
         object = static_cast<T*>(e->object.get());
+        generation = e->generation;
         owner = e->object;
+        ++e->hooks_in_flight;
     }
+    auto settled = boost::scope::make_scope_exit([&] {
+        owner.reset();
+        m_registry->NoteHookSettled(id);
+    });
     try {
         (object->*hook)();
     } catch (const std::exception& ex) {
         LifecycleFailure f;
         f.object_id = id;
+        f.generation = generation;
         f.operation = phase;
         f.phase = phase;
         f.code = ErrorCode::InternalError;
@@ -1649,6 +1757,7 @@ void CoApp::_RunVoidHook(
     } catch (...) {
         LifecycleFailure f;
         f.object_id = id;
+        f.generation = generation;
         f.operation = phase;
         f.phase = phase;
         f.code = ErrorCode::InternalError;
@@ -2507,13 +2616,8 @@ result<std::vector<PublishedMethodInfo>> CoApp::PublishedMethods(const ObjectHan
     if (desc_it == m_net->service_descriptions.end())
         return Snapshot::err(MakeError(
             ErrorCode::NotFound, "PublishedMethods: service description not found"));
-    std::vector<PublishedMethodInfo> methods;
-    const auto& current = desc_it->second->table->methods();
-    methods.reserve(current.size());
-    for (const auto& method : current)
-        methods.push_back(PublishedMethodInfo{
-            method.name, method.request_schema, method.response_schema, method.role});
-    return Snapshot::ok(std::move(methods));
+    const auto& table = *desc_it->second->table;
+    return Snapshot::ok(CopyPublishedMethods(table, table.size()));
 }
 
 std::shared_ptr<detail::Registry> RegistryForTest(const CoApp& app) {

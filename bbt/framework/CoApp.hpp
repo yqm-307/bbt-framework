@@ -350,7 +350,8 @@ public:
      * @param observer 观察者对象句柄（卸载时其 token 自动撤销）。
      * @param target 被观察对象句柄。两个句柄都必须属于本 App Registry。
      * @param callback 事件回调（锁外执行，载荷为 owning ObjectStateEvent；
-     *        Revoke 后不再新派发，已派发的在途回调由 callback lease 排空）。
+     *        Revoke 后不再新派发，已派发的在途回调由 callback lease 排空。
+     *        每订阅最多一个在途回调，App 总上限为观察者额度；超限不排队，直接丢弃并计数）。
      * @return 成功 ObserverToken（析构即 Revoke）；额度满/对象失效返回错误。
      */
     bbt_co_async result<ObserverToken> CoObserve(const ObjectHandle& observer,
@@ -438,6 +439,21 @@ public:
      * @brief App 当前状态。
      */
     AppState State() const noexcept { return m_state.load(); }
+
+    /**
+     * @brief 从任意执行域读取当前登记实例的值快照；不要求开启诊断。
+     *
+     * @param id 本 App 签发的实例 ID。
+     * @return 不含活动句柄的快照；实例未登记或已摘除时返回 NotFound。
+     */
+    result<ObjectRuntimeSnapshot> InspectObject(const ObjectId& id) const;
+
+    /**
+     * @brief 从任意执行域读取实例、排空责任和分发统计；不要求开启诊断。
+     *
+     * @return 独立值快照；App 状态和分发计数不承诺与 Registry 来自同一时刻。
+     */
+    AppSnapshot InspectApp() const;
 
     /**
      * @brief 查看尚未清理完的对象；只保留最近的记录。
