@@ -603,7 +603,7 @@ return app.Run();
 
 | 要求 | 本文位置 | 判定证据 / 当前状态 |
 |---|---|---|
-| 唯一控制块、禁业务构造/销毁 | §2–4 ConstructKey/Registry/handle | 已实现：`framework.v2_core`、`framework.rpc_surface`。负向编译（栈构造、make_shared、copy/move、delete）为目标。 |
+| 唯一控制块、禁业务构造/销毁 | §2–4 ConstructKey/Registry/handle | 已实现：`framework.core_assembly`、`framework.rpc_surface`。负向编译（栈构造、make_shared、copy/move、delete）为目标。 |
 | scope、显式共享、Busy | §2–4、§10 | 目标：两 Service 同 type/name 同实例，一方 Unbind 不关闭池；最后解绑仍存在；三 scope 隔离、错误 owner、环依赖、缺依赖。 |
 | 真实 borrow，非 weak 检查 | §3.1 | 待验证：默认解绑可在旧 Borrow 未归还时返回，拒绝旧代的新 Borrow，关闭等到旧 Borrow 归还。另覆盖四参数超时续等、保留普通 owner 的关闭、原子换绑、同实例 ABA 和失败保留旧绑定。 |
 | 观察无指针、自动撤销 | §3、§6 | 目标：target/observer 同时销毁、回调在途、队列满、回调抛异常；handle 即刻失效，callback lease 排空后释放。 |

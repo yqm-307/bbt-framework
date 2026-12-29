@@ -1,10 +1,9 @@
 /**
- * framework 侧旧面缺席的负向检查（framework.v1_absent）。
+ * 框架公开面编译对照与已移除入口检查。
  *
  * 判据分两层，均不依赖「跑起来能连上」：
- * 1) 编译层正向对照：本 TU 只 include 唯一公开聚合头 Framework.hpp 并实际
- * 使用 Request/Response/RpcEgress/InstallRpcAdmission 类型——证明唯一
- * bbt::framework 面在场且可编译；
+ * 1) 编译层对照：编译公开聚合头 Framework.hpp 和宿主入口，验证保留的接线可用，
+ *    且 CoApp 无已移除的占位接口；
  * 2) 文本层缺席：扫描 bbt/framework/ 的产品源码与 CMake，断言旧面零命中：
  *    旧 RPC 面（LegacyHeaders/x-bbt 信封头族/RpcEnvelope/RpcAddress/
  *    RpcInboundBridge/RpcEgressProfile/HttpEgress/双桥安装入口/旧能力宏）
@@ -12,7 +11,7 @@
  *    add_resource/ServiceContext/ShutdownState/HostLifecycle/v2 命名空间/
  *    co_service_name/V2.hpp）。
  *
- * 扫描范围刻意排除本文件自身与 tests/ 目录：本测试的判据字符串本身必须
+ * 扫描范围刻意排除除 CMake 注册清单外的 tests/：判据字符串本身必须
  * 出现，否则无法表达「什么不该存在」。裸 RpcHandler 不是残留证据
  * （CoRpcServer::RpcHandler 是保留的 V2 路由别名，见 ADR 0022 §5）。
  */
@@ -25,11 +24,15 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <regex>
 #include <sstream>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <bbt/framework/Framework.hpp>
+#include <bbt/framework/HostRuntime.hpp>
 #include <bbt/framework/internal/AppRuntimeState.hpp>
 #include <bbt/framework/internal/RpcBridge.hpp>
 #include <bbt/infra/rpc/Request.hpp>
@@ -41,10 +44,26 @@ namespace fs = std::filesystem;
 
 namespace {
 
-/**
+template <typename T, typename = void> struct HasCoBindObject : std::false_type {};
+template <typename T> struct HasCoBindObject<T, std::void_t<decltype(std::declval<T&>().CoBindObject(
+                                                    std::declval<const fw::ObjectHandle&>(), std::declval<const fw::ObjectHandle&>()))>> : std::true_type {};
+template <typename T, typename = void> struct HasCoUnbindObject : std::false_type {};
+template <typename T> struct HasCoUnbindObject<T, std::void_t<decltype(std::declval<T&>().CoUnbindObject(
+                                                      std::declval<const fw::ObjectHandle&>(), std::declval<const fw::ObjectHandle&>()))>> : std::true_type {};
+static_assert(!HasCoBindObject<fw::CoApp>::value);
+static_assert(!HasCoUnbindObject<fw::CoApp>::value);
+
+/*
  * 产品源码根：由 tests/CMakeLists.txt 以编译定义注入（绝对路径）。
  */
 constexpr const char* kSourceRoot = BBT_FRAMEWORK_SOURCE_DIR;
+constexpr const char* kRemovedHostSymbols[] = {
+    "NativeNetworkControl",
+    "NativeEngineReaper",
+    "RunEngine",
+    "CoBindObject",
+    "CoUnbindObject",
+};
 
 struct Forbidden {
     const char* label;
@@ -115,14 +134,16 @@ std::vector<fs::path> CollectFiles() {
 
 std::string ReadAll(const fs::path& p) {
     std::ifstream in(p, std::ios::binary);
+    BOOST_REQUIRE_MESSAGE(in.is_open(), "cannot open " << p);
     std::ostringstream ss;
     ss << in.rdbuf();
+    BOOST_REQUIRE_MESSAGE(!in.bad() && !ss.fail(), "cannot read " << p);
     return ss.str();
 }
 
-} // namespace
+}
 
-BOOST_AUTO_TEST_SUITE(framework_v1_absent)
+BOOST_AUTO_TEST_SUITE(framework_public_surface_clean)
 
 /**
  * 正向对照：唯一 bbt::framework 公开面可编译、可用（本 TU 已 include
@@ -161,6 +182,7 @@ BOOST_AUTO_TEST_CASE(legacy_bridge_headers_are_gone) {
     BOOST_CHECK(!fs::exists(root / "bbt/framework/internal/RpcWireBridge.hpp"));
     BOOST_CHECK(!fs::exists(root / "bbt/framework/host/RpcHttpBridge.cc"));
     BOOST_CHECK(!fs::exists(root / "bbt/framework/host/RpcWireBridge.cc"));
+
     /**
      * 旧 App/Service 对象模型面已删（聚合壳 V2.hpp 与旧生命周期宿主同）。
      */
@@ -172,6 +194,7 @@ BOOST_AUTO_TEST_CASE(legacy_bridge_headers_are_gone) {
     BOOST_CHECK(!fs::exists(root / "bbt/framework/ShutdownState.hpp"));
     BOOST_CHECK(!fs::exists(root / "bbt/framework/host/HostLifecycle.cc"));
     BOOST_CHECK(!fs::exists(root / "bbt/framework/host/App.cc"));
+
     /**
      * 唯一聚合头与新接线在场。
      */
@@ -185,17 +208,26 @@ BOOST_AUTO_TEST_CASE(legacy_bridge_headers_are_gone) {
  * 产品源码/CMake 里不得再出现旧 RPC 面 token。
  */
 BOOST_AUTO_TEST_CASE(legacy_tokens_absent_from_product_sources) {
-    const auto files = CollectFiles();
+    auto files = CollectFiles();
     BOOST_REQUIRE_MESSAGE(!files.empty(),
                           "no framework sources collected under " << kSourceRoot);
+    files.push_back(fs::path(kSourceRoot) / "tests/CMakeLists.txt");
     for (const auto& file : files) {
         const std::string text = ReadAll(file);
+        for (const auto* symbol : kRemovedHostSymbols)
+            BOOST_CHECK_MESSAGE(text.find(symbol) == std::string::npos, file << " still contains " << symbol);
         for (const auto& f : kForbidden) {
             const auto hit = text.find(f.needle);
             BOOST_CHECK_MESSAGE(hit == std::string::npos,
                                 file.string() << " still contains " << f.label);
         }
     }
+}
+
+BOOST_AUTO_TEST_CASE(host_runtime_header_does_not_include_native_wait_primitives) {
+    const auto text = ReadAll(fs::path(kSourceRoot) / "bbt/framework/HostRuntime.hpp");
+    const std::regex include(R"((^|\n)[ \t]*#[ \t]*include[ \t]*<[ \t]*(mutex|shared_mutex|condition_variable|thread|future)[ \t]*>)");
+    BOOST_CHECK(!std::regex_search(text, include));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

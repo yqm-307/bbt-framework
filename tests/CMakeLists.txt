@@ -14,14 +14,14 @@
 #               与 examples.* 不标 smoke，归 full/focused 入口。
 #               profile/分层契约见 docs/guides/testing.md。
 
-# framework v2 最小核心切片：CoApp 唯一根与生命周期、Service/Component/
+# 核心对象装配：CoApp 唯一根与生命周期、Service/Component/
 # Actor 受控构造与 Install/Uninstall、BindComponent/Borrow/Unbind 与
 # handle 失效、Observe 事件、placement 校验；无网络依赖，真实受管协程公共面。
-add_executable(Test_framework_v2_core Test_framework_v2_core.cc)
-target_link_libraries(Test_framework_v2_core PRIVATE bbt::framework)
-target_compile_options(Test_framework_v2_core PRIVATE -Wall -Wextra)
-add_test(NAME framework.v2_core COMMAND Test_framework_v2_core)
-set_tests_properties(framework.v2_core PROPERTIES
+add_executable(Test_framework_core_assembly Test_framework_core_assembly.cc)
+target_link_libraries(Test_framework_core_assembly PRIVATE bbt::framework)
+target_compile_options(Test_framework_core_assembly PRIVATE -Wall -Wextra)
+add_test(NAME framework.core_assembly COMMAND Test_framework_core_assembly)
+set_tests_properties(framework.core_assembly PROPERTIES
     TIMEOUT 30 LABELS "smoke;unit")
 
 # 动态路由表：完整替换/round-robin/去重/空视图/陈旧边界/revision 回退与
@@ -81,16 +81,16 @@ add_test(NAME framework.ordered_ingress_rpc
 set_tests_properties(framework.ordered_ingress_rpc PROPERTIES
     TIMEOUT 60 LABELS "smoke;integration")
 
-# framework v2 公开面编译对照 + 文本层扫描 bbt/framework/（含 CMake），
+# 框架公开面编译对照 + 文本层扫描 bbt/framework/（含 CMake），
 # 断言旧桥/旧值类型/x-bbt 信封头族/旧能力宏零命中。源码根以编译定义注入，
 # 不靠相对 cwd。
-add_executable(Test_framework_v1_absent Test_framework_v1_absent.cc)
-target_link_libraries(Test_framework_v1_absent PRIVATE bbt::framework)
-target_compile_options(Test_framework_v1_absent PRIVATE -Wall -Wextra)
-target_compile_definitions(Test_framework_v1_absent PRIVATE
+add_executable(Test_framework_public_surface_clean Test_framework_public_surface_clean.cc)
+target_link_libraries(Test_framework_public_surface_clean PRIVATE bbt::framework)
+target_compile_options(Test_framework_public_surface_clean PRIVATE -Wall -Wextra)
+target_compile_definitions(Test_framework_public_surface_clean PRIVATE
     BBT_FRAMEWORK_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/..")
-add_test(NAME framework.v1_absent COMMAND Test_framework_v1_absent)
-set_tests_properties(framework.v1_absent PROPERTIES
+add_test(NAME framework.public_surface_clean COMMAND Test_framework_public_surface_clean)
+set_tests_properties(framework.public_surface_clean PROPERTIES
     TIMEOUT 30 LABELS "smoke;unit")
 
 # deadline 继承与受管请求上下文（RequestContext/RequestScope/
@@ -312,6 +312,23 @@ endif()
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 find_package(Boost REQUIRED)
 find_package(Threads REQUIRED)
+
+# Real process entry and one-shot infra fault control, linked only into this probe.
+# GNU/ELF symbol wrapping observes the static framework's calls to the pinned
+# dependencies without introducing an instrumentation point into the library.
+add_executable(host_runtime_probe host_runtime_probe.cc)
+target_link_libraries(host_runtime_probe PRIVATE bbt::framework)
+target_compile_options(host_runtime_probe PRIVATE -Wall -Wextra)
+set(host_probe_run _ZN3bbt5infra3net6Engine3RunERKNS1_12EngineConfigE)
+set(host_probe_wait _ZN3bbt2co4sync8CoWaiter16WaitWithCallbackERKNS0_11WaitOptionsERKSt8functionIFbvEEPNS0_12CoEventValueE)
+target_compile_definitions(host_runtime_probe PRIVATE
+    PROBE_RUN=${host_probe_run} PROBE_WAIT=${host_probe_wait})
+target_link_options(host_runtime_probe PRIVATE
+    "LINKER:--wrap=${host_probe_run}" "LINKER:--wrap=${host_probe_wait}")
+add_test(NAME framework.host_runtime COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_host_runtime.py" "$<TARGET_FILE:host_runtime_probe>")
+set_tests_properties(framework.host_runtime PROPERTIES
+    TIMEOUT 35 LABELS "smoke;integration")
 
 add_executable(rpc_xlang_server rpc_xlang_server.cc)
 target_link_libraries(rpc_xlang_server PRIVATE

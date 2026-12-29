@@ -4,7 +4,7 @@
 
 ## 注册新的 framework 用例
 
-目前框架测试集中在 `tests/`。按 `tests/Test_framework_<行为>.cc` 命名，在 `tests/CMakeLists.txt` 定义相应目标并注册 `framework.<行为>`。例如 `Test_framework_v2_core` 对应 `framework.v2_core`。Boost.Test 用例使用 `<boost/test/included/unit_test.hpp>`，由测试程序内嵌实现，不再链接 Boost.Test 动态库。跨进程示例由 `examples/<name>/CMakeLists.txt` 注册为 `examples.*`。
+目前框架测试集中在 `tests/`。按 `tests/Test_framework_<行为>.cc` 命名，在 `tests/CMakeLists.txt` 定义相应目标并注册 `framework.<行为>`。例如 `Test_framework_core_assembly` 对应 `framework.core_assembly`。Boost.Test 用例使用 `<boost/test/included/unit_test.hpp>`，由测试程序内嵌实现，不再链接 Boost.Test 动态库。跨进程示例由 `examples/<name>/CMakeLists.txt` 注册为 `examples.*`。
 
 ## 1. 测试分层
 
@@ -20,7 +20,8 @@
 
 注册面以 `tests/CMakeLists.txt` 与 `examples/*/CMakeLists.txt` 为准（不在本文复制计数，避免与源码漂移）：
 
-- `smoke` 包含快速单元和集成用例。例如 `framework.v2_core` 标为 `smoke;unit`，`framework.inbound_http` 标为 `smoke;integration`。
+- `smoke` 包含快速单元和集成用例。`framework.core_assembly`、`framework.public_surface_clean` 标为 `smoke;unit`，`framework.inbound_http`、`framework.host_runtime` 标为 `smoke;integration`。
+- `framework.host_runtime` 用独立子进程执行公开宿主入口，验证同一监听上的双服务 RPC、服务卸载后的请求、退出码及物理回收。父进程分配并持有冲突端口；故障注入仅链接到探测目标，不使用外部服务。
 - `framework.shutdown` 的真实排空和 `examples.*` 的跨进程协作标为 `integration`，由 full 或命中的 focused 选择。
 - `live` 条件注册：`framework.resource_live_{redis,mongo,combined}` 仅在 `bbt::infra_redis_net` /
   `bbt::infra_mongo` 目标在场时注册；`BBT_REQUIRE_RESOURCE_LIVE_TESTS=ON` 时缺模块即 configure 失败。

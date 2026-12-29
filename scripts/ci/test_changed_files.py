@@ -148,7 +148,7 @@ class FocusedMapTests(unittest.TestCase):
              "bbt/framework/actor/ActorMailbox.cc"):
                 "^framework\\.actor_mailbox$|^framework\\.close_gate$|"
                 "^framework\\.coapp_lifecycle$|^framework\\.egress_request_phase$|"
-                "^framework\\.inbound_http$|^framework\\.ordered_egress$|"
+                "^framework\\.host_runtime$|^framework\\.inbound_http$|^framework\\.ordered_egress$|"
                 "^framework\\.ordered_ingress$|^framework\\.ordered_ingress_rpc$|"
                 "^framework\\.request_context$|^framework\\.resource_lifecycle$|"
                 "^framework\\.rpc_codec$|^framework\\.rpc_matrix$|"
@@ -186,7 +186,21 @@ class FocusedMapTests(unittest.TestCase):
                 self.assertLessEqual(
                     new_names - old_names,
                     {"framework.coapp_lifecycle", "framework.resource_lifecycle",
-                     "framework.rpc_matrix"})
+                     "framework.rpc_matrix", "framework.host_runtime"})
+
+    def test_host_and_renamed_tests_are_selected(self):
+        for path, name in (
+            ("tests/Test_framework_core_assembly.cc", "core_assembly"),
+            ("tests/Test_framework_public_surface_clean.cc", "public_surface_clean"),
+            ("tests/test_host_runtime.py", "host_runtime"),
+            ("tests/host_runtime_probe.cc", "host_runtime"),
+            ("tests/rpc_v2_wire.py", "host_runtime"),
+            ("bbt/framework/HostRuntime.hpp", "host_runtime"),
+            ("bbt/framework/host/HostRuntime.cc", "host_runtime"),
+            ("bbt/framework/internal/HostGate.hpp", "host_runtime"),
+        ):
+            with self.subTest(path=path):
+                self.assertIn(f"framework.{name}", changed_files.focused_names([path]))
 
     def test_unmatched_paths_yield_empty_string(self):
         for paths in (["docs/guides/ci.md"], ["README.md"],
