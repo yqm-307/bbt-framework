@@ -3385,11 +3385,6 @@ CO_TEST_CASE(borrow_and_observer_release_on_native_thread) {
                           app->CoBindComponent<CounterComponent>(svc_h.value(), "counter");
     BOOST_REQUIRE(bind);
 
-    /**
-     * 兼容窗口：旧成员入口仍返回同一 Registry，未随测试迁移失效。
-     */
-    BOOST_CHECK(app->RegistryForTest() == fw::RegistryForTest(*app));
-
     auto probe = std::make_shared<int>(7);
     std::weak_ptr<int> weak_probe = probe;
     auto borrow = bind.value().Borrow();

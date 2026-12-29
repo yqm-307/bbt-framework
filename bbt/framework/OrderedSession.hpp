@@ -7,10 +7,7 @@
 
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <string>
-
-#include <vector>
 
 #include <bbt/framework/CallOptions.hpp>
 #include <bbt/framework/OrderedTypes.hpp>
@@ -32,12 +29,6 @@ public:
      * StreamRejected)。
      */
     static result<SPtr> Open(const OrderedGrant& grant);
-
-    /**
-     * 兼容既有测试。新测试通过 internal/CoAppSeam.hpp 指定首个序号。
-     */
-    static result<SPtr> OpenForTest(const OrderedGrant& grant,
-                                    std::uint64_t first_sequence);
 
     /**
      * @brief 线程安全地分配序号和唯一请求编号。Open 创建的会话从 1 开始发号。
@@ -62,6 +53,9 @@ public:
     const OrderedGrant& grant() const noexcept { return grant_; }
 
 private:
+    friend result<SPtr> OpenOrderedSessionForTest(const OrderedGrant& grant,
+                                                  std::uint64_t first_sequence);
+
     OrderedSession(OrderedGrant grant, std::uint64_t first_sequence);
 
     static result<SPtr> OpenImpl(const OrderedGrant& grant,
@@ -69,32 +63,12 @@ private:
 
     std::string MakeRequestId(std::uint64_t sequence) const;
 
-    struct RegistryEntry {
-        OrderedGrant grant;
-        std::weak_ptr<OrderedSession> session;
-    };
-    static std::mutex s_registry_mtx;
-    /**
-     * 存活会话占用的 grant
-     */
-    static std::vector<RegistryEntry> s_registry;
-
-    mutable std::mutex mtx_;
+    struct State;
     const OrderedGrant grant_;
-    /**
-     * 进程内会话实例序号，入 request_id
-     */
+
+    /* 进程内会话实例序号，用于构造 request_id。 */
     const std::uint64_t instance_id_;
-    /**
-     * 下一个待分配序号
-     */
-    std::uint64_t next_sequence_;
-    /**
-     * 已分配到 UINT64_MAX，禁止回绕
-     */
-    bool exhausted_ = false;
-    /* 已连续完成首次绑定的最大序号。 */
-    std::uint64_t bind_watermark_ = 0;
+    std::unique_ptr<State> state_;
 };
 
-} // namespace bbt::framework
+}

@@ -86,8 +86,22 @@ set_tests_properties(framework.ordered_ingress_rpc PROPERTIES
 add_executable(Test_framework_public_surface_clean Test_framework_public_surface_clean.cc)
 target_link_libraries(Test_framework_public_surface_clean PRIVATE bbt::framework)
 target_compile_options(Test_framework_public_surface_clean PRIVATE -Wall -Wextra)
+
+# 检查源文件中的直接 include，不把上游头的传递依赖判成框架公开面。
+file(GLOB _framework_public_headers CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/bbt/framework/*.hpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_framework_public_headers})
+set(_framework_native_wait_headers "")
+foreach(_header IN LISTS _framework_public_headers)
+    file(STRINGS "${_header}" _native_wait_includes
+        REGEX "^[ \t]*#[ \t]*include[ \t]*<[ \t]*(mutex|shared_mutex|condition_variable|thread|future)[ \t]*>")
+    if(_native_wait_includes)
+        get_filename_component(_header_name "${_header}" NAME)
+        string(APPEND _framework_native_wait_headers " ${_header_name}")
+    endif()
+endforeach()
 target_compile_definitions(Test_framework_public_surface_clean PRIVATE
-    BBT_FRAMEWORK_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/..")
+    BBT_FRAMEWORK_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/.."
+    BBT_FRAMEWORK_NATIVE_WAIT_HEADERS="${_framework_native_wait_headers}")
 add_test(NAME framework.public_surface_clean COMMAND Test_framework_public_surface_clean)
 set_tests_properties(framework.public_surface_clean PROPERTIES
     TIMEOUT 30 LABELS "smoke;unit")

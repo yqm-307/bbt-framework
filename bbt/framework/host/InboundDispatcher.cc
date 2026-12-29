@@ -181,20 +181,6 @@ void InboundDispatcher::_CountRequest(Totals& totals, PerService* svc,
 }
 
 InboundDispatcher::InboundDispatcher(
-    std::map<std::string, ServiceEntry> services)
-    : InboundDispatcher([&services] {
-          std::map<std::string, ServiceBinding> bindings;
-          for (auto& [name, entry] : services) {
-              ServiceDescription& description = entry;
-              ServiceTarget& target = entry;
-              bindings.emplace(name, ServiceBinding{
-                                         std::make_shared<const ServiceDescription>(std::move(description)),
-                                         std::move(target)});
-          }
-          return bindings;
-      }()) {}
-
-InboundDispatcher::InboundDispatcher(
     std::map<std::string, ServiceBinding> services, std::shared_ptr<Totals> totals)
     : m_totals(totals ? std::move(totals) : std::make_shared<Totals>()) {
     for (auto& [name, binding] : services)

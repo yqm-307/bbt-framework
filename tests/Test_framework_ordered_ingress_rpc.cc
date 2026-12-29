@@ -515,13 +515,12 @@ BOOST_AUTO_TEST_CASE(ordered_direct_error_boundary_matches_replay) {
             .SetSerialQueueCapacity(16)
             .SetOrderedIngress(fw::OrderedIngressOptions{
                 true, 8, 64, 65536});
-    std::map<std::string, fw::InboundDispatcher::ServiceEntry> services;
-    fw::InboundDispatcher::ServiceEntry entry;
-    entry.options = opts;
-    entry.table = std::move(table);
-    entry.instance = instance;
-    entry.ordered_ingress = ingress;
-    services.emplace("ordered", std::move(entry));
+    auto description = std::make_shared<const fw::InboundDispatcher::ServiceDescription>(
+        fw::InboundDispatcher::ServiceDescription{opts, std::move(table), std::move(ingress)});
+    fw::InboundDispatcher::ServiceTarget target{};
+    target.instance = instance;
+    std::map<std::string, fw::InboundDispatcher::ServiceBinding> services;
+    services.emplace("ordered", fw::InboundDispatcher::ServiceBinding{std::move(description), std::move(target)});
     fw::InboundDispatcher dispatcher(std::move(services));
 
     const auto invalid = MakeEnvelope("invalid-1", "acct-1", -2, 1);

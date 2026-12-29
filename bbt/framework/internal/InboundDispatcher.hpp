@@ -93,7 +93,7 @@ public:
     /**
      * @brief 安装簿与各次发布共享；有序入口随安装存活，保留流授权与序号状态。
      *
-     * options 安装后只读。table 由安装簿持有并在 m_net_mtx 下替换；分发只读自己的快照。
+     * options 安装后只读。table 由安装簿持有并在发布锁下替换；分发只读自己的快照。
      * ordered_ingress 在本实例首次发布时设置，此后只读。
      */
     struct ServiceDescription {
@@ -119,14 +119,6 @@ public:
         std::shared_ptr<const ServiceDescription> description;
         ServiceTarget target;
     };
-
-    /**
-     * @brief 兼容直接构造分发表的测试。
-     */
-    struct ServiceEntry : ServiceDescription, ServiceTarget {};
-
-    explicit InboundDispatcher(
-        std::map<std::string, ServiceEntry> services);
 
     /**
      * @brief 创建新发布的分发表与运行状态。

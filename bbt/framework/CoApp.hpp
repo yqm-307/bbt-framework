@@ -9,9 +9,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
-#include <map>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -28,37 +26,33 @@
 #include <bbt/framework/Result.hpp>
 #include <bbt/framework/Stats.hpp>
 #include <bbt/framework/CoService.hpp>
-#include <bbt/framework/internal/InboundDispatcher.hpp>
 #include <bbt/framework/internal/MethodTable.hpp>
 #include <bbt/framework/internal/Registry.hpp>
 
+namespace bbt::infra::rpc {
+class Request;
+class Response;
+}
+
 namespace bbt::framework {
 
-class INetworkHost;
-class InfraHttpHost;
-class OrderedIngress;
-struct AppRuntimeState;
+class InboundDispatcher;
+struct CoAppSeam;
 namespace detail {
 class HostGate;
 }
-
-/**
- * 内部入口友元（internal/ 下声明）：测试缝构造与测试侧入站分发观察口。
- */
-std::shared_ptr<CoApp> MakeCoAppForTest(AppOptions options, struct CoAppSeam seam);
-result<bbt::infra::rpc::Response> DispatchInboundForTest(
-    CoApp&, const bbt::infra::rpc::Request&);
 
 /**
  * Registry 拥有业务对象；App self entry 与观察索引均不反向保活 App。
  */
 class CoApp : public bbt::co::CoRuntimeOnly {
     friend class detail::Registry;
+
     /**
-     * 测试缝构造与测试侧入站分发观察口（internal/CoAppSeam.hpp）。
+     * 命名空间级的测试缝声明只放在 internal/CoAppSeam.hpp。
      */
     friend std::shared_ptr<detail::Registry> RegistryForTest(const CoApp&);
-    friend std::shared_ptr<CoApp> MakeCoAppForTest(AppOptions, struct CoAppSeam);
+    friend std::shared_ptr<CoApp> MakeCoAppForTest(AppOptions, CoAppSeam);
     friend std::shared_ptr<CoApp> MakeCoAppWithHostGateForTest(AppOptions, std::string, std::shared_ptr<detail::HostGate>);
     friend result<bbt::infra::rpc::Response> DispatchInboundForTest(
         CoApp&, const bbt::infra::rpc::Request&);
@@ -468,13 +462,6 @@ public:
      */
     DispatcherStats GetDispatcherStats() const noexcept;
 
-    /**
-     * @brief 兼容既有测试。新测试使用 internal/CoAppSeam.hpp。
-     */
-    std::shared_ptr<detail::Registry> RegistryForTest() const {
-        return m_registry;
-    }
-
 private:
     /**
      * @brief 受控构造：仅 Create 工厂可调用（private + friend 自身静态成员）。
@@ -484,7 +471,9 @@ private:
     /**
      * 测试缝构造：显式注入宿主与出站发送；仅 MakeCoAppForTest 可达。
      */
-    CoApp(AppOptions options, struct CoAppSeam seam);
+    CoApp(AppOptions options, CoAppSeam seam);
+
+    std::shared_ptr<const detail::RegisteredType> _FindRegisteredType(const std::type_info& type) const;
 
     /**
      * Service/Component 共用执行体，仅在 App.cc 实例化；hook 成员指针保留类型。
@@ -697,38 +686,8 @@ private:
     [[maybe_unused]] std::uint8_t m_diag_flag : 1;
 #endif
 
-    /**
-     * ---- 网络面（构造期装配，CoStart 期启动，CoStop 期收口）----
-     * 运行期持有的受管对象放进 m_state（AppRuntimeState）：入站 handler
-     * 闭包与出站回调复制该 shared_ptr，不借用本对象成员、不捕获 this。
-     * ShutdownIncomplete/StopIncomplete 期间仍由 m_state 强持有出站依赖。
-     */
-    mutable std::mutex m_net_mtx;
-    std::shared_ptr<INetworkHost> m_network_host;
-    /**
-     * 默认装配路径的具体宿主（弱持有观察；生命周期归 m_network_host）。
-     * 测试缝注入路径为空。
-     */
-    std::shared_ptr<InfraHttpHost> m_default_host;
-    std::shared_ptr<bbt::infra::net::ISource> m_seam_network_source;
-    /**
-     * 测试缝注入路径标记：缝宿主不要求显式 listen（桩宿主自证）。
-     */
-    bool m_seam_host{false};
-    std::shared_ptr<AppRuntimeState> m_runtime;
-
-    /* 跨分发表发布共享；旧分发可在摘表后继续记账。 */
-    const std::shared_ptr<InboundDispatcher::Totals> m_dispatcher_totals{std::make_shared<InboundDispatcher::Totals>()};
-
-    /**
-     * 安装簿按实例 ID 持有描述直到卸载。首次发布建立有序入口，换表只更新该实例。
-     * 与 Registry 同时使用时先取 m_net_mtx，再取 Registry 锁。
-     */
-    std::map<ObjectId, std::shared_ptr<InboundDispatcher::ServiceDescription>>
-        m_service_descriptions;
-    std::vector<OrderedGrant> m_pending_ordered_grants;
-    bool m_network_published{false};
-    std::atomic_bool m_network_needed{false};
+    struct NetworkState;
+    std::unique_ptr<NetworkState> m_net;
     std::atomic_bool m_lifecycle_active{false};
     ObjectHandle m_self;
     bool m_app_entry_registered = false;

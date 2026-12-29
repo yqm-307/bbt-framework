@@ -28,6 +28,7 @@
 
 #include <bbt/framework/CoApp.hpp>
 #include <bbt/framework/internal/AppRuntimeState.hpp>
+#include <bbt/framework/internal/CoAppNetworkState.hpp>
 #include <bbt/framework/internal/CoAppSeam.hpp>
 #include <bbt/framework/internal/InboundDispatcher.hpp>
 #include <bbt/framework/internal/InfraHttpHost.hpp>
@@ -181,6 +182,7 @@ CoApp::CoApp(AppOptions options, std::string name, std::shared_ptr<detail::HostG
       m_diag_flag(0)
 #endif
       ,
+      m_net(std::make_unique<NetworkState>()),
       m_shutdown(std::make_shared<ShutdownSignal>()) {
     m_registry = MakeRegistry(m_options);
     auto registered = _RegisterAppObject();
@@ -194,25 +196,25 @@ CoApp::CoApp(AppOptions options, std::string name, std::shared_ptr<detail::HostG
      * shared_ptr，不借用宿主/CoApp 成员、不捕获 this（见
      * internal/AppRuntimeState.hpp 的寿命契约）。
      */
-    m_default_host = std::make_shared<InfraHttpHost>(
+    m_net->default_host = std::make_shared<InfraHttpHost>(
         m_options.NetworkLimits(), m_options.ListenAddr(),
         m_options.LocalIdentity(), [signal = m_shutdown](std::error_code error) noexcept { signal->Request(error); },
         nullptr, std::move(gate));
-    m_network_host = m_default_host;
-    m_runtime = std::make_shared<AppRuntimeState>();
-    InstallRpcAdmission(*m_default_host, m_runtime);
-    m_runtime->default_egress = std::make_shared<RpcEgress>(m_default_host);
-    m_runtime->rpc_policy = m_options.RpcPolicyPtr();
-    m_runtime->dynamic_routes = m_options.DynamicRoutes();
-    m_runtime->local_identity = m_options.LocalIdentity();
+    m_net->host = m_net->default_host;
+    m_net->runtime = std::make_shared<AppRuntimeState>();
+    InstallRpcAdmission(*m_net->default_host, m_net->runtime);
+    m_net->runtime->default_egress = std::make_shared<RpcEgress>(m_net->default_host);
+    m_net->runtime->rpc_policy = m_options.RpcPolicyPtr();
+    m_net->runtime->dynamic_routes = m_options.DynamicRoutes();
+    m_net->runtime->local_identity = m_options.LocalIdentity();
     for (const auto& r : m_options.StaticRoutes())
         /**
          * 重复名保先见，CoStart 校验拒绝
          */
-        m_runtime->routes.emplace(r.service_name, r.address);
+        m_net->runtime->routes.emplace(r.service_name, r.address);
 }
 
-CoApp::CoApp(AppOptions options, struct CoAppSeam seam)
+CoApp::CoApp(AppOptions options, CoAppSeam seam)
     : m_options(std::move(options)),
       m_object_info(bbt::co::CreateObjectInfo("framework.CoApp", "app"))
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
@@ -220,6 +222,7 @@ CoApp::CoApp(AppOptions options, struct CoAppSeam seam)
       m_diag_flag(0)
 #endif
       ,
+      m_net(std::make_unique<NetworkState>()),
       m_shutdown(std::make_shared<ShutdownSignal>()) {
     m_registry = MakeRegistry(m_options);
     auto registered = _RegisterAppObject();
@@ -229,16 +232,16 @@ CoApp::CoApp(AppOptions options, struct CoAppSeam seam)
     /**
      * 测试缝装配：显式注入宿主与出站发送；路由/策略仍来自 AppOptions。
      */
-    m_network_host = std::move(seam.host);
-    m_seam_network_source = std::move(seam.network_source);
-    m_seam_host = true;
-    m_runtime = std::make_shared<AppRuntimeState>();
-    m_runtime->seam_send = std::move(seam.rpc_send);
-    m_runtime->rpc_policy = m_options.RpcPolicyPtr();
-    m_runtime->dynamic_routes = m_options.DynamicRoutes();
-    m_runtime->local_identity = m_options.LocalIdentity();
+    m_net->host = std::move(seam.host);
+    m_net->seam_network_source = std::move(seam.network_source);
+    m_net->seam_host = true;
+    m_net->runtime = std::make_shared<AppRuntimeState>();
+    m_net->runtime->seam_send = std::move(seam.rpc_send);
+    m_net->runtime->rpc_policy = m_options.RpcPolicyPtr();
+    m_net->runtime->dynamic_routes = m_options.DynamicRoutes();
+    m_net->runtime->local_identity = m_options.LocalIdentity();
     for (const auto& r : m_options.StaticRoutes())
-        m_runtime->routes.emplace(r.service_name, r.address);
+        m_net->runtime->routes.emplace(r.service_name, r.address);
 }
 
 std::shared_ptr<CoApp> MakeCoAppForTest(AppOptions options, CoAppSeam seam) {
@@ -267,6 +270,11 @@ result<bbt::infra::rpc::Response> DispatchInboundForTest(
  */
 CoApp::~CoApp() = default;
 
+std::shared_ptr<const detail::RegisteredType> CoApp::_FindRegisteredType(const std::type_info& type) const {
+    std::lock_guard lock(m_registry->Mutex());
+    return m_registry->FindCppTypeLocked(type);
+}
+
 RegistryStats CoApp::GetRegistryStats() const noexcept {
     return m_registry->Stats();
 }
@@ -274,10 +282,10 @@ RegistryStats CoApp::GetRegistryStats() const noexcept {
 DispatcherStats CoApp::GetDispatcherStats() const noexcept {
     std::shared_ptr<InboundDispatcher> dispatcher;
     {
-        std::lock_guard<std::mutex> lock(m_runtime->mtx);
-        dispatcher = m_runtime->dispatcher;
+        std::lock_guard<std::mutex> lock(m_net->runtime->mtx);
+        dispatcher = m_net->runtime->dispatcher;
     }
-    return dispatcher ? dispatcher->Stats() : m_dispatcher_totals->Stats();
+    return dispatcher ? dispatcher->Stats() : m_net->dispatcher_totals->Stats();
 }
 
 result<void> CoApp::_RegisterAppObject() {
@@ -561,35 +569,35 @@ CoApp::_BorrowNetworkSource(bbt::co::Deadline deadline) {
         return Source::err(MakeError(ErrorCode::Closed, "network owner is not starting or running"));
     if (std::chrono::steady_clock::now() >= deadline)
         return Source::err(MakeError(ErrorCode::TimedOut, "network source startup deadline expired"));
-    if (!m_default_host) {
-        if (!m_network_host || !m_seam_network_source)
+    if (!m_net->default_host) {
+        if (!m_net->host || !m_net->seam_network_source)
             return Source::err(MakeError(ErrorCode::RuntimeUnavailable, "no shared network source installed"));
-        if (auto closed = m_network_host->CloseReason())
+        if (auto closed = m_net->host->CloseReason())
             return Source::err(std::move(*closed));
-        return Source::ok(m_seam_network_source);
+        return Source::ok(m_net->seam_network_source);
     }
 
     if (state == AppState::Starting) {
-        if (auto created = m_default_host->Create(); !created)
+        if (auto created = m_net->default_host->Create(); !created)
             return Source::err(std::move(created.error()));
-        m_network_needed.store(true);
-        if (auto dialer = m_default_host->Dialer())
+        m_net->network_needed.store(true);
+        if (auto dialer = m_net->default_host->Dialer())
             return Source::ok(std::move(dialer));
         return Source::err(MakeError(ErrorCode::Closed, "shared dialer is closed"));
     }
 
-    if (auto closed = m_default_host->CloseReason())
+    if (auto closed = m_net->default_host->CloseReason())
         return Source::err(std::move(*closed));
-    if (!m_network_published) {
+    if (!m_net->network_published) {
         if (auto valid = _ValidateNetworkConfig(); !valid)
             return Source::err(std::move(valid.error()));
         if (auto started = bbt_co_await _StartNetworkPhase(deadline); !started)
             return Source::err(std::move(started.error()));
     }
-    auto engine = m_default_host->SharedEngine();
+    auto engine = m_net->default_host->SharedEngine();
     if (!engine || engine->Phase() != bbt::infra::net::EnginePhase::Running)
         return Source::err(MakeError(ErrorCode::RuntimeUnavailable, "shared engine is not running"));
-    return Source::ok(m_default_host->Dialer());
+    return Source::ok(m_net->default_host->Dialer());
 }
 
 bbt_co_async result<void> CoApp::CoStartObject(const ObjectHandle& handle, const LifecycleOptions& life) {
@@ -684,7 +692,7 @@ result<ObjectKind> CoApp::_BeginObjectTransition(const ObjectHandle& handle, Obj
                 entry->stop_signal.reset();
             }
             ++entry->dispatch_epoch;
-            static_cast<CoServiceBase*>(entry->object.get())->_BindNetwork(m_runtime);
+            static_cast<CoServiceBase*>(entry->object.get())->_BindNetwork(m_net->runtime);
         }
         auto events = m_registry->SetStateLocked(*entry, start ? ObjectState::Starting : ObjectState::Pausing);
         lk.unlock();
@@ -698,8 +706,8 @@ result<void> CoApp::_FinishObjectTransition(const ObjectHandle& handle, ObjectTr
     const auto& id = handle.Id();
     if (transition == ObjectTransition::Start && kind == ObjectKind::Service) {
         if (outcome) {
-            std::lock_guard lock(m_net_mtx);
-            if (auto dispatcher = m_runtime->GetDispatcher())
+            std::lock_guard lock(m_net->publication_mutex);
+            if (auto dispatcher = m_net->runtime->GetDispatcher())
                 outcome = _PublishService(id, *dispatcher);
         }
         if (!outcome) {
@@ -795,7 +803,7 @@ bbt_co_async result<void> CoApp::CoStart(const LifecycleOptions& life) {
     const auto deadline = m_registry->ResolveDeadline(life);
     StartProgress startup;
 
-    if (m_network_host != nullptr && _NeedsNetwork()) {
+    if (m_net->host != nullptr && _NeedsNetwork()) {
         if (auto r = _ValidateNetworkConfig(); !r) {
             _RecordLifecycleFailure(m_self.Id(), 0, "start", "validate", r.error());
             _RollbackStart(startup.started, deadline);
@@ -817,7 +825,7 @@ bbt_co_async result<void> CoApp::CoStart(const LifecycleOptions& life) {
     /**
      * 分发表与网络相位分离；无监听也能调用已就绪的实例。
      */
-    if (m_network_host != nullptr && _NeedsNetwork()) {
+    if (m_net->host != nullptr && _NeedsNetwork()) {
         if (auto r = _ValidateNetworkConfig(); !r) {
             _RollbackStart(startup.started, deadline);
             return r;
@@ -910,7 +918,7 @@ bbt_co_async result<void> CoApp::CoStopObject(const ObjectHandle& handle, const 
 result<void> CoApp::_StopImpl(const LifecycleOptions& life) {
     if (m_registry->IsManagedTaskExecution())
         return result<void>::err(MakeError(ErrorCode::InvalidContext, "Stop: managed task cannot wait for its own drain"));
-    if (m_registry->IsInboundExecution() || (m_network_host && m_network_host->IsCurrentHandler()))
+    if (m_registry->IsInboundExecution() || (m_net->host && m_net->host->IsCurrentHandler()))
         return result<void>::err(MakeError(ErrorCode::InvalidContext, "Stop: inbound handler cannot wait for itself"));
     if (m_lifecycle_active.exchange(true, std::memory_order_acq_rel))
         return result<void>::err(MakeError(ErrorCode::Overloaded,
@@ -947,17 +955,17 @@ result<void> CoApp::_StopImpl(const LifecycleOptions& life) {
      * Close 打断后不能由业务对象的租约推断宿主在途归零（例如 HTTP handler
      * 不借 Service）。先用本轮期限确认协议 owner 与 handler 已释放，再清理业务对象。
      */
-    if (m_network_host != nullptr) {
-        if (m_network_host->CloseReason() || (s == AppState::StopIncomplete && !m_network_published)) {
-            m_runtime->Release();
+    if (m_net->host != nullptr) {
+        if (m_net->host->CloseReason() || (s == AppState::StopIncomplete && !m_net->network_published)) {
+            m_net->runtime->Release();
             if (!(bbt_co_await _CloseNetwork(deadline, reason))) {
                 m_state.store(AppState::StopIncomplete);
                 return result<void>::ok();
             }
             network_closed = true;
         } else {
-            m_network_host->StopAccepting();
-            if (auto drained = bbt_co_await m_network_host->WaitHandlersDone(deadline); !drained) {
+            m_net->host->StopAccepting();
+            if (auto drained = bbt_co_await m_net->host->WaitHandlersDone(deadline); !drained) {
                 LifecycleFailure f;
                 f.object_id = Handle().Id();
                 f.operation = "stop";
@@ -969,15 +977,15 @@ result<void> CoApp::_StopImpl(const LifecycleOptions& life) {
                     std::lock_guard<std::mutex> lk(m_registry->Mutex());
                     m_registry->RecordFailure(std::move(f));
                 }
-                m_runtime->Release();
-                m_network_host->Close(std::move(drained.error()));
+                m_net->runtime->Release();
+                m_net->host->Close(std::move(drained.error()));
                 m_state.store(AppState::StopIncomplete);
                 return result<void>::ok();
             }
         }
     }
 
-    m_runtime->Release();
+    m_net->runtime->Release();
     _StopAll(deadline);
     network_closed = network_closed || (bbt_co_await _CloseNetwork(deadline, reason));
     const bool incomplete = !network_closed || !m_registry->PendingCleanup().empty();
@@ -1101,9 +1109,9 @@ void CoApp::_RollbackStart(const std::vector<ObjectId>& started,
             std::lock_guard<std::mutex> lk(m_registry->Mutex());
             m_state.store(AppState::Stopping);
         }
-        m_runtime->Release();
+        m_net->runtime->Release();
         const bool network_closed = bbt_co_await _CloseNetwork(deadline, MakeError(ErrorCode::Closed, "framework start rolled back"));
-        m_network_published = false;
+        m_net->network_published = false;
         if (started.empty()) {
             m_state.store(network_closed ? AppState::Stopped : AppState::StopIncomplete);
             return;
@@ -1359,7 +1367,7 @@ result<void> CoApp::_DestroyService(const ObjectId& id,
     });
     bool uninstall_hook_done;
     {
-        std::unique_lock publication_lock(m_net_mtx);
+        std::unique_lock publication_lock(m_net->publication_mutex);
         std::unique_lock<std::mutex> lk(m_registry->Mutex());
         auto r = m_registry->BeginDestroyLocked(id);
         if (!r)
@@ -1373,7 +1381,7 @@ result<void> CoApp::_DestroyService(const ObjectId& id,
         m_registry->RevokeObserversOfLocked(id);
         auto ev = m_registry->SetStateLocked(*e, uninstall ? ObjectState::Uninstalling : ObjectState::Stopping);
         lk.unlock();
-        m_runtime->RemoveDispatch(service_address);
+        m_net->runtime->RemoveDispatch(service_address);
         publication_lock.unlock();
         m_registry->DispatchEvents(std::move(ev));
     }
@@ -1414,8 +1422,8 @@ result<void> CoApp::_FinishService(const ObjectId& id, const char* operation,
         }
     }
     {
-        std::lock_guard<std::mutex> lk(m_net_mtx);
-        m_service_descriptions.erase(id);
+        std::lock_guard<std::mutex> lk(m_net->publication_mutex);
+        m_net->service_descriptions.erase(id);
     }
     _FinishObject(id);
     return result<void>::ok();
@@ -1898,13 +1906,13 @@ result<ObjectHandle> CoApp::_InstallServiceImpl(
         }
     });
     {
-        std::unique_lock publication_lock(m_net_mtx);
+        std::unique_lock publication_lock(m_net->publication_mutex);
         std::unique_lock<std::mutex> lk(m_registry->Mutex());
         if (IsStopState(m_state.load()))
             return Installed::err(MakeError(ErrorCode::Closed, "InstallService: app is stopping or stopped"));
         if (m_registry->FindServiceLocked(service_name))
             return Installed::err(MakeError(ErrorCode::InvalidArgument, "InstallService: duplicate service '" + service_name + "'"));
-        for (const auto& existing : m_service_descriptions)
+        for (const auto& existing : m_net->service_descriptions)
             if (existing.second->options.ServiceAddress() == service_options.ServiceAddress())
                 return Installed::err(MakeError(ErrorCode::InvalidArgument, "InstallService: duplicate service address '" + service_options.ServiceAddress() + "'"));
         for (const auto& method : description->table->methods()) {
@@ -1928,7 +1936,7 @@ result<ObjectHandle> CoApp::_InstallServiceImpl(
         id = e->id;
         e->service_address = service_options.ServiceAddress();
         m_registry->BeginOpLocked(*e);
-        m_service_descriptions.emplace(id, description);
+        m_net->service_descriptions.emplace(id, description);
         svc_handle = m_registry->MakeHandleLocked(*e);
         obj->_Bind(svc_handle);
         auto ev = m_registry->SetStateLocked(*e, ObjectState::Installing);
@@ -2321,11 +2329,11 @@ result<void> CoApp::_UnbindComponentImpl(
 }
 
 bbt_co_async bool CoApp::_CloseNetwork(bbt::co::Deadline deadline, Error reason) {
-    if (!m_network_host)
+    if (!m_net->host)
         return true;
-    if (!m_network_host->CloseReason())
-        m_network_host->Close(std::move(reason));
-    auto closed = bbt_co_await m_network_host->CoWaitOwnersReleased(deadline);
+    if (!m_net->host->CloseReason())
+        m_net->host->Close(std::move(reason));
+    auto closed = bbt_co_await m_net->host->CoWaitOwnersReleased(deadline);
     if (closed)
         return true;
     const auto handle = Handle();
@@ -2390,8 +2398,8 @@ result<void> CoApp::_ValidateRoleTypeLocked(
 void CoApp::_ReplaceServiceMethodsLocked(
     const detail::RegistryEntry& service,
     std::shared_ptr<const RpcMethodTable> table) {
-    m_service_descriptions.at(service.id)->table = table;
-    if (auto dispatcher = m_runtime->GetDispatcher())
+    m_net->service_descriptions.at(service.id)->table = table;
+    if (auto dispatcher = m_net->runtime->GetDispatcher())
         dispatcher->UpdateServiceMethods(service.service_address, std::move(table));
 }
 
@@ -2405,14 +2413,14 @@ result<void> CoApp::_PublishComponentMethod(const ObjectHandle& service, RpcMeth
         return result<void>::err(MakeError(
             ErrorCode::InvalidArgument, "PublishComponentMethod: role and component type are required"));
 
-    std::lock_guard<std::mutex> publication_lock(m_net_mtx);
+    std::lock_guard<std::mutex> publication_lock(m_net->publication_mutex);
     std::lock_guard<std::mutex> lk(m_registry->Mutex());
     auto resolved = _ResolvePublicationServiceLocked(service);
     if (!resolved)
         return result<void>::err(std::move(resolved.error()));
     auto* entry = resolved.value();
-    auto desc_it = m_service_descriptions.find(entry->id);
-    if (desc_it == m_service_descriptions.end())
+    auto desc_it = m_net->service_descriptions.find(entry->id);
+    if (desc_it == m_net->service_descriptions.end())
         return result<void>::err(MakeError(
             ErrorCode::NotFound, "PublishComponentMethod: service description not found"));
     auto& desc = *desc_it->second;
@@ -2457,14 +2465,14 @@ result<void> CoApp::UnpublishMethod(const ObjectHandle& service, std::string_vie
         return result<void>::err(MakeError(
             ErrorCode::InvalidArgument, "UnpublishMethod: method name must not be empty"));
 
-    std::lock_guard<std::mutex> publication_lock(m_net_mtx);
+    std::lock_guard<std::mutex> publication_lock(m_net->publication_mutex);
     std::lock_guard<std::mutex> lk(m_registry->Mutex());
     auto resolved = _ResolvePublicationServiceLocked(service);
     if (!resolved)
         return result<void>::err(std::move(resolved.error()));
     auto* entry = resolved.value();
-    auto desc_it = m_service_descriptions.find(entry->id);
-    if (desc_it == m_service_descriptions.end())
+    auto desc_it = m_net->service_descriptions.find(entry->id);
+    if (desc_it == m_net->service_descriptions.end())
         return result<void>::err(MakeError(
             ErrorCode::NotFound, "UnpublishMethod: service description not found"));
 
@@ -2479,7 +2487,7 @@ result<void> CoApp::UnpublishMethod(const ObjectHandle& service, std::string_vie
 
 result<std::vector<PublishedMethodInfo>> CoApp::PublishedMethods(const ObjectHandle& service) const {
     using Snapshot = result<std::vector<PublishedMethodInfo>>;
-    std::lock_guard<std::mutex> publication_lock(m_net_mtx);
+    std::lock_guard<std::mutex> publication_lock(m_net->publication_mutex);
     std::lock_guard<std::mutex> lk(m_registry->Mutex());
     auto resolved = m_registry->ResolveHandleLocked(service);
     if (!resolved)
@@ -2488,8 +2496,8 @@ result<std::vector<PublishedMethodInfo>> CoApp::PublishedMethods(const ObjectHan
     if (entry->kind != ObjectKind::Service)
         return Snapshot::err(MakeError(
             ErrorCode::InvalidArgument, "PublishedMethods: handle must reference a Service"));
-    auto desc_it = m_service_descriptions.find(entry->id);
-    if (desc_it == m_service_descriptions.end())
+    auto desc_it = m_net->service_descriptions.find(entry->id);
+    if (desc_it == m_net->service_descriptions.end())
         return Snapshot::err(MakeError(
             ErrorCode::NotFound, "PublishedMethods: service description not found"));
     std::vector<PublishedMethodInfo> methods;

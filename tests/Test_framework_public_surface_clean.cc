@@ -3,7 +3,7 @@
  *
  * 判据分两层，均不依赖「跑起来能连上」：
  * 1) 编译层对照：编译公开聚合头 Framework.hpp 和宿主入口，验证保留的接线可用，
- *    且 CoApp 无已移除的占位接口；
+ *    已移除的占位及测试入口不可调用，公开头不直接包含原生等待头；
  * 2) 文本层缺席：扫描 bbt/framework/ 的产品源码与 CMake，断言旧面零命中：
  *    旧 RPC 面（LegacyHeaders/x-bbt 信封头族/RpcEnvelope/RpcAddress/
  *    RpcInboundBridge/RpcEgressProfile/HttpEgress/双桥安装入口/旧能力宏）
@@ -24,9 +24,9 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
-#include <regex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -74,8 +74,13 @@ CHECK_REMOVED_MEMBER(fw::CoApp, EntityRegister, &T::template REMOVED_NAME(CoRegi
 CHECK_REMOVED_MEMBER(fw::CoApp, EntityUninstall, &T::template REMOVED_NAME(CoUninstall, Actor) < int >);
 CHECK_REMOVED_MEMBER(fw::AppObjectAddress, EntityAddress, T::Actor(std::string{}, std::string{}));
 CHECK_REMOVED_MEMBER(fw::AppObjectAddress, EntityAddressWithApp, T::Actor(std::string{}, std::string{}, std::string{}));
+CHECK_REMOVED_MEMBER(fw::CoApp, LegacyRegistry, std::declval<const T&>().RegistryForTest());
+CHECK_REMOVED_MEMBER(fw::OrderedSession, LegacyOpen, T::OpenForTest(std::declval<const fw::OrderedGrant&>(), std::uint64_t{}));
 #undef CHECK_REMOVED_MEMBER
 #undef REMOVED_NAME
+
+static_assert(std::string_view(BBT_FRAMEWORK_NATIVE_WAIT_HEADERS).empty(),
+              "public headers directly including native wait primitives:" BBT_FRAMEWORK_NATIVE_WAIT_HEADERS);
 
 template <class T, class = void> struct HasSetLimits4 : std::false_type {};
 template <class T>
@@ -293,12 +298,6 @@ BOOST_AUTO_TEST_CASE(legacy_tokens_absent_from_product_sources) {
                                 file.string() << " still contains " << f.label);
         }
     }
-}
-
-BOOST_AUTO_TEST_CASE(host_runtime_header_does_not_include_native_wait_primitives) {
-    const auto text = ReadAll(fs::path(kSourceRoot) / "bbt/framework/HostRuntime.hpp");
-    const std::regex include(R"((^|\n)[ \t]*#[ \t]*include[ \t]*<[ \t]*(mutex|shared_mutex|condition_variable|thread|future)[ \t]*>)");
-    BOOST_CHECK(!std::regex_search(text, include));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

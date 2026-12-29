@@ -10,7 +10,7 @@ RedisNetResource::~RedisNetResource() noexcept {
 }
 
 bool RedisNetResource::IsClosed() const noexcept {
-    return !std::atomic_load(&m_client);
+    return !LoadClient();
 }
 
 result<void> RedisNetResource::OnStart() {
@@ -28,6 +28,10 @@ result<void> RedisNetResource::OnStart() {
 result<void> RedisNetResource::OnStop(bbt::co::Deadline) {
     CloseClient();
     return result<void>::ok();
+}
+
+std::shared_ptr<bbt::infra::redis::CoRedisCli> RedisNetResource::LoadClient() const noexcept {
+    return std::atomic_load(&m_client);
 }
 
 void RedisNetResource::CloseClient() noexcept {

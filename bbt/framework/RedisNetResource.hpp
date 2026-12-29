@@ -74,7 +74,7 @@ public:
         static_assert(!std::is_reference_v<Return>, "WithClient requires a value result");
         using Value = std::remove_cv_t<Return>;
         using Result = typename detail::RedisCallbackResult<Value>::Type;
-        const auto client = std::atomic_load(&m_client);
+        const auto client = LoadClient();
         if (!client)
             return Result::err(MakeError(ErrorCode::Closed, "Redis component is not open"));
         if constexpr (std::is_same_v<Value, Result>) {
@@ -98,6 +98,7 @@ protected:
     result<void> OnStop(bbt::co::Deadline deadline) override;
 
 private:
+    std::shared_ptr<bbt::infra::redis::CoRedisCli> LoadClient() const noexcept;
     void CloseClient() noexcept;
 
     const Options m_options;

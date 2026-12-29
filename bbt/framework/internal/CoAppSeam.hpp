@@ -82,13 +82,15 @@ result<bbt::infra::rpc::Response> DispatchInboundForTest(
     CoApp& app,
     const bbt::infra::rpc::Request& request);
 
-/// 访问真实 Registry，供测试在其锁内断言簿记不变量。
+/**
+ * 访问真实 Registry，供测试在其锁内断言簿记不变量。
+ */
 std::shared_ptr<detail::Registry> RegistryForTest(const CoApp& app);
 
-/// 指定首个待分配序号，以测试序号空间上界。
-inline result<OrderedSession::SPtr> OpenOrderedSessionForTest(
-    const OrderedGrant& grant, std::uint64_t first_sequence) {
-    return OrderedSession::OpenForTest(grant, first_sequence);
-}
+/**
+ * 指定首个待分配序号（至少为 1），以测试序号空间上界。
+ */
+result<OrderedSession::SPtr> OpenOrderedSessionForTest(
+    const OrderedGrant& grant, std::uint64_t first_sequence);
 
-} // namespace bbt::framework
+}

@@ -10,10 +10,9 @@
 
 #include <chrono>
 #include <cstdint>
-#include <mutex>
+#include <memory>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 #include <bbt/framework/Result.hpp>
@@ -21,12 +20,9 @@
 namespace bbt::framework {
 
 /**
- * @brief 一次权威发现结果的不可变视图（provider 发布、数据面消费）。
+ * @brief 一次权威发现结果的不可变视图（provider 发布、数据面消费；revision 不跨 provider 比较）。
  */
 struct DynamicRouteSnapshot {
-    /**
-     * 注册中心 revision；不跨 provider 比较
-     */
     std::uint64_t revision{0};
     std::chrono::steady_clock::time_point observed_at{};
     std::vector<std::string> endpoints;
@@ -47,6 +43,7 @@ public:
     explicit DynamicRouteTable(
         std::chrono::milliseconds stale_limit = std::chrono::seconds{5});
 
+    ~DynamicRouteTable();
     DynamicRouteTable(const DynamicRouteTable&) = delete;
     DynamicRouteTable& operator=(const DynamicRouteTable&) = delete;
 
@@ -81,18 +78,9 @@ public:
     bool HasService(std::string_view service) const noexcept;
 
 private:
-    struct Entry {
-        DynamicRouteSnapshot snapshot;
-        std::size_t next{0};
-        bool unavailable{false};
-    };
-
+    struct State;
     const std::chrono::milliseconds m_stale_limit;
-    mutable std::mutex m_mtx;
-    /**
-     * round-robin 游标随解析推进，故 const Resolve 仍需可变表。
-     */
-    mutable std::unordered_map<std::string, Entry> m_entries;
+    std::unique_ptr<State> m_state;
 };
 
-} // namespace bbt::framework
+}

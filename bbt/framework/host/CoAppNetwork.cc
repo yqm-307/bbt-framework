@@ -1,6 +1,8 @@
-#include <bbt/framework/CoApp.hpp>
+#include <bbt/framework/internal/CoAppNetworkState.hpp>
 
 #include <algorithm>
+#include <map>
+#include <mutex>
 
 #include <bbt/framework/internal/AppRuntimeState.hpp>
 #include <bbt/framework/internal/InfraHttpHost.hpp>
@@ -9,14 +11,14 @@
 namespace bbt::framework {
 
 result<void> CoApp::_ValidateNetworkConfig() const {
-    if (!m_network_host)
+    if (!m_net->host)
         return result<void>::err(MakeError(ErrorCode::InvalidArgument,
                                            "CoApp: network host is not configured"));
     if (m_options.ListenUri() && m_options.ListenAddr().host.empty())
         return result<void>::err(MakeError(ErrorCode::InvalidArgument,
                                            "CoApp: listen host is empty"));
     const bool protocol_enabled =
-        m_default_host == nullptr || m_options.ListenUri().has_value() ||
+        m_net->default_host == nullptr || m_options.ListenUri().has_value() ||
         !m_options.StaticRoutes().empty() || m_options.DynamicRoutes() != nullptr ||
         !m_options.LocalIdentity().empty();
     if (!protocol_enabled)
@@ -46,8 +48,8 @@ result<void> CoApp::_ValidateNetworkConfig() const {
 }
 
 bool CoApp::_NeedsNetwork() const noexcept {
-    return m_seam_host || m_options.ListenUri().has_value() ||
-           !m_options.StaticRoutes().empty() || m_options.DynamicRoutes() || m_network_needed.load();
+    return m_net->seam_host || m_options.ListenUri().has_value() ||
+           !m_options.StaticRoutes().empty() || m_options.DynamicRoutes() || m_net->network_needed.load();
 }
 
 result<void> CoApp::_PublishService(const ObjectId& id, InboundDispatcher& dispatcher) {
@@ -56,7 +58,7 @@ result<void> CoApp::_PublishService(const ObjectId& id, InboundDispatcher& dispa
     if (!e || e->gate_closed || (e->state != ObjectState::Running && e->state != ObjectState::Starting))
         return result<void>::ok();
     const auto& name = e->service_address;
-    const auto& description = m_service_descriptions.at(id);
+    const auto& description = m_net->service_descriptions.at(id);
     const auto& ordered = description->options.OrderedIngress();
     if (ordered.enabled && !description->ordered_ingress) {
         auto ingress = OrderedIngress::Create(OrderedIngressConfig{
@@ -64,7 +66,7 @@ result<void> CoApp::_PublishService(const ObjectId& id, InboundDispatcher& dispa
             ordered.max_cached_result_bytes});
         if (!ingress)
             return result<void>::err(std::move(ingress.error()));
-        for (const auto& g : m_pending_ordered_grants) {
+        for (const auto& g : m_net->pending_ordered_grants) {
             if (g.service == name)
                 if (auto r = ingress.value()->GrantStream(g); !r)
                     return r;
@@ -88,8 +90,8 @@ result<void> CoApp::_PublishService(const ObjectId& id, InboundDispatcher& dispa
 
 result<void> CoApp::_PublishDispatch() {
     auto dispatcher = std::make_shared<InboundDispatcher>(
-        std::map<std::string, InboundDispatcher::ServiceBinding>{}, m_dispatcher_totals);
-    std::lock_guard publication_lock(m_net_mtx);
+        std::map<std::string, InboundDispatcher::ServiceBinding>{}, m_net->dispatcher_totals);
+    std::lock_guard publication_lock(m_net->publication_mutex);
     std::vector<ObjectId> services;
     {
         std::lock_guard lock(m_registry->Mutex());
@@ -99,35 +101,36 @@ result<void> CoApp::_PublishDispatch() {
         if (auto r = _PublishService(id, *dispatcher); !r)
             return r;
 
-    m_runtime->Publish(std::move(dispatcher));
+    m_net->runtime->Publish(std::move(dispatcher));
     return result<void>::ok();
 }
 
 bbt_co_async result<void> CoApp::_StartNetworkPhase(bbt::co::Deadline deadline) {
-    auto r = m_network_host->Create();
+    auto r = m_net->host->Create();
     if (r)
-        r = bbt_co_await m_network_host->Start(deadline);
+        r = bbt_co_await m_net->host->Start(deadline);
     if (!r)
         return r;
-    m_network_published = true;
+    m_net->network_published = true;
     return result<void>::ok();
 }
 
 result<bbt::infra::rpc::Response> CoApp::dispatch_inbound(
     const bbt::infra::rpc::Request& request) {
-    return m_runtime->Dispatch(request);
+    return m_net->runtime->Dispatch(request);
 }
 
 result<void> CoApp::grant_ordered_stream(OrderedGrant grant) {
-    std::lock_guard<std::mutex> lk(m_net_mtx);
+    std::lock_guard<std::mutex> lk(m_net->publication_mutex);
     if (m_state.load() != AppState::Created)
         return result<void>::err(MakeError(
             ErrorCode::Closed,
             "grant_ordered_stream: registration closed (app already started)"));
-    auto it = std::find_if(m_service_descriptions.begin(), m_service_descriptions.end(), [&](const auto& entry) {
+    const auto& descriptions = m_net->service_descriptions;
+    auto it = std::find_if(descriptions.begin(), descriptions.end(), [&](const auto& entry) {
         return entry.second->options.ServiceAddress() == grant.service;
     });
-    if (it == m_service_descriptions.end())
+    if (it == descriptions.end())
         return result<void>::err(MakeError(
             ErrorCode::NotFound,
             "grant_ordered_stream: service '" + grant.service +
@@ -141,7 +144,7 @@ result<void> CoApp::grant_ordered_stream(OrderedGrant grant) {
     /**
      * 重复登记相同授权不报错。同一条流的授权内容若不同，则返回 StreamRejected；不同流互不影响。
      */
-    for (const auto& existing : m_pending_ordered_grants) {
+    for (const auto& existing : m_net->pending_ordered_grants) {
         if (!SameOrderedStreamId(existing, grant))
             continue;
         if (existing == grant)
@@ -151,13 +154,12 @@ result<void> CoApp::grant_ordered_stream(OrderedGrant grant) {
             "grant_ordered_stream: conflicting grant for stream '" +
                 grant.service + "/" + grant.actor_key + "'"));
     }
-    m_pending_ordered_grants.push_back(std::move(grant));
+    m_net->pending_ordered_grants.push_back(std::move(grant));
     return result<void>::ok();
 }
 
 std::string CoApp::BoundEndpoint() const {
-    return m_default_host ? m_default_host->bound_endpoint()
-                          : std::string{};
+    return m_net->default_host ? m_net->default_host->bound_endpoint() : std::string{};
 }
 
 }

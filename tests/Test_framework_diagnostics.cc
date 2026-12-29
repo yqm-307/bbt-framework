@@ -518,21 +518,22 @@ BOOST_AUTO_TEST_CASE(actor_dispatch_timeout_keeps_running_relation_until_exit) {
         auto* service = static_cast<GatedService*>(owner.get());
         auto gate = service->gate;
         const auto release_on_exit = boost::scope::make_scope_exit([gate]() noexcept { gate->release.Notify(); });
-        fw::InboundDispatcher::ServiceEntry entry;
-        entry.options = options;
-        entry.instance = service;
-        entry.service_generation = service_generation;
-        entry.table = std::make_shared<const fw::RpcMethodTable>(fw::BuildMethodTable<GatedService>());
+        auto description = std::make_shared<const fw::InboundDispatcher::ServiceDescription>(
+            fw::InboundDispatcher::ServiceDescription{
+                options, std::make_shared<const fw::RpcMethodTable>(fw::BuildMethodTable<GatedService>()), {}});
+        fw::InboundDispatcher::ServiceTarget target{};
+        target.instance = service;
+        target.service_generation = service_generation;
 
         /**
          * 用执行租约的退出点确认关系已收口，并让超时后的任务继续持有受管实例。
          */
-        entry.lease_release = [owner, gate] {
+        target.lease_release = [owner, gate] {
             if (++gate->settled_count == 2)
                 gate->settled.Notify();
         };
-        std::map<std::string, fw::InboundDispatcher::ServiceEntry> services;
-        services.emplace(GatedService::kServiceName, std::move(entry));
+        std::map<std::string, fw::InboundDispatcher::ServiceBinding> services;
+        services.emplace(GatedService::kServiceName, fw::InboundDispatcher::ServiceBinding{std::move(description), std::move(target)});
         fw::InboundDispatcher dispatcher(std::move(services));
 
         const auto payload = fw::CoRpcReq::From(std::tuple{std::string("actor")});
@@ -621,17 +622,18 @@ BOOST_AUTO_TEST_CASE(dispatch_local_attempt_id_and_actor_serial_child_scope) {
             gate->second_release.Notify();
             gate->child_finished.Notify();
         });
-        fw::InboundDispatcher::ServiceEntry entry;
-        entry.options = options;
-        entry.instance = service;
-        entry.service_generation = service_generation;
-        entry.table = std::make_shared<const fw::RpcMethodTable>(fw::BuildMethodTable<AttemptService>());
-        entry.lease_release = [owner, gate] {
+        auto description = std::make_shared<const fw::InboundDispatcher::ServiceDescription>(
+            fw::InboundDispatcher::ServiceDescription{
+                options, std::make_shared<const fw::RpcMethodTable>(fw::BuildMethodTable<AttemptService>()), {}});
+        fw::InboundDispatcher::ServiceTarget target{};
+        target.instance = service;
+        target.service_generation = service_generation;
+        target.lease_release = [owner, gate] {
             if (gate->released_leases.fetch_add(1, std::memory_order_relaxed) + 1 == 2)
                 gate->all_leases_released.Notify();
         };
-        std::map<std::string, fw::InboundDispatcher::ServiceEntry> services;
-        services.emplace(AttemptService::kServiceName, std::move(entry));
+        std::map<std::string, fw::InboundDispatcher::ServiceBinding> services;
+        services.emplace(AttemptService::kServiceName, fw::InboundDispatcher::ServiceBinding{std::move(description), std::move(target)});
         auto dispatcher = std::make_shared<fw::InboundDispatcher>(std::move(services));
 
         const auto payload = fw::CoRpcReq::From(std::tuple{std::string("actor")});

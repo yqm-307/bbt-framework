@@ -154,11 +154,7 @@ template <class S>
 bbt_co_async result<void> CoApp::CoInstallService(std::string instance_name, ServiceOptions options) {
     if (auto ctx = _CheckCoContext(); !ctx)
         return result<void>::err(std::move(ctx.error()));
-    std::shared_ptr<const detail::RegisteredType> registered;
-    {
-        std::lock_guard lk(m_registry->Mutex());
-        registered = m_registry->FindCppTypeLocked(typeid(S));
-    }
+    const auto registered = _FindRegisteredType(typeid(S));
     auto installed = [&] {
         if (registered)
             return _InstallServiceImpl(*registered, std::move(instance_name), std::move(options));

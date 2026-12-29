@@ -9,6 +9,8 @@
 #include <bbt/framework/DynamicRouteTable.hpp>
 
 #include <algorithm>
+#include <mutex>
+#include <unordered_map>
 #include <utility>
 
 namespace bbt::framework {
@@ -19,10 +21,25 @@ std::string RouteKey(std::string_view service) {
     return std::string(service);
 }
 
-} // namespace
+}
+
+struct DynamicRouteTable::State {
+    struct Entry {
+        DynamicRouteSnapshot snapshot;
+        std::size_t next{0};
+        bool unavailable{false};
+    };
+
+    std::mutex mutex;
+
+    /* Resolve 也在锁下推进 round-robin 游标。 */
+    std::unordered_map<std::string, Entry> entries;
+};
 
 DynamicRouteTable::DynamicRouteTable(std::chrono::milliseconds stale_limit)
-    : m_stale_limit(stale_limit) {}
+    : m_stale_limit(stale_limit), m_state(std::make_unique<State>()) {}
+
+DynamicRouteTable::~DynamicRouteTable() = default;
 
 result<void> DynamicRouteTable::Replace(
     std::string service, std::uint64_t revision,
@@ -48,15 +65,12 @@ result<void> DynamicRouteTable::Replace(
             unique.push_back(std::move(ep));
     }
 
-    Entry fresh;
-    fresh.snapshot.revision = revision;
-    fresh.snapshot.observed_at = std::chrono::steady_clock::now();
-    fresh.snapshot.endpoints = std::move(unique);
+    DynamicRouteSnapshot fresh{revision, std::chrono::steady_clock::now(), std::move(unique)};
 
-    std::lock_guard<std::mutex> lk(m_mtx);
-    auto& entry = m_entries[std::move(service)];
-    const bool same_view = entry.snapshot.endpoints == fresh.snapshot.endpoints;
-    entry.snapshot = std::move(fresh.snapshot);
+    std::lock_guard<std::mutex> lk(m_state->mutex);
+    auto& entry = m_state->entries[std::move(service)];
+    const bool same_view = entry.snapshot.endpoints == fresh.endpoints;
+    entry.snapshot = std::move(fresh);
     if (!same_view)
         entry.next = 0;
     entry.unavailable = false;
@@ -66,14 +80,14 @@ result<void> DynamicRouteTable::Replace(
 result<std::string> DynamicRouteTable::Resolve(
     std::string_view service) const {
     const std::string key = RouteKey(service);
-    std::lock_guard<std::mutex> lk(m_mtx);
-    const auto it = m_entries.find(key);
-    if (it == m_entries.end())
+    std::lock_guard<std::mutex> lk(m_state->mutex);
+    const auto it = m_state->entries.find(key);
+    if (it == m_state->entries.end())
         return result<std::string>::err(MakeError(
             ErrorCode::NotFound,
             "DynamicRouteTable::Resolve: service '" + key +
                 "' is not published by any provider"));
-    Entry& entry = it->second;
+    auto& entry = it->second;
     if (entry.unavailable)
         return result<std::string>::err(MakeError(
             ErrorCode::RuntimeUnavailable,
@@ -99,9 +113,9 @@ result<std::string> DynamicRouteTable::Resolve(
 
 void DynamicRouteTable::MarkUnavailable(std::string_view service) noexcept {
     const std::string key = RouteKey(service);
-    std::lock_guard<std::mutex> lk(m_mtx);
-    const auto it = m_entries.find(key);
-    if (it == m_entries.end())
+    std::lock_guard<std::mutex> lk(m_state->mutex);
+    const auto it = m_state->entries.find(key);
+    if (it == m_state->entries.end())
         return;
     it->second.unavailable = true;
     it->second.snapshot.endpoints.clear();
@@ -109,8 +123,8 @@ void DynamicRouteTable::MarkUnavailable(std::string_view service) noexcept {
 
 bool DynamicRouteTable::HasService(std::string_view service) const noexcept {
     const std::string key = RouteKey(service);
-    std::lock_guard<std::mutex> lk(m_mtx);
-    return m_entries.count(key) != 0;
+    std::lock_guard<std::mutex> lk(m_state->mutex);
+    return m_state->entries.count(key) != 0;
 }
 
-} // namespace bbt::framework
+}

@@ -6,16 +6,21 @@
 
 #include <atomic>
 #include <limits>
+#include <mutex>
 #include <utility>
+#include <vector>
 
+#include <bbt/framework/internal/CoAppSeam.hpp>
 #include <bbt/framework/internal/ErrorDomainRule.hpp>
 
 namespace bbt::framework {
 
-std::mutex OrderedSession::s_registry_mtx;
-std::vector<OrderedSession::RegistryEntry> OrderedSession::s_registry;
-
 namespace {
+
+std::mutex g_registry_mutex;
+
+/* 只记弱引用；会话析构不重入注册表，过期项在下次打开时移除。 */
+std::vector<std::weak_ptr<OrderedSession>> g_sessions;
 
 /**
  * 六个错误统一 RemoteError + domain="framework.actor"。
@@ -43,69 +48,102 @@ Error OrderedDomainErrorWithDetails(const char* domain_code,
     return e;
 }
 
-/**
- * 会话实例序号：request_id 唯一性分量之一，不依赖墙钟。
- */
+/* 会话实例序号：request_id 唯一性分量之一，不依赖墙钟。 */
 std::atomic<std::uint64_t> g_session_instance{0};
 
-} // namespace
+}
+
+struct OrderedTicket::State {
+    std::mutex mutex;
+    BoundContent content;
+    bool bound{false};
+};
+
+OrderedTicket::OrderedTicket(std::uint64_t sequence, std::string request_id)
+    : sequence_(sequence), request_id_(std::move(request_id)), state_(std::make_unique<State>()) {}
+
+OrderedTicket::~OrderedTicket() = default;
+
+bool OrderedTicket::IsSent() const {
+    std::lock_guard<std::mutex> lk(state_->mutex);
+    return state_->bound;
+}
+
+bool OrderedTicket::BindOrCheck(const BoundContent& content) {
+    std::lock_guard<std::mutex> lk(state_->mutex);
+    auto& bound_content = state_->content;
+    if (!state_->bound) {
+        bound_content = content;
+        state_->bound = true;
+        return true;
+    }
+    return bound_content.service == content.service &&
+           bound_content.method == content.method &&
+           bound_content.actor_key == content.actor_key &&
+           bound_content.custom == content.custom &&
+           bound_content.request_bytes == content.request_bytes;
+}
+
+bool OrderedTicket::BoundContentOf(BoundContent& out) const {
+    std::lock_guard<std::mutex> lk(state_->mutex);
+    if (!state_->bound)
+        return false;
+    out = state_->content;
+    return true;
+}
+
+struct OrderedSession::State {
+    explicit State(std::uint64_t first_sequence) : next_sequence(first_sequence) {}
+
+    /* 需要同时取锁时，先锁会话，再锁票据。 */
+    std::mutex mutex;
+    std::uint64_t next_sequence;
+    bool exhausted{false};
+
+    /* 已连续完成首次绑定的最大序号。 */
+    std::uint64_t bind_watermark{0};
+};
 
 OrderedSession::OrderedSession(OrderedGrant grant, std::uint64_t first_sequence)
     : grant_(std::move(grant)),
       instance_id_(g_session_instance.fetch_add(1, std::memory_order_relaxed) + 1),
-      next_sequence_(first_sequence) {}
+      state_(std::make_unique<State>(first_sequence)) {}
 
-OrderedSession::~OrderedSession() {
-    /**
-     * 会话析构即释放 grant 占位；本对象 shared_ptr 归零时其 weak_ptr
-     * 已 expired，顺带清扫其他失效项。
-     */
-    std::lock_guard<std::mutex> lk(s_registry_mtx);
-    for (auto it = s_registry.begin(); it != s_registry.end();) {
-        it = it->session.expired() ? s_registry.erase(it) : std::next(it);
-    }
-}
+OrderedSession::~OrderedSession() = default;
 
 result<OrderedSession::SPtr> OrderedSession::Open(const OrderedGrant& grant) {
     return OpenImpl(grant, 1);
 }
 
-result<OrderedSession::SPtr> OrderedSession::OpenForTest(
+result<OrderedSession::SPtr> OpenOrderedSessionForTest(
     const OrderedGrant& grant, std::uint64_t first_sequence) {
     if (first_sequence == 0) {
-        return result<SPtr>::err(
+        return result<OrderedSession::SPtr>::err(
             MakeError(ErrorCode::InvalidArgument,
                       "ordered first_sequence must be >= 1"));
     }
-    return OpenImpl(grant, first_sequence);
+    return OrderedSession::OpenImpl(grant, first_sequence);
 }
 
 result<OrderedSession::SPtr> OrderedSession::OpenImpl(
     const OrderedGrant& grant, std::uint64_t first_sequence) {
-    std::lock_guard<std::mutex> lk(s_registry_mtx);
-    for (auto it = s_registry.begin(); it != s_registry.end();) {
-        if (auto live = it->session.lock()) {
-            if (SameOrderedStreamId(it->grant, grant)) {
-                if (it->grant == grant) {
-                    /**
-                     * 同一完整 grant → 共享会话
-                     */
-                    return result<SPtr>::ok(live);
-                }
+    std::lock_guard<std::mutex> lk(g_registry_mutex);
+    for (auto it = g_sessions.begin(); it != g_sessions.end();) {
+        if (auto live = it->lock()) {
+            if (SameOrderedStreamId(live->grant(), grant)) {
+                if (live->grant() == grant)
+                    return result<SPtr>::ok(std::move(live));
                 return result<SPtr>::err(OrderedDomainError(
                     ordered_domain_code::kStreamRejected,
                     "ordered stream grant conflicts with a live session"));
             }
             ++it;
         } else {
-            /**
-             * 清扫已销毁会话占位
-             */
-            it = s_registry.erase(it);
+            it = g_sessions.erase(it);
         }
     }
     auto session = SPtr(new OrderedSession(grant, first_sequence));
-    s_registry.push_back(RegistryEntry{grant, session});
+    g_sessions.push_back(session);
     return result<SPtr>::ok(std::move(session));
 }
 
@@ -120,20 +158,20 @@ std::string OrderedSession::MakeRequestId(std::uint64_t sequence) const {
 }
 
 result<OrderedStamp> OrderedSession::prepare() {
-    std::lock_guard<std::mutex> lk(mtx_);
-    if (exhausted_) {
+    std::lock_guard<std::mutex> lk(state_->mutex);
+    if (state_->exhausted) {
         return result<OrderedStamp>::err(MakeError(
             ErrorCode::InternalError,
             "ordered sequence space exhausted; refusing to wrap"));
     }
-    const std::uint64_t seq = next_sequence_;
-    if (next_sequence_ == std::numeric_limits<std::uint64_t>::max()) {
+    const std::uint64_t seq = state_->next_sequence;
+    if (seq == std::numeric_limits<std::uint64_t>::max()) {
         /**
          * 分配最后一个序号后关闭，不回绕到 0/1
          */
-        exhausted_ = true;
+        state_->exhausted = true;
     } else {
-        ++next_sequence_;
+        ++state_->next_sequence;
     }
     auto state = std::make_shared<OrderedStamp::State>(seq, MakeRequestId(seq), weak_from_this());
     return result<OrderedStamp>::ok(OrderedStamp(std::move(state)));
@@ -151,7 +189,7 @@ result<void> OrderedSession::BindForSend(
             "ordered stamp not issued by this session"));
     }
     auto& ticket = stamp.state_->ticket;
-    std::lock_guard<std::mutex> lk(mtx_);
+    std::lock_guard<std::mutex> lk(state_->mutex);
     if (ticket.IsSent()) {
         /**
          * 复用票据只能重发同一请求；内容不一致本地拒绝，不发出。
@@ -162,29 +200,31 @@ result<void> OrderedSession::BindForSend(
             ordered_domain_code::kSequenceConflict,
             "ordered ticket already bound to a different request"));
     }
+
     /**
      * 水位记录缺号，即使缺号所对应的票据已被丢弃。
      */
-    if (ticket.sequence() != bind_watermark_ + 1) {
+    if (ticket.sequence() != state_->bind_watermark + 1) {
         return result<void>::err(OrderedDomainErrorWithDetails(
             ordered_domain_code::kSequenceGap,
             "first send would skip an unsent ticket",
             {{std::string(kErrorDetailExpectedSequence),
-              std::to_string(bind_watermark_ + 1)}}));
+              std::to_string(state_->bind_watermark + 1)}}));
     }
+
     /**
      * 未绑定，必然成功
      */
     ticket.BindOrCheck(content);
-    ++bind_watermark_;
+    ++state_->bind_watermark;
     return result<void>::ok();
 }
 
 bool OrderedSession::IsTicketSent(const OrderedStamp& stamp) const {
     if (!stamp.state_ || stamp.state_->session.lock().get() != this)
         return false;
-    std::lock_guard<std::mutex> lk(mtx_);
+    std::lock_guard<std::mutex> lk(state_->mutex);
     return stamp.state_->ticket.IsSent();
 }
 
-} // namespace bbt::framework
+}
