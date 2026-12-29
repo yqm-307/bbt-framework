@@ -66,7 +66,7 @@ void CoApp::_BindEgressToService(const std::string& service_name) {
     svc->_BindNetwork(_MakeEgress());
 }
 
-result<void> CoApp::_StartNetworkPhase(bbt::co::Deadline deadline) {
+bbt_co_async result<void> CoApp::_StartNetworkPhase(bbt::co::Deadline deadline) {
     std::map<std::string, InboundDispatcher::ServiceBinding> dispatch;
     {
         std::lock_guard<std::mutex> lk(m_net_mtx);
@@ -130,17 +130,15 @@ result<void> CoApp::_StartNetworkPhase(bbt::co::Deadline deadline) {
      */
     m_runtime->Publish(std::make_shared<InboundDispatcher>(std::move(dispatch), m_dispatcher_totals));
 
-    auto r = _RunNetworkTask(NetworkTask::Start, deadline, "start: network host create/start wait did not complete");
+    auto r = m_network_host->Create();
+    if (r)
+        r = bbt_co_await m_network_host->Start(deadline);
     if (!r) {
         m_runtime->Release();
         return r;
     }
     m_network_published = true;
     return result<void>::ok();
-}
-
-result<void> CoApp::_DrainNetwork(bbt::co::Deadline deadline) {
-    return _RunNetworkTask(NetworkTask::Drain, deadline, "stop: handler drain wait did not complete");
 }
 
 result<bbt::infra::rpc::Response> CoApp::dispatch_inbound(

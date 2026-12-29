@@ -39,6 +39,9 @@ class INetworkHost;
 class InfraHttpHost;
 class OrderedIngress;
 struct AppRuntimeState;
+namespace detail {
+class HostGate;
+}
 
 /**
  * 内部入口友元（internal/ 下声明）：测试缝构造与测试侧入站分发观察口。
@@ -56,6 +59,7 @@ class CoApp : public bbt::co::CoRuntimeOnly {
      */
     friend std::shared_ptr<detail::Registry> RegistryForTest(const CoApp&);
     friend std::shared_ptr<CoApp> MakeCoAppForTest(AppOptions, struct CoAppSeam);
+    friend std::shared_ptr<CoApp> MakeCoAppWithHostGateForTest(AppOptions, std::string, std::shared_ptr<detail::HostGate>);
     friend result<bbt::infra::rpc::Response> DispatchInboundForTest(
         CoApp&, const bbt::infra::rpc::Request&);
 
@@ -231,18 +235,6 @@ public:
     bbt_co_async result<void> CoUnbindComponent(
         const ObjectHandle& subject, std::string_view slot,
         const ComponentOptions& placement, const LifecycleOptions& life);
-    /**
-     * @brief 非拥有关系边（本切片未实现）。
-     * @return 恒 UnsupportedRoute。
-     */
-    bbt_co_async result<void> CoBindObject(const ObjectHandle& subject,
-                                           const ObjectHandle& target);
-    /**
-     * @brief 解绑非拥有关系边（本切片未实现）。
-     * @return 恒 UnsupportedRoute。
-     */
-    bbt_co_async result<void> CoUnbindObject(const ObjectHandle& subject,
-                                             const ObjectHandle& target);
 
     /**
      * @brief 订阅 target 的状态事件。
@@ -261,6 +253,9 @@ public:
      */
     ObjectHandle Handle() const;
 
+    /**
+     * @brief 等待关闭请求；网络提前退出时以 Engine 错误唤醒。
+     */
     bbt_co_async result<void> CoWaitShutdownRequest(
         const bbt::co::WaitOptions& wait = {});
 
@@ -368,7 +363,8 @@ private:
     /**
      * @brief 受控构造：仅 Create 工厂可调用（private + friend 自身静态成员）。
      */
-    CoApp(AppOptions options, std::string name);
+    static std::shared_ptr<CoApp> _Create(AppOptions options, std::string name, std::shared_ptr<detail::HostGate> gate);
+    CoApp(AppOptions options, std::string name, std::shared_ptr<detail::HostGate> gate);
     /**
      * 测试缝构造：显式注入宿主与出站发送；仅 MakeCoAppForTest 可达。
      */
@@ -501,28 +497,16 @@ private:
      * 把出站注入点绑定到指定服务对象（安装路径与运行期补装共用）。
      */
     void _BindEgressToService(const std::string& service_name);
+
     /**
      * 启动期网络绑定：按 Registry 服务对象构建分发表项（含有序入口装配与
      * 授权流应用）、Publish 运行时状态、宿主 Create/Start。任一步失败由
-     * 调用方按启动失败回退（已发布状态先撤销接纳）。宿主 Create/Start 经
-     * native 辅助线程执行（infra rpc 服务器 Start 要求 native host
-     * context），deadline 由调用方给出。
+     * 调用方按启动失败回退（已发布状态先撤销接纳）。协议在受管协程中启动，
+     * Engine 由原生 HostHook 运行。
      */
-    enum class NetworkTask {
-        Start,
-        Drain,
-        Close
-    };
-    result<void> _RunNetworkTask(NetworkTask task, bbt::co::Deadline deadline,
-                                 const char* timeout_message);
-    result<void> _StartNetworkPhase(bbt::co::Deadline deadline);
-    /**
-     * 收口期网络步骤：StopAccepting → 在 native 辅助线程等宿主排空
-     * （协程路径不经 std::cv 阻塞 worker），排空被证实返回 ok；预算耗尽
-     * 或宿主 Close 打断都表示「排空未被证实」，如实透出错误。
-     */
-    result<void> _DrainNetwork(bbt::co::Deadline deadline);
-    bool _CloseNetwork(bbt::co::Deadline deadline);
+    bbt_co_async result<void> _StartNetworkPhase(bbt::co::Deadline deadline);
+    bbt_co_async bool _CloseNetwork(bbt::co::Deadline deadline, Error reason);
+
     /**
      * 入站分发入口（机器面）：由入站线桥（InstallRpcAdmission）在
      * 受管协程内调用；未启动/已收束 → err(RuntimeUnavailable)。
@@ -611,7 +595,6 @@ private:
         m_service_descriptions;
     std::vector<OrderedGrant> m_pending_ordered_grants;
     bool m_network_published{false};
-    std::atomic_bool m_shutdown_req{false};
     std::atomic_bool m_lifecycle_active{false};
     ObjectHandle m_self;
     bool m_app_entry_registered = false;
@@ -619,8 +602,8 @@ private:
     /**
      * 请求只置持久 flag 并通知单一 Co waiter，不执行 Stop。
      */
-    std::mutex m_run_mtx;
-    std::shared_ptr<bbt::co::sync::CoWaiter> m_shutdown_waiter;
+    struct ShutdownSignal;
+    const std::shared_ptr<ShutdownSignal> m_shutdown;
 
     /**
      * 生命周期 hook 当前执行协程 id（0=无）：hook 内同协程再调生命周期

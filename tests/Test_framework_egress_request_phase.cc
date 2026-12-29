@@ -46,6 +46,7 @@
 #include <bbt/coroutine/coroutine.hpp>
 
 #include <bbt/framework/internal/InfraHttpHost.hpp>
+#include "TestEngineFixture.hpp"
 #include <bbt/infra/common/NetworkTypes.hpp>
 #include <bbt/infra/common/Result.hpp>
 #include <bbt/infra/rpc/Request.hpp>
@@ -469,6 +470,7 @@ inf::rpc::Request MakeEnvelope(const char* rid) {
 }
 
 struct EgressHost {
+    framework_test::TestEngineFixture engine;
     std::shared_ptr<fw::InfraHttpHost> host;
 
     bool Start() {
@@ -478,20 +480,20 @@ struct EgressHost {
         limits.max_header_bytes = 16 * 1024;
         limits.max_body_bytes = 64 * 1024;
         limits.incoming_timeout = std::chrono::milliseconds{5000};
-        host = std::make_shared<fw::InfraHttpHost>(
+        host = engine.MakeHost(
             limits, inf::ListenAddress{"127.0.0.1", 0}, "egress-phase-client");
-        if (!host->Create())
-            return false;
-        if (!host->Start())
+        if (!framework_test::StartTestHost(*host))
             return false;
         if (!host->has_rpc_client())
             return false;
         return true;
     }
     void Stop() {
-        if (host)
-            host->Close();
+        if (host && !host->CloseReason())
+            framework_test::CloseTestHost(*host);
     }
+
+    ~EgressHost() { Stop(); }
 };
 
 /**

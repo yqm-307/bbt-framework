@@ -567,9 +567,8 @@ BOOST_AUTO_TEST_CASE(mailbox_close_stops_admission) {
  * 不存在可断言的实现——按「不把未实现能力改成成功」，原
  * registry_at_most_once_and_max_actors / registry_failed_activation_leaves_no_partial
  * 两个用例随旧面删除，不迁移为空断言；类型登记/查找语义由
- * framework.v2_core 的 actor_type_registration 覆盖。
+ * framework.core_assembly 的 actor_type_registration 覆盖。
  */
-
 BOOST_AUTO_TEST_SUITE_END()
 
 }

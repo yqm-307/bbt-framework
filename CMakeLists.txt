@@ -87,6 +87,7 @@ set(BBT_FRAMEWORK_PUBLIC_HEADERS
     Actor.hpp
     CoService.hpp
     CoApp.hpp
+    HostRuntime.hpp
     Route.hpp
     CallOptions.hpp
     OrderedTypes.hpp
@@ -132,6 +133,7 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/framework-resource-headers.txt" "${_reso
 # MethodTable.hpp，属宿主头而非本汇总头。
 set(BBT_FRAMEWORK_INTERNAL_HEADERS
     internal/AppRuntimeState.hpp
+    internal/HostGate.hpp
     internal/DiagHooks.hpp
     internal/MethodTable.hpp
     internal/RequestScope.hpp

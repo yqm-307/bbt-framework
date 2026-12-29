@@ -17,17 +17,15 @@
  * （getvalue_service.hpp / getvalue_caller.hpp + getvalue.proto），不另造
  * schema、协议、错误信封或第二套 codec。
  *
- * 装配口径与 getvalue 两进程一致：g_scheduler->Start() 后把
- * Create → CoInstall* → CoStart → BoundEndpoint → CoWaitShutdownRequest → CoStop
- * 投递进受管协程；不使用 internal/、Binder、CoAppSeam、MakeCoAppForTest、
- * DispatchInboundForTest、INetworkHost 桩或任何发送注入；不创建额外 io_thread
- * （stdin EOF → RequestShutdown 仅置位并唤醒 waiter，主协程亲自 CoStop 收口）。
+ * 装配口径与 getvalue 两进程一致：框架宿主入口在原生 main 运行 Engine，
+ * 主协程执行 Create → CoInstall* → CoStart → BoundEndpoint，等 stdin EOF 后
+ * 执行 CoStop；不使用 internal/、测试桩或发送注入。
  *
  * argv:
  *   two_service callee <port_file> <meta_file> <journal_file>
  *   two_service caller <port_file> <callee_ep> <meta_file> <journal_file>
  * 就绪：CoStart 后经 BoundEndpoint 回读动态 loopback 端口写 port_file 与 meta_file；
- * 关闭：stdin EOF → RequestShutdown → CoStop 收口后写 shutdown 记录并退出。
+ * 关闭：stdin EOF → CoStop 收口后写 shutdown 记录并退出。
  *
  * 两个进程共同 append 同一 journal（O_APPEND 整行写入），驱动器据此核对
  * handler 计数与「handler 排空后组件 OnStop 同步收口」的真实先后。
@@ -40,19 +38,17 @@
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
-#include <future>
-#include <memory>
 #include <mutex>
 #include <string>
 
-#include <unistd.h>
-
 #include <bbt/coroutine/coroutine.hpp>
-#include <bbt/coroutine/detail/Define.hpp>
 #include <bbt/coroutine/detail/GlobalConfig.hpp>
 
 #include <bbt/framework/CoApp.hpp>
 #include <bbt/framework/Component.hpp>
+#include <bbt/framework/HostRuntime.hpp>
+
+#include "../FixtureStdin.hpp"
 
 /**
  * caller 服务（公开面）
@@ -111,9 +107,7 @@ public:
     explicit CloseJournal(fw::detail::ConstructKey key, Options)
         : fw::CoComponent(key) {}
 
-    /**
-     * OnStop 完成计数：宿主线程在退出码交付后读它写 owner_closed。
-     */
+    /* OnStop 完成计数：主协程在 CoStop 后读它写 owner_closed。 */
     inline static std::atomic<int> s_stop_calls{0};
 
 protected:
@@ -211,103 +205,35 @@ std::string SchemaMeta(const std::string& local_identity) {
            "\nauth_state=" + kAuthState + "\n";
 }
 
-/**
- * 装配结果跨协程/线程交接：与 getvalue 两进程同一口径。
- * endpoint 经 promise 交给宿主线程写端口文件；App 指针发布后宿主线程只做
- * RequestShutdown（幂等 noexcept，任意线程可调）；退出码经 promise 回传。
- * rc 映射：0=按期优雅收口且 State()==Stopped，2=安装/启动失败，
- * 4=Create 失败或收口未竟，5=宿主侧绑定超时。
- */
-struct HostSlots {
-    std::promise<std::string> bound_ep;
-    std::promise<int> rc_slot;
-    std::shared_ptr<fw::CoApp> app_handle;
-    std::mutex app_mtx;
-};
+int BindFailure(const char* who) {
+    std::fprintf(stderr, "two_service %s did not bind\n", who);
+    return 5;
+}
 
-/**
- * 宿主侧通用等待段：等 endpoint → 超时则触发关闭请求按 5 退出（协程侧已如实
- * 写入启动相位退出码，promise 单次写入，宿主不二次写）；成功写 port/meta →
- * 阻塞读 stdin EOF → RequestShutdown。返回 false 表示绑定超时。
- */
-bool WaitBoundAndServe(HostSlots& slots, const std::string& port_file,
-                       const std::string& meta_file,
-                       const std::string& meta_text, const char* who) {
-    auto bound = slots.bound_ep.get_future();
-    if (bound.wait_for(std::chrono::seconds{10}) !=
-        std::future_status::ready) {
-        {
-            std::lock_guard<std::mutex> lk(slots.app_mtx);
-            if (slots.app_handle)
-                slots.app_handle->RequestShutdown();
-        }
-        std::fprintf(stderr, "two_service %s did not bind\n", who);
-        return false;
-    }
-    const std::string endpoint = bound.get();
+void PublishReady(const std::string& endpoint, const std::string& port_file,
+                  const std::string& meta_file, const std::string& meta_text, const char* who) {
     WriteTextFile(port_file, std::to_string(PortOf(endpoint)), "port");
     WriteTextFile(meta_file, meta_text, "meta");
     std::fprintf(stderr, "two_service %s up endpoint=%s\n", who,
                  endpoint.c_str());
-
-    char buf[8];
-    while (::read(STDIN_FILENO, buf, sizeof(buf)) > 0) {
-    }
-    /**
-     * stdin EOF：native 线程发关闭请求（仅置位并唤醒唯一 waiter；
-     * 主协程亲自 CoStop 收口）。
-     */
-    {
-        std::lock_guard<std::mutex> lk(slots.app_mtx);
-        if (slots.app_handle)
-            slots.app_handle->RequestShutdown();
-    }
-    return true;
 }
 
-int RunCallee(const std::string& port_file, const std::string& meta_file) {
+bbt_co_async int RunCallee(const std::string& port_file, const std::string& meta_file) {
     getvalue::SetServedHook(&AppendCalleeHandlerEntered);
-
-    HostSlots slots;
-    bool submitted = false;
-    g_scheduler->RegistCoroutineTask(
-        [options = BaseOptions(kCalleeIdentity), &slots]() mutable {
-            auto app = fw::CoApp::Create(options, "two-service-callee");
-            if (!app) {
-                std::fprintf(stderr, "callee: CoApp::Create failed\n");
-                slots.rc_slot.set_value(4);
-                return;
-            }
-            {
-                std::lock_guard<std::mutex> lk(slots.app_mtx);
-                slots.app_handle = app;
-            }
-            auto install = bbt_co_await app->CoInstallService<
-                getvalue::GetValueService>(ServiceOpts());
-            if (!install) {
-                std::fprintf(stderr, "callee: CoInstallService failed: %s\n",
-                             install.error().message.c_str());
-                slots.rc_slot.set_value(2);
-                return;
-            }
-            auto started = bbt_co_await app->CoStart(DeadlineSec(5));
-            if (!started) {
-                std::fprintf(stderr, "callee: CoStart failed: %s\n",
-                             started.error().message.c_str());
-                slots.rc_slot.set_value(2);
-                return;
-            }
-            slots.bound_ep.set_value(app->BoundEndpoint());
-            const auto waited = bbt_co_await app->CoWaitShutdownRequest();
-            (void)waited;
-            auto stopped = bbt_co_await app->CoStop(DeadlineSec(3));
-            slots.rc_slot.set_value(
-                stopped && app->State() == fw::AppState::Stopped ? 0 : 4);
-        },
-        submitted);
-    if (!submitted) {
-        std::fprintf(stderr, "callee: coroutine task rejected\n");
-        return 4;
+    auto app = fw::CoApp::Create(BaseOptions(kCalleeIdentity), "two-service-callee");
+    if (!app) {
+        std::fprintf(stderr, "callee: CoApp::Create failed\n");
+        return BindFailure("callee");
+    }
+    auto install = bbt_co_await app->CoInstallService<getvalue::GetValueService>(ServiceOpts());
+    if (!install) {
+        std::fprintf(stderr, "callee: CoInstallService failed: %s\n", install.error().message.c_str());
+        return BindFailure("callee");
+    }
+    auto started = bbt_co_await app->CoStart(DeadlineSec(5));
+    if (!started) {
+        std::fprintf(stderr, "callee: CoStart failed: %s\n", started.error().message.c_str());
+        return BindFailure("callee");
     }
 
     const std::string meta_text =
@@ -316,17 +242,18 @@ int RunCallee(const std::string& port_file, const std::string& meta_file) {
         "\ncallee_service=" +
         std::string(getvalue::GetValueCallerService::kCalleeService) + "\n" +
         SchemaMeta(kCalleeIdentity);
-    if (!WaitBoundAndServe(slots, port_file, meta_file, meta_text, "callee"))
-        return 5;
+    PublishReady(app->BoundEndpoint(), port_file, meta_file, meta_text, "callee");
 
-    const int rc = slots.rc_slot.get_future().get();
+    (void)bbt_co_await framework_example::CoWaitForFixtureEof();
+    const auto stopped = bbt_co_await app->CoStop(DeadlineSec(3));
+    const int rc = stopped && app->State() == fw::AppState::Stopped ? 0 : 4;
     Journal(std::string("event=callee_shutdown rc=") + std::to_string(rc) +
             " auth_state=" + kAuthState);
     return rc;
 }
 
-int RunCaller(const std::string& port_file, const std::string& callee_ep,
-              const std::string& meta_file) {
+bbt_co_async int RunCaller(const std::string& port_file, const std::string& callee_ep,
+                           const std::string& meta_file) {
     fw::AppOptions options = BaseOptions(kCallerIdentity);
     /**
      * 唯一静态路由：callee 服务名 → callee 进程的显式 endpoint。未配置的目标
@@ -336,58 +263,25 @@ int RunCaller(const std::string& port_file, const std::string& callee_ep,
         std::string(getvalue::GetValueCallerService::kCalleeService),
         callee_ep);
 
-    HostSlots slots;
-    bool submitted = false;
-    g_scheduler->RegistCoroutineTask(
-        [options = std::move(options), &slots]() mutable {
-            auto app = fw::CoApp::Create(options, "two-service-caller");
-            if (!app) {
-                std::fprintf(stderr, "caller: CoApp::Create failed\n");
-                slots.rc_slot.set_value(4);
-                return;
-            }
-            {
-                std::lock_guard<std::mutex> lk(slots.app_mtx);
-                slots.app_handle = app;
-            }
-            auto install = bbt_co_await app->CoInstallService<
-                getvalue::GetValueCallerService>(ServiceOpts());
-            if (!install) {
-                std::fprintf(stderr, "caller: CoInstallService failed: %s\n",
-                             install.error().message.c_str());
-                slots.rc_slot.set_value(2);
-                return;
-            }
-            /**
-             * 关闭观测组件：旧 add_resource<CloseJournal> 的对应物；App scope、
-             * 不被服务绑定，只在 CoStop 收口相位同步 OnStop 一次。
-             */
-            auto comp = bbt_co_await app->CoInstallComponent<CloseJournal>(
-                "close-journal", CloseJournal::Options{});
-            if (!comp) {
-                std::fprintf(stderr, "caller: CoInstallComponent failed: %s\n",
-                             comp.error().message.c_str());
-                slots.rc_slot.set_value(2);
-                return;
-            }
-            auto started = bbt_co_await app->CoStart(DeadlineSec(5));
-            if (!started) {
-                std::fprintf(stderr, "caller: CoStart failed: %s\n",
-                             started.error().message.c_str());
-                slots.rc_slot.set_value(2);
-                return;
-            }
-            slots.bound_ep.set_value(app->BoundEndpoint());
-            const auto waited = bbt_co_await app->CoWaitShutdownRequest();
-            (void)waited;
-            auto stopped = bbt_co_await app->CoStop(DeadlineSec(3));
-            slots.rc_slot.set_value(
-                stopped && app->State() == fw::AppState::Stopped ? 0 : 4);
-        },
-        submitted);
-    if (!submitted) {
-        std::fprintf(stderr, "caller: coroutine task rejected\n");
-        return 4;
+    auto app = fw::CoApp::Create(std::move(options), "two-service-caller");
+    if (!app) {
+        std::fprintf(stderr, "caller: CoApp::Create failed\n");
+        return BindFailure("caller");
+    }
+    auto install = bbt_co_await app->CoInstallService<getvalue::GetValueCallerService>(ServiceOpts());
+    if (!install) {
+        std::fprintf(stderr, "caller: CoInstallService failed: %s\n", install.error().message.c_str());
+        return BindFailure("caller");
+    }
+    auto comp = bbt_co_await app->CoInstallComponent<CloseJournal>("close-journal", CloseJournal::Options{});
+    if (!comp) {
+        std::fprintf(stderr, "caller: CoInstallComponent failed: %s\n", comp.error().message.c_str());
+        return BindFailure("caller");
+    }
+    auto started = bbt_co_await app->CoStart(DeadlineSec(5));
+    if (!started) {
+        std::fprintf(stderr, "caller: CoStart failed: %s\n", started.error().message.c_str());
+        return BindFailure("caller");
     }
 
     const std::string meta_text =
@@ -398,20 +292,13 @@ int RunCaller(const std::string& port_file, const std::string& callee_ep,
         "\nstatic_route=" +
         std::string(getvalue::GetValueCallerService::kCalleeService) + "->" +
         callee_ep + "\n" + SchemaMeta(kCallerIdentity);
-    if (!WaitBoundAndServe(slots, port_file, meta_file, meta_text, "caller"))
-        return 5;
+    PublishReady(app->BoundEndpoint(), port_file, meta_file, meta_text, "caller");
 
-    const int rc = slots.rc_slot.get_future().get();
-    /**
-     * State() 原子读、任意线程可调；owner_closed 读组件 OnStop 计数
-     * （happens-after：rc_slot 在 CoStop 返回后才写入）。
-     */
-    std::shared_ptr<fw::CoApp> app;
-    {
-        std::lock_guard<std::mutex> lk(slots.app_mtx);
-        app = slots.app_handle;
-    }
-    const char* state = app ? AppStateName(app->State()) : "Unknown";
+    (void)bbt_co_await framework_example::CoWaitForFixtureEof();
+    const auto stopped = bbt_co_await app->CoStop(DeadlineSec(3));
+    const auto app_state = app->State();
+    const int rc = stopped && app_state == fw::AppState::Stopped ? 0 : 4;
+    const char* state = AppStateName(app_state);
     const int owner_closed = CloseJournal::s_stop_calls.load() > 0 ? 1 : 0;
     Journal(std::string("event=shutdown rc=") + std::to_string(rc) +
             " state=" + state + " owner_closed=" +
@@ -423,7 +310,15 @@ int RunCaller(const std::string& port_file, const std::string& callee_ep,
 
 } // namespace
 
-int main(int argc, char* argv[]) {
+/**
+ * Protobuf 编解码与框架分发需要比默认更大的栈。
+ */
+void setup_runtime() {
+    g_bbt_coroutine_config->m_cfg_static_thread_num = 4;
+    g_bbt_coroutine_config->m_cfg_stack_size = 512 * 1024;
+}
+
+int bbtco_main(int argc, char* argv[]) {
     if (argc < 5)
         /**
          * EX_USAGE
@@ -440,29 +335,16 @@ int main(int argc, char* argv[]) {
         return 6;
     }
 
-    /**
-     * handler 内做 protobuf 编解码 + 入站分发 + 真实出站/入站并发。默认
-     * 12KB 协程栈不足以承载 protobuf 业务 codec（见 getvalue 切片 README
-     * 实测记录）；经 coroutine 公开配置宏（须在调度器 Start 前设置；
-     * process-global）放大到 512KB 并给足静态线程。
-     */
-    g_bbt_coroutine_config->m_cfg_static_thread_num = 4;
-    g_bbt_coroutine_config->m_cfg_stack_size = 512 * 1024;
-
-    /**
-     * 普通 main + 协程入口：CoApp::Create 与全部 Co* 入口要求受管协程上下文，
-     * 先启动 runtime，再把宿主流程投递进受管协程。
-     */
-    g_scheduler->Start();
-
     if (mode == "callee")
-        return RunCallee(port_file, argv[3]);
+        return bbt_co_await RunCallee(port_file, argv[3]);
 
     if (mode == "caller" && argc >= 6) {
         const std::string callee_ep = argv[3];
         const std::string meta_file = argv[4];
-        return RunCaller(port_file, callee_ep, meta_file);
+        return bbt_co_await RunCaller(port_file, callee_ep, meta_file);
     }
 
     return 90;
 }
+
+BBT_FRAMEWORK_MAIN_WITH_SETUP_AND_ARGS()

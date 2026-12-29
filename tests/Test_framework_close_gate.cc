@@ -72,6 +72,9 @@
 #include <bbt/infra/http/Client.hpp>
 #include <bbt/infra/http/Server.hpp>
 #include <bbt/framework/internal/InfraHttpHost.hpp>
+#include <bbt/coroutine/sync/CoWaiter.hpp>
+#include "TestEngineFixture.hpp"
+#include "TestNetworkHostStub.hpp"
 #include <bbt/infra/common/NetworkTypes.hpp>
 #include <bbt/infra/net/TcpClient.hpp>
 #include <bbt/infra/rpc/Request.hpp>
@@ -254,22 +257,24 @@ inf::rpc::Request MakeRequest(std::string rid,
  * 测试侧第二个会话 owner（identity 与目标服务互异，避免 self-connection 被拒）。
  */
 struct CallerRuntime {
+    framework_test::TestEngineFixture engine;
     std::shared_ptr<fw::InfraHttpHost> rt;
     std::shared_ptr<fw::RpcEgress> egress;
     std::string endpoint;
 
     void Start(std::string identity) {
-        rt = std::make_shared<fw::InfraHttpHost>(
+        rt = engine.MakeHost(
             Limits(), inf::ListenAddress{"127.0.0.1", 0}, std::move(identity));
-        BOOST_REQUIRE(rt->Create());
-        BOOST_REQUIRE(rt->Start());
+        BOOST_REQUIRE(framework_test::StartTestHost(*rt));
         BOOST_REQUIRE(rt->has_rpc_client());
         egress = std::make_shared<fw::RpcEgress>(rt);
     }
     void Stop() {
         if (rt)
-            rt->Close();
+            framework_test::CloseTestHost(*std::exchange(rt, {}));
     }
+
+    ~CallerRuntime() { Stop(); }
 };
 
 /**
@@ -344,7 +349,7 @@ struct CloseProbe {
  * owner_closed 置位后 CloseReason 可观察。语义对齐 INetworkHost 契约：
  * WaitHandlersDone 在宿主已 Close 时立即返回原因，不无限等。
  */
-struct InterruptStubHost final : fw::INetworkHost {
+struct InterruptStubHost final : framework_test::NetworkHostStub {
     std::atomic<int> wait_calls{0};
     std::atomic<int> close_calls{0};
     mutable std::atomic<int> close_reason_calls{0};
@@ -356,47 +361,34 @@ struct InterruptStubHost final : fw::INetworkHost {
      */
     Latch wait_started{1};
 
-    std::mutex cv_mtx;
-    std::condition_variable cv;
-    bbt::infra::Error reason{};
+    co::sync::CoWaiter closed;
 
-    fw::result<void> Create() override { return fw::result<void>::ok(); }
-    fw::result<void> Start() override { return fw::result<void>::ok(); }
-    void StopAccepting() noexcept override {}
-    fw::result<void> WaitHandlersDone(co::Deadline) override {
+    bbt_co_async fw::result<void> WaitHandlersDone(bbt::co::Deadline deadline) override {
         ++wait_calls;
+        if (auto reason = CloseReason())
+            return fw::result<void>::err(std::move(*reason));
         wait_started.Down();
         if (fail_first_with_timeout.load() && wait_calls.load() == 1)
             return fw::result<void>::err(
                 fw::MakeError(fw::ErrorCode::TimedOut, "budget"));
-        std::unique_lock<std::mutex> lk(cv_mtx);
-        cv.wait(lk, [this] { return owner_closed.load(); });
-        return fw::result<void>::err(
-            reason.code == fw::ErrorCode::Unavailable
-                ? reason
-                : fw::MakeError(fw::ErrorCode::Unavailable, "owner abort"));
-    }
-    void Close() noexcept override {
-        ++close_calls;
-        {
-            std::lock_guard<std::mutex> lk(cv_mtx);
-            owner_closed.store(true);
-            reason = fw::MakeError(fw::ErrorCode::Unavailable, "owner abort");
-        }
-        cv.notify_all();
+        if (!NetworkHostStub::CloseReason())
+            (void)bbt_co_await closed.WaitWithCallback({deadline}, [this] {
+                if (NetworkHostStub::CloseReason())
+                    closed.Notify();
+                return true;
+            });
+        auto reason = NetworkHostStub::CloseReason();
+        return fw::result<void>::err(reason.value_or(fw::MakeError(fw::ErrorCode::TimedOut, "budget")));
     }
     void Close(bbt::infra::Error r) noexcept override {
-        {
-            std::lock_guard<std::mutex> lk(cv_mtx);
-            reason = std::move(r);
-        }
-        Close();
+        ++close_calls;
+        NetworkHostStub::Close(std::move(r));
+        owner_closed.store(true);
+        closed.Notify();
     }
     std::optional<bbt::infra::Error> CloseReason() const noexcept override {
         ++close_reason_calls;
-        if (!owner_closed.load())
-            return std::nullopt;
-        return reason;
+        return NetworkHostStub::CloseReason();
     }
 };
 
@@ -428,7 +420,8 @@ BOOST_AUTO_TEST_CASE(stop_accepting_closes_gate_rejects_late_entrant) {
     BOOST_REQUIRE(g_scheduler->IsInitialized());
 
     auto st = std::make_shared<T1State>();
-    auto host = std::make_shared<fw::InfraHttpHost>(
+    framework_test::TestEngineFixture server;
+    auto host = server.MakeHost(
         Limits(), inf::ListenAddress{"127.0.0.1", 0}, "close-gate-server");
 
     host->InstallRpcHandler(
@@ -450,8 +443,7 @@ BOOST_AUTO_TEST_CASE(stop_accepting_closes_gate_rejects_late_entrant) {
             return fw::result<inf::rpc::Response>::ok(
                 inf::rpc::Response::FromRequest(request));
         });
-    BOOST_REQUIRE(host->Create());
-    BOOST_REQUIRE(host->Start());
+    BOOST_REQUIRE(framework_test::StartTestHost(*host));
     const auto endpoint = host->bound_endpoint();
     BOOST_REQUIRE(!endpoint.empty());
     BOOST_REQUIRE(host->has_rpc_server());
@@ -499,7 +491,7 @@ BOOST_AUTO_TEST_CASE(stop_accepting_closes_gate_rejects_late_entrant) {
     /**
      * WaitHandlersDone 不漏：已过门者仍在途 → 预算内不返回 ok。
      */
-    auto r1 = host->WaitHandlersDone(Clock::now() + 150ms);
+    auto r1 = framework_test::DrainTestHost(*host, Clock::now() + 150ms);
     BOOST_CHECK_MESSAGE(!r1, "drain must not report success with inflight>0");
     if (!r1)
         BOOST_CHECK(r1.error().code == fw::ErrorCode::TimedOut);
@@ -520,14 +512,14 @@ BOOST_AUTO_TEST_CASE(stop_accepting_closes_gate_rejects_late_entrant) {
     /**
      * 排空后 WaitHandlersDone 返回 ok。
      */
-    BOOST_CHECK(host->WaitHandlersDone(Clock::now() + 2s));
+    BOOST_CHECK(framework_test::DrainTestHost(*host, Clock::now() + 2s));
 
     /**
      * Close 幂等：此处 StopAccepting 已闭门，故下面只证明「Close 之后仍拒绝」
      * 与幂等，不构成「不经 StopAccepting 的直接 Close」证据（由 T3 覆盖）。
      */
-    host->Close();
-    host->Close();
+    host->Close(framework_test::TestCloseReason());
+    framework_test::CloseTestHost(*host);
     auto late2 = Call(caller.egress, endpoint, MakeRequest("rid-3"));
     BOOST_CHECK_MESSAGE(!late2, "entrant after Close must be refused");
     BOOST_CHECK_EQUAL(st->calls.load(), 1);
@@ -542,6 +534,11 @@ BOOST_AUTO_TEST_CASE(stop_accepting_closes_gate_rejects_late_entrant) {
  * 本版改为断言公共面可证实的终态：排空等待把同一原因交回（不是硬编码文案）。
  */
 BOOST_AUTO_TEST_CASE(direct_close_publishes_terminal_state) {
+    if (!g_scheduler->IsInitialized()) {
+        g_bbt_coroutine_config->m_cfg_static_thread_num = 6;
+        g_bbt_coroutine_config->m_cfg_stack_size = 64 * 1024;
+        g_scheduler->Start();
+    }
     auto probe = std::make_shared<CloseProbe>();
     fw::InfraHttpHost host(Limits(), inf::ListenAddress{"127.0.0.1", 0},
                            "close-gate-direct");
@@ -559,7 +556,7 @@ BOOST_AUTO_TEST_CASE(direct_close_publishes_terminal_state) {
     /**
      * 幂等
      */
-    host.Close();
+    host.Close(framework_test::TestCloseReason());
 
     auto reason = host.CloseReason();
     BOOST_REQUIRE(reason.has_value());
@@ -569,7 +566,7 @@ BOOST_AUTO_TEST_CASE(direct_close_publishes_terminal_state) {
     /**
      * 关闭后进入排空路径：立即把同一关闭原因交给等待者，不进入收口。
      */
-    auto drained = host.WaitHandlersDone(Clock::now() + 1s);
+    auto drained = framework_test::DrainTestHost(host, Clock::now() + 1s);
     BOOST_CHECK_MESSAGE(!drained, "closed host must not report a clean drain");
     if (!drained) {
         BOOST_CHECK(drained.error().code == fw::ErrorCode::Unavailable);
@@ -598,8 +595,8 @@ BOOST_AUTO_TEST_CASE(entered_handler_not_preempted_and_drained) {
     }
 
     auto st = std::make_shared<PauseState>();
-    auto host = std::make_shared<fw::InfraHttpHost>(
-        Limits(), inf::ListenAddress{"127.0.0.1", 0}, "close-gate-http");
+    framework_test::TestEngineFixture server;
+    auto host = server.MakeHost(Limits(), {"127.0.0.1", 0}, "close-gate-http");
     host->InstallHandler(
         [st](inf::IncomingCallContext, inf::http::IncomingRequest)
             -> fw::result<inf::http::Response> {
@@ -613,25 +610,20 @@ BOOST_AUTO_TEST_CASE(entered_handler_not_preempted_and_drained) {
             return fw::result<inf::http::Response>::ok(
                 inf::http::Response{200, {}, "ok"});
         });
-    BOOST_REQUIRE(host->Create());
-    BOOST_REQUIRE(host->Start());
+    BOOST_REQUIRE(framework_test::StartTestHost(*host));
     const auto endpoint = host->bound_endpoint();
     BOOST_REQUIRE(!endpoint.empty());
 
-    auto rt = std::make_shared<fw::InfraHttpHost>(
-        Limits(), inf::ListenAddress{"127.0.0.1", 0}, "close-gate-http-client");
-    BOOST_REQUIRE(rt->Create());
-    BOOST_REQUIRE(rt->Start());
-    auto engine = host->egress_engine();
+    auto engine = host->SharedEngine();
     BOOST_REQUIRE(engine);
-    auto http_state = StartHttpProbe(rt->dialer(), endpoint);
+    auto http_state = StartHttpProbe(host->Dialer(), endpoint);
 
     BOOST_REQUIRE(st->entered.WaitFor(5s));
     BOOST_CHECK_EQUAL(st->calls.load(), 1);
 
     host->StopAccepting();
     BOOST_CHECK(!st->returned.load());
-    auto r = host->WaitHandlersDone(Clock::now() + 150ms);
+    auto r = framework_test::DrainTestHost(*host, Clock::now() + 150ms);
     BOOST_CHECK_MESSAGE(!r, "entered handler must keep drain pending");
     if (!r)
         BOOST_CHECK(r.error().code == fw::ErrorCode::TimedOut);
@@ -648,13 +640,12 @@ BOOST_AUTO_TEST_CASE(entered_handler_not_preempted_and_drained) {
     BOOST_CHECK_MESSAGE(bool(http_state->out.value()),
                         "reply path must stay open across StopAccepting");
     BOOST_CHECK(st->returned.load());
-    BOOST_REQUIRE(host->WaitHandlersDone(Clock::now() + 2s));
+    BOOST_REQUIRE(framework_test::DrainTestHost(*host, Clock::now() + 2s));
     BOOST_CHECK(host->http_owner_released());
     BOOST_CHECK(engine->Phase() == inf::net::EnginePhase::Running);
 
-    rt->Close();
-    host->Close();
-    BOOST_REQUIRE(host->FinalizeNative(Clock::now() + 2s));
+    framework_test::CloseTestHost(*host);
+    BOOST_REQUIRE(!server.Finish());
     BOOST_CHECK(engine->Phase() == inf::net::EnginePhase::Stopped);
 }
 
@@ -671,8 +662,8 @@ BOOST_AUTO_TEST_CASE(rpc_handler_exception_releases_inflight) {
     BOOST_REQUIRE(g_scheduler->IsInitialized());
 
     auto probe = std::make_shared<CloseProbe>();
-    auto host = std::make_shared<fw::InfraHttpHost>(
-        Limits(), inf::ListenAddress{"127.0.0.1", 0}, "close-gate-exc");
+    framework_test::TestEngineFixture server;
+    auto host = server.MakeHost(Limits(), {"127.0.0.1", 0}, "close-gate-exc");
     host->InstallRpcHandler(
         [probe](const inf::rpc::Request&, const std::function<void()>& dispatched)
             -> fw::result<inf::rpc::Response> {
@@ -680,8 +671,7 @@ BOOST_AUTO_TEST_CASE(rpc_handler_exception_releases_inflight) {
             probe->calls.fetch_add(1);
             throw std::runtime_error("rpc handler boom");
         });
-    BOOST_REQUIRE(host->Create());
-    BOOST_REQUIRE(host->Start());
+    BOOST_REQUIRE(framework_test::StartTestHost(*host));
     const auto endpoint = host->bound_endpoint();
     BOOST_REQUIRE(!endpoint.empty());
 
@@ -714,7 +704,7 @@ BOOST_AUTO_TEST_CASE(rpc_handler_exception_releases_inflight) {
     /**
      * 判别点：异常栈展开已减一 → 排空成立。修前 inflight 停在 1 → TimedOut。
      */
-    auto drained = host->WaitHandlersDone(Clock::now() + 2s);
+    auto drained = framework_test::DrainTestHost(*host, Clock::now() + 2s);
     BOOST_CHECK_MESSAGE(
         drained,
         "in-flight count must be released when the handler unwinds by exception");
@@ -722,7 +712,7 @@ BOOST_AUTO_TEST_CASE(rpc_handler_exception_releases_inflight) {
         BOOST_CHECK(drained.error().code == fw::ErrorCode::TimedOut);
 
     caller.Stop();
-    host->Close();
+    framework_test::CloseTestHost(*host);
 }
 
 /**
@@ -739,8 +729,8 @@ BOOST_AUTO_TEST_CASE(loopback_http_handler_exception_drains_inflight) {
     }
 
     auto st = std::make_shared<PauseState>();
-    auto host = std::make_shared<fw::InfraHttpHost>(
-        Limits(), inf::ListenAddress{"127.0.0.1", 0}, "close-gate-http-exc");
+    framework_test::TestEngineFixture server;
+    auto host = server.MakeHost(Limits(), {"127.0.0.1", 0}, "close-gate-http-exc");
     host->InstallHandler(
         [st](inf::IncomingCallContext, inf::http::IncomingRequest)
             -> fw::result<inf::http::Response> {
@@ -751,16 +741,11 @@ BOOST_AUTO_TEST_CASE(loopback_http_handler_exception_drains_inflight) {
              */
             throw std::runtime_error("http handler boom");
         });
-    BOOST_REQUIRE(host->Create());
-    BOOST_REQUIRE(host->Start());
+    BOOST_REQUIRE(framework_test::StartTestHost(*host));
     const auto endpoint = host->bound_endpoint();
     BOOST_REQUIRE(!endpoint.empty());
 
-    auto rt = std::make_shared<fw::InfraHttpHost>(
-        Limits(), inf::ListenAddress{"127.0.0.1", 0}, "close-gate-http-exc-client");
-    BOOST_REQUIRE(rt->Create());
-    BOOST_REQUIRE(rt->Start());
-    auto http_state = StartHttpProbe(rt->dialer(), endpoint);
+    auto http_state = StartHttpProbe(host->Dialer(), endpoint);
 
     /**
      * handler 已进入（抛异常前）
@@ -781,20 +766,18 @@ BOOST_AUTO_TEST_CASE(loopback_http_handler_exception_drains_inflight) {
     /**
      * 判别点：异常栈展开已减一 → 排空成立。修前 inflight 停在 1 → TimedOut。
      */
-    auto drained = host->WaitHandlersDone(Clock::now() + 2s);
+    auto drained = framework_test::DrainTestHost(*host, Clock::now() + 2s);
     BOOST_CHECK_MESSAGE(
         drained,
         "framework in-flight count must be released on handler exception");
     BOOST_CHECK(host->http_owner_released());
 
-    rt->Close();
-    host->Close();
+    framework_test::CloseTestHost(*host);
 }
 
 /**
  * T6：真实 V2 loopback 的 handler 挂起时，WaitHandlersDone 超时且 RPC Server
- * 不得提前封口。放行后续等，RPC owner 封口 Server；Close + FinalizeNative
- * 等到 RPC owner 释放和 Engine 回收。
+ * 不得提前封口。放行后续等，RPC owner 封口 Server；Close 后等待 owner 释放。
  */
 BOOST_AUTO_TEST_CASE(late_handler_waitstopped_failure_then_recover) {
     if (!g_scheduler->IsInitialized()) {
@@ -813,8 +796,8 @@ BOOST_AUTO_TEST_CASE(late_handler_waitstopped_failure_then_recover) {
     };
     auto st = std::make_shared<Shared>();
 
-    auto host = std::make_shared<fw::InfraHttpHost>(
-        Limits(), inf::ListenAddress{"127.0.0.1", 0}, "close-gate-late");
+    framework_test::TestEngineFixture server;
+    auto host = server.MakeHost(Limits(), {"127.0.0.1", 0}, "close-gate-late");
     host->InstallRpcHandler(
         [st](const inf::rpc::Request& request,
              const std::function<void()>& dispatched)
@@ -826,8 +809,7 @@ BOOST_AUTO_TEST_CASE(late_handler_waitstopped_failure_then_recover) {
             return fw::result<inf::rpc::Response>::ok(
                 inf::rpc::Response::FromRequest(request));
         });
-    BOOST_REQUIRE(host->Create());
-    BOOST_REQUIRE(host->Start());
+    BOOST_REQUIRE(framework_test::StartTestHost(*host));
     BOOST_REQUIRE(host->bound_address().has_value());
     BOOST_REQUIRE(host->has_rpc_server());
 
@@ -858,7 +840,7 @@ BOOST_AUTO_TEST_CASE(late_handler_waitstopped_failure_then_recover) {
     /**
      * 有界期限：inflight>0 → TimedOut；此时 server 不得已被 Close/Stopped。
      */
-    auto r1 = host->WaitHandlersDone(Clock::now() + 150ms);
+    auto r1 = framework_test::DrainTestHost(*host, Clock::now() + 150ms);
     BOOST_CHECK_MESSAGE(!r1, "drain must fail while handler in-flight");
     if (!r1)
         BOOST_CHECK(r1.error().code == fw::ErrorCode::TimedOut);
@@ -870,7 +852,7 @@ BOOST_AUTO_TEST_CASE(late_handler_waitstopped_failure_then_recover) {
      */
     st->handler_gate.Open();
     BOOST_REQUIRE(st->done.WaitFor(5s));
-    auto r2 = host->WaitHandlersDone(co::Deadline::max());
+    auto r2 = framework_test::DrainTestHost(*host, co::Deadline::max());
     BOOST_CHECK_MESSAGE(
         r2, "Deadline::max retry must complete full server drain+stop chain");
 
@@ -879,11 +861,9 @@ BOOST_AUTO_TEST_CASE(late_handler_waitstopped_failure_then_recover) {
     BOOST_CHECK(!host->rpc_owner_released());
 
     /**
-     * Close 封口；FinalizeNative 等 Engine 停止并释放 owner。
+     * Close 封口；随后等待 owner 释放。
      */
-    host->Close();
-    BOOST_REQUIRE(host->FinalizeNative(Clock::now() + 2s));
-    BOOST_CHECK(!host->close_error().has_value());
+    framework_test::CloseTestHost(*host);
     BOOST_CHECK(host->rpc_owner_released());
     BOOST_CHECK(!host->has_rpc_server());
     BOOST_CHECK(!host->has_rpc_client());
@@ -892,7 +872,7 @@ BOOST_AUTO_TEST_CASE(late_handler_waitstopped_failure_then_recover) {
 }
 
 /**
- * T7：不经 StopAccepting/WaitHandlersDone，Close 后仍能由 FinalizeNative 回收。
+ * T7：不经 StopAccepting/WaitHandlersDone，Close 后仍能等待 owner 释放。
  */
 BOOST_AUTO_TEST_CASE(direct_close_on_started_host_releases_owners) {
     if (!g_scheduler->IsInitialized()) {
@@ -903,8 +883,8 @@ BOOST_AUTO_TEST_CASE(direct_close_on_started_host_releases_owners) {
     BOOST_REQUIRE(g_scheduler->IsInitialized());
 
     auto probe = std::make_shared<CloseProbe>();
-    auto host = std::make_shared<fw::InfraHttpHost>(
-        Limits(), inf::ListenAddress{"127.0.0.1", 0}, "close-gate-direct-started");
+    framework_test::TestEngineFixture server;
+    auto host = server.MakeHost(Limits(), {"127.0.0.1", 0}, "close-gate-direct-started");
     host->InstallRpcHandler(
         [probe](const inf::rpc::Request& request,
                 const std::function<void()>& dispatched)
@@ -914,24 +894,18 @@ BOOST_AUTO_TEST_CASE(direct_close_on_started_host_releases_owners) {
             return fw::result<inf::rpc::Response>::ok(
                 inf::rpc::Response::FromRequest(request));
         });
-    BOOST_REQUIRE(host->Create());
-    BOOST_REQUIRE(host->Start());
+    BOOST_REQUIRE(framework_test::StartTestHost(*host));
     BOOST_REQUIRE(host->bound_address().has_value());
 
-    /**
-     * 无在途 handler/callback 时，原生回收释放 owner，close_error 为空。
-     */
-    host->Close();
-    BOOST_REQUIRE(host->FinalizeNative(Clock::now() + 2s));
-    BOOST_CHECK(!host->close_error().has_value());
+    framework_test::CloseTestHost(*host);
     BOOST_CHECK(host->rpc_owner_released());
     BOOST_CHECK(!host->has_rpc_server());
     BOOST_CHECK(!host->has_rpc_client());
+
     /**
-     * 幂等重入安全（不重复 join/get）。
+     * 已释放的协议 owner 不会被再次打开。
      */
-    host->Close();
-    BOOST_CHECK(host->FinalizeNative(Clock::now() + 2s));
+    framework_test::CloseTestHost(*host);
 }
 
 /**
@@ -947,8 +921,8 @@ BOOST_AUTO_TEST_CASE(close_with_paused_handler_returns_without_waiting) {
     BOOST_REQUIRE(g_scheduler->IsInitialized());
 
     auto st = std::make_shared<PauseState>();
-    auto host = std::make_shared<fw::InfraHttpHost>(
-        Limits(), inf::ListenAddress{"127.0.0.1", 0}, "close-gate-paused");
+    framework_test::TestEngineFixture server;
+    auto host = server.MakeHost(Limits(), {"127.0.0.1", 0}, "close-gate-paused");
     host->InstallRpcHandler(
         [st](const inf::rpc::Request& request,
              const std::function<void()>& dispatched)
@@ -962,8 +936,7 @@ BOOST_AUTO_TEST_CASE(close_with_paused_handler_returns_without_waiting) {
             return fw::result<inf::rpc::Response>::ok(
                 inf::rpc::Response::FromRequest(request));
         });
-    BOOST_REQUIRE(host->Create());
-    BOOST_REQUIRE(host->Start());
+    BOOST_REQUIRE(framework_test::StartTestHost(*host));
     BOOST_REQUIRE(host->bound_address().has_value());
 
     CallerRuntime caller;
@@ -1001,27 +974,19 @@ BOOST_AUTO_TEST_CASE(close_with_paused_handler_returns_without_waiting) {
     /**
      * 迟到进入者路径已被 Close 封口：排空等待立即拿到同一原因（不是硬编码文案）。
      */
-    auto late = host->WaitHandlersDone(Clock::now() + 1s);
+    auto late = framework_test::DrainTestHost(*host, Clock::now() + 1s);
     BOOST_CHECK(!late);
     if (!late) {
         BOOST_CHECK(late.error().code == fw::ErrorCode::Unavailable);
         BOOST_CHECK_EQUAL(late.error().message, "owner abort");
     }
 
-    /**
-     * 析构安全：业务未完成时释放宿主，析构必须 join 而不是 terminate/detach；
-     * handler 由 HandlerState 保活，放行后安全返回（不访问已析构宿主）。
-     */
-    std::atomic<bool> destroy_started{false};
-    std::thread destroy([&host, &destroy_started] {
-        destroy_started.store(true);
-        host.reset();
-    });
-    while (!destroy_started.load()) {
-        std::this_thread::yield();
-    }
+    /* 业务未完成时释放宿主，析构不 join；handler 自持 HandlerState。 */
+    const auto destroy_begin = Clock::now();
+    host.reset();
+    BOOST_CHECK(Clock::now() - destroy_begin < 2s);
+    BOOST_CHECK(!st->returned.load());
     st->gate.Open();
-    destroy.join();
     BOOST_CHECK(st->done.WaitFor(5s));
     BOOST_CHECK(st->returned.load());
 
@@ -1106,7 +1071,7 @@ BOOST_AUTO_TEST_CASE(lifecycle_close_interrupts_drain_without_parking) {
         std::atomic<bool> closer_saw_drain{false};
         std::thread closer([&] {
             closer_saw_drain.store(host->wait_started.WaitFor(5s));
-            host->Close();
+            host->Close(fw::MakeError(fw::ErrorCode::Unavailable, "owner abort"));
         });
         r = bbt_co_await app->CoStop();
         closer.join();
@@ -1124,6 +1089,10 @@ BOOST_AUTO_TEST_CASE(lifecycle_close_interrupts_drain_without_parking) {
                 interrupted = true;
         BOOST_CHECK_MESSAGE(interrupted,
                             "failure list must record the close interrupt");
+        const auto reason = host->CloseReason();
+        BOOST_REQUIRE(reason);
+        BOOST_CHECK(reason->code == fw::ErrorCode::Unavailable);
+        BOOST_CHECK_EQUAL(reason->message, "owner abort");
         BOOST_CHECK(host->close_calls.load() >= 1);
 
         r = bbt_co_await app->CoStop();
@@ -1156,6 +1125,10 @@ BOOST_AUTO_TEST_CASE(lifecycle_close_during_retry_skips_redrain) {
         BOOST_CHECK(host->owner_closed.load());
         BOOST_CHECK(host->close_calls.load() >= 1);
         BOOST_CHECK(host->wait_calls.load() == 1);
+        const auto reason = host->CloseReason();
+        BOOST_REQUIRE(reason);
+        BOOST_CHECK(reason->code == fw::ErrorCode::TimedOut);
+        BOOST_CHECK_EQUAL(reason->message, "budget");
 
         r = bbt_co_await app->CoStop();
         BOOST_REQUIRE(r);
@@ -1165,12 +1138,16 @@ BOOST_AUTO_TEST_CASE(lifecycle_close_during_retry_skips_redrain) {
          */
         BOOST_CHECK(host->wait_calls.load() == 1);
         BOOST_CHECK(app->PendingCleanup().empty());
+        const auto retained = host->CloseReason();
+        BOOST_REQUIRE(retained);
+        BOOST_CHECK(retained->code == fw::ErrorCode::TimedOut);
+        BOOST_CHECK_EQUAL(retained->message, "budget");
     });
 }
 
 /**
  * T11：在途出站 RpcCall 挂起期间宿主 Close，后续出站调用被立即拒绝；
- * 仅当在途出站调用结束并归还出站槽位后，RPC owner 才释放并允许 FinalizeNative 回收。
+ * 仅当在途出站调用归还出站槽位后，RPC owner 才释放。
  */
 BOOST_AUTO_TEST_CASE(close_seals_egress_and_drains_inflight_outbound_before_owner_release) {
     if (!g_scheduler->IsInitialized()) {
@@ -1181,7 +1158,8 @@ BOOST_AUTO_TEST_CASE(close_seals_egress_and_drains_inflight_outbound_before_owne
     BOOST_REQUIRE(g_scheduler->IsInitialized());
 
     auto st = std::make_shared<PauseState>();
-    auto server_host = std::make_shared<fw::InfraHttpHost>(
+    framework_test::TestEngineFixture server_engine;
+    auto server_host = server_engine.MakeHost(
         Limits(), inf::ListenAddress{"127.0.0.1", 0}, "close-gate-outbound-server");
     server_host->InstallRpcHandler(
         [st](const inf::rpc::Request& request,
@@ -1195,15 +1173,14 @@ BOOST_AUTO_TEST_CASE(close_seals_egress_and_drains_inflight_outbound_before_owne
             return fw::result<inf::rpc::Response>::ok(
                 inf::rpc::Response::FromRequest(request));
         });
-    BOOST_REQUIRE(server_host->Create());
-    BOOST_REQUIRE(server_host->Start());
+    BOOST_REQUIRE(framework_test::StartTestHost(*server_host));
     const auto endpoint = server_host->bound_endpoint();
     BOOST_REQUIRE(!endpoint.empty());
 
-    auto client_host = std::make_shared<fw::InfraHttpHost>(
+    framework_test::TestEngineFixture client_engine;
+    auto client_host = client_engine.MakeHost(
         Limits(), inf::ListenAddress{"127.0.0.1", 0}, "close-gate-outbound-client");
-    BOOST_REQUIRE(client_host->Create());
-    BOOST_REQUIRE(client_host->Start());
+    BOOST_REQUIRE(framework_test::StartTestHost(*client_host));
     BOOST_REQUIRE(client_host->has_rpc_client());
 
     auto inflight_done = std::make_shared<std::promise<fw::result<inf::rpc::Response>>>();
@@ -1230,7 +1207,7 @@ BOOST_AUTO_TEST_CASE(close_seals_egress_and_drains_inflight_outbound_before_owne
     BOOST_CHECK(!outbound_settled->load(std::memory_order_acquire));
     BOOST_CHECK(!client_host->rpc_owner_released());
 
-    client_host->Close();
+    client_host->Close(framework_test::TestCloseReason());
 
     auto rejected_done = std::make_shared<std::promise<fw::result<inf::rpc::Response>>>();
     auto rejected_future = rejected_done->get_future();
@@ -1253,7 +1230,7 @@ BOOST_AUTO_TEST_CASE(close_seals_egress_and_drains_inflight_outbound_before_owne
     BOOST_REQUIRE(!rejected);
     BOOST_CHECK(rejected.error().code == fw::ErrorCode::RuntimeUnavailable);
 
-    BOOST_REQUIRE(client_host->FinalizeNative(Clock::now() + 3s));
+    BOOST_REQUIRE(framework_test::WaitTestOwners(*client_host, Clock::now() + 3s));
     BOOST_CHECK(client_host->rpc_owner_released());
     BOOST_CHECK(!client_host->has_rpc_client());
     BOOST_REQUIRE(inflight_future.wait_for(2s) == std::future_status::ready);
@@ -1263,8 +1240,7 @@ BOOST_AUTO_TEST_CASE(close_seals_egress_and_drains_inflight_outbound_before_owne
     BOOST_CHECK(outbound_returned_before_owner_release->load(std::memory_order_acquire));
 
     st->gate.Open();
-    server_host->Close();
-    BOOST_REQUIRE(server_host->FinalizeNative(Clock::now() + 3s));
+    framework_test::CloseTestHost(*server_host);
     BOOST_CHECK(server_host->rpc_owner_released());
 }
 

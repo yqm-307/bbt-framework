@@ -72,7 +72,7 @@ void InfraHttpHost::_SubmitRpcOwner(const std::shared_ptr<HandlerState>& state,
             state->rpc_done = std::move(done);
             state->rpc_owner_pending = false;
         }
-        state->cv.notify_all();
+        state->drain_waiter.Notify();
     };
     try {
         bool submitted = false;
@@ -157,7 +157,7 @@ bbt_co_async result<void> InfraHttpHost::_ServeRpc(const std::shared_ptr<Handler
                 }
             }
             if (!reason)
-                state->cv.notify_all();
+                state->drain_waiter.Notify();
         }
         while (!reason) {
             bool seal_server = false;
@@ -175,7 +175,7 @@ bbt_co_async result<void> InfraHttpHost::_ServeRpc(const std::shared_ptr<Handler
                     std::lock_guard<std::mutex> lock(state->mtx);
                     state->rpc_server_sealed = true;
                 }
-                state->cv.notify_all();
+                state->drain_waiter.Notify();
             }
 
             /**
@@ -212,7 +212,7 @@ bbt_co_async result<void> InfraHttpHost::_ServeRpc(const std::shared_ptr<Handler
     }
     state->rpc_work.Notify();
     state->http_stop.Notify();
-    state->cv.notify_all();
+    state->drain_waiter.Notify();
 
     if (server)
         (void)server->Close(*reason);

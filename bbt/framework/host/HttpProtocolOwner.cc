@@ -25,7 +25,7 @@ void InfraHttpHost::_SubmitHttpOwner(std::shared_ptr<HandlerState> state,
             state->http_done = std::move(done);
             state->http_owner_pending = false;
         }
-        state->cv.notify_all();
+        state->drain_waiter.Notify();
     };
     try {
         bool submitted = false;
@@ -67,7 +67,7 @@ bbt_co_async result<void> InfraHttpHost::_ServeHttp(const std::shared_ptr<Handle
         std::lock_guard<std::mutex> lock(state->mtx);
         state->http_start = result<void>::ok();
     }
-    state->cv.notify_all();
+    state->drain_waiter.Notify();
 
     bool sealed = false;
     for (;;) {

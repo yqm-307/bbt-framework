@@ -29,6 +29,9 @@ namespace bbt::framework {
 
 class CoApp;
 class INetworkHost;
+namespace detail {
+class HostGate;
+}
 
 /**
  * 应用级出站发送注入点（测试缝）：经路由门解析出的目标地址 +
@@ -57,6 +60,12 @@ struct CoAppSeam {
  */
 std::shared_ptr<CoApp> MakeCoAppForTest(AppOptions options,
                                         CoAppSeam seam);
+
+/**
+ * 保留默认接纳、出站与诊断装配，仅替换单次运行的宿主门。
+ */
+std::shared_ptr<CoApp> MakeCoAppWithHostGateForTest(AppOptions options, std::string name,
+                                                    std::shared_ptr<detail::HostGate> gate);
 
 /**
  * 测试侧入站分发观察口：转发到 CoApp 的私有 dispatch_inbound（经

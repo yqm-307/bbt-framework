@@ -12,6 +12,7 @@
 #include <bbt/framework/Actor.hpp>
 #include <bbt/framework/CoService.hpp>
 #include <bbt/framework/CoApp.hpp>
+#include <bbt/framework/HostRuntime.hpp>
 #include <bbt/framework/Route.hpp>
 #include <bbt/framework/CallOptions.hpp>
 #include <bbt/framework/OrderedTypes.hpp>

@@ -34,7 +34,7 @@
 #include <bbt/framework/RpcMethods.hpp>
 #include <bbt/framework/internal/CoAppSeam.hpp>
 #include <bbt/framework/internal/MethodTable.hpp>
-#include <bbt/framework/internal/NetworkHost.hpp>
+#include "TestNetworkHostStub.hpp"
 
 #include "getvalue_service.hpp"
 
@@ -56,16 +56,7 @@ bool PayloadEq(const std::vector<std::uint8_t>& p,
 /**
  * 不接纳请求也不启动的宿主桩：受管对象断言不需要真实 I/O。
  */
-class StubNetHost final : public fw::INetworkHost {
-public:
-    fw::result<void> Create() override { return fw::result<void>::ok(); }
-    fw::result<void> Start() override { return fw::result<void>::ok(); }
-    void StopAccepting() noexcept override {}
-    fw::result<void> WaitHandlersDone(bbt::co::Deadline) override {
-        return fw::result<void>::ok();
-    }
-    void Close() noexcept override {}
-};
+using StubNetHost = framework_test::NetworkHostStub;
 
 std::shared_ptr<fw::CoApp> MakeApp() {
     return fw::MakeCoAppForTest(

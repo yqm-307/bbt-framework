@@ -18,21 +18,18 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <future>
 #include <mutex>
 #include <string>
-#include <thread>
-
-#include <unistd.h>
 
 #include <bbt/coroutine/coroutine.hpp>
-#include <bbt/coroutine/detail/Define.hpp>
 #include <bbt/coroutine/detail/GlobalConfig.hpp>
 
 #include <bbt/example/v1/get_value.pb.h>
 
 #include <bbt/framework/CoApp.hpp>
+#include <bbt/framework/HostRuntime.hpp>
 
+#include "../FixtureStdin.hpp"
 #include "getvalue_service.hpp"
 
 namespace {
@@ -57,13 +54,7 @@ void AppendHandlerEntry(const std::string& request_id,
 
 } // namespace
 
-int main(int argc, char* argv[]) {
-    if (argc < 5 || std::strcmp(argv[1], "server") != 0)
-        return 90;
-    const std::string port_file = argv[2];
-    const std::string meta_file = argv[3];
-    g_journal_path = argv[4];
-
+void setup_runtime() {
     /**
      * 入站 handler 在传输层协程内运行：本示例在 handler 内做 protobuf 业务
      * payload 编解码（解析请求 + 编码响应），叠加框架分发与 wire 桥的栈占用，
@@ -79,15 +70,15 @@ int main(int argc, char* argv[]) {
      */
     g_bbt_coroutine_config->m_cfg_static_thread_num = 4;
     g_bbt_coroutine_config->m_cfg_stack_size = 512 * 1024;
+}
 
+int bbtco_main(int argc, char* argv[]) {
+    if (argc < 5 || std::strcmp(argv[1], "server") != 0)
+        return 90;
+    const std::string port_file = argv[2];
+    const std::string meta_file = argv[3];
+    g_journal_path = argv[4];
     getvalue::SetServedHook(&AppendHandlerEntry);
-
-    /**
-     * 普通 main + 协程入口：先启动 runtime，再把宿主流程投递进受管协程
-     * （装配/启动/等待关闭/收口全部在 Co 域；RequestShutdown 由 native
-     * stdin-EOF 路径发出，仅触发请求，不执行收口）。
-     */
-    g_scheduler->Start();
 
     bbt::framework::AppLimits limits;
     limits.max_objects = 64;
@@ -106,89 +97,24 @@ int main(int argc, char* argv[]) {
          */
                        .SetLocalIdentity("getvalue-server");
 
-    /**
-     * 装配结果跨协程/线程交接：endpoint 经 promise 交给宿主线程写端口
-     * 文件；App 指针发布后宿主线程只做 RequestShutdown（幂等 noexcept）；
-     * 退出码经 promise 回传（0=按期优雅收口，2=启动失败，4=收口未竟）。
-     */
-    std::promise<std::string> bound_ep;
-    std::promise<int> rc_slot;
-    std::shared_ptr<bbt::framework::CoApp> app_handle;
-    std::mutex app_mtx;
-
-    bool submitted = false;
-    g_scheduler->RegistCoroutineTask(
-        [options = std::move(options), &bound_ep, &rc_slot,
-         &app_handle, &app_mtx]() mutable {
-            auto app = bbt::framework::CoApp::Create(options,
-                                                     "getvalue-server");
-            if (!app) {
-                std::fprintf(stderr, "server: CoApp::Create failed\n");
-                rc_slot.set_value(4);
-                return;
-            }
-            {
-                std::lock_guard<std::mutex> lk(app_mtx);
-                app_handle = app;
-            }
-            auto install = bbt_co_await app->CoInstallService<
-                getvalue::GetValueService>(
-                bbt::framework::ServiceOptions{}
-                    .SetExecution(bbt::framework::ExecutionPolicy::Concurrent)
-                    .SetMaxInflight(64));
-            if (!install) {
-                std::fprintf(stderr, "server: CoInstallService failed: %s\n",
-                             install.error().message.c_str());
-                rc_slot.set_value(2);
-                return;
-            }
-            auto started = bbt_co_await app->CoStart(
-                bbt::framework::LifecycleOptions{}.SetDeadline(
-                    std::chrono::steady_clock::now() +
-                    std::chrono::seconds{5}));
-            if (!started) {
-                std::fprintf(stderr, "server: CoStart failed: %s\n",
-                             started.error().message.c_str());
-                rc_slot.set_value(2);
-                return;
-            }
-            bound_ep.set_value(app->BoundEndpoint());
-            const auto waited = bbt_co_await app->CoWaitShutdownRequest();
-            (void)waited;
-            auto stopped = bbt_co_await app->CoStop(
-                bbt::framework::LifecycleOptions{}.SetDeadline(
-                    std::chrono::steady_clock::now() +
-                    std::chrono::seconds{3}));
-            rc_slot.set_value(
-                stopped && app->State() ==
-                               bbt::framework::AppState::Stopped
-                    ? 0
-                    : 4);
-        },
-        submitted);
-    if (!submitted) {
-        std::fprintf(stderr, "server: coroutine task rejected\n");
+    auto app = bbt::framework::CoApp::Create(std::move(options), "getvalue-server");
+    if (!app) {
+        std::fprintf(stderr, "server: CoApp::Create failed\n");
         return 4;
     }
-
-    /**
-     * 轮询绑定地址（动态端口；CoStart 完成后由协程侧发布）。
-     */
-    auto bound = bound_ep.get_future();
-    if (bound.wait_for(std::chrono::seconds{10}) != std::future_status::ready) {
-        /**
-         * 启动相位已由协程侧如实写入 rc_slot（promise 单次写入）；宿主侧只
-         * 触发关闭请求后按启动失败退出，不二次写入。
-         */
-        {
-            std::lock_guard<std::mutex> lk(app_mtx);
-            if (app_handle)
-                app_handle->RequestShutdown();
-        }
-        std::fprintf(stderr, "server did not bind\n");
-        return 5;
+    auto install = bbt_co_await app->CoInstallService<getvalue::GetValueService>(
+        bbt::framework::ServiceOptions{}.SetExecution(bbt::framework::ExecutionPolicy::Concurrent).SetMaxInflight(64));
+    if (!install) {
+        std::fprintf(stderr, "server: CoInstallService failed: %s\n", install.error().message.c_str());
+        return 2;
     }
-    const std::string endpoint = bound.get();
+    auto started = bbt_co_await app->CoStart(bbt::framework::LifecycleOptions{}.SetDeadline(
+        std::chrono::steady_clock::now() + std::chrono::seconds{5}));
+    if (!started) {
+        std::fprintf(stderr, "server: CoStart failed: %s\n", started.error().message.c_str());
+        return 2;
+    }
+    const std::string endpoint = app->BoundEndpoint();
     const auto colon = endpoint.rfind(':');
     const std::string port = endpoint.substr(colon + 1);
 
@@ -212,19 +138,12 @@ int main(int argc, char* argv[]) {
     }
     std::fprintf(stderr, "getvalue server up endpoint=%s\n", endpoint.c_str());
 
-    char buf[8];
-    while (::read(STDIN_FILENO, buf, sizeof(buf)) > 0) {
-    }
-    /**
-     * stdin EOF：native 线程发关闭请求（仅置位并唤醒唯一 waiter；
-     * 主协程亲自 CoStop 收口）。
-     */
-    {
-        std::lock_guard<std::mutex> lk(app_mtx);
-        if (app_handle)
-            app_handle->RequestShutdown();
-    }
-    const int rc = rc_slot.get_future().get();
+    const bool eof = bbt_co_await framework_example::CoWaitForFixtureEof();
+    const auto stopped = bbt_co_await app->CoStop(bbt::framework::LifecycleOptions{}.SetDeadline(
+        std::chrono::steady_clock::now() + std::chrono::seconds{3}));
+    const int rc = eof && stopped && app->State() == bbt::framework::AppState::Stopped ? 0 : 4;
     std::fprintf(stderr, "getvalue server rc=%d\n", rc);
     return rc;
 }
+
+BBT_FRAMEWORK_MAIN_WITH_SETUP_AND_ARGS()

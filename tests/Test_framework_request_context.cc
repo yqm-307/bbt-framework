@@ -35,7 +35,7 @@
 #include <bbt/framework/RequestContext.hpp>
 #include <bbt/framework/internal/CallOptionsAdapter.hpp>
 #include <bbt/framework/internal/CoAppSeam.hpp>
-#include <bbt/framework/internal/NetworkHost.hpp>
+#include "TestNetworkHostStub.hpp"
 #include <bbt/framework/internal/RequestScope.hpp>
 
 namespace fw = bbt::framework;
@@ -85,16 +85,7 @@ std::shared_ptr<const fw::RequestContext> MakeCtx(
 /**
  * 不接纳请求也不启动的宿主桩：出站断言走缝发送，不需要真实 I/O。
  */
-class StubNetHost final : public fw::INetworkHost {
-public:
-    fw::result<void> Create() override { return fw::result<void>::ok(); }
-    fw::result<void> Start() override { return fw::result<void>::ok(); }
-    void StopAccepting() noexcept override {}
-    fw::result<void> WaitHandlersDone(co::Deadline) override {
-        return fw::result<void>::ok();
-    }
-    void Close() noexcept override {}
-};
+using StubNetHost = framework_test::NetworkHostStub;
 
 /**
  * 缝发送的如实回信：回显 envelope 全部受校验字段，载荷为哑字节。

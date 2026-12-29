@@ -25,24 +25,23 @@
 #include <chrono>
 #include <cstdio>
 #include <functional>
-#include <cstdlib>
+#include <cerrno>
 #include <cstring>
 #include <fstream>
 #include <memory>
 #include <string>
-#include <thread>
-
+#include <poll.h>
 #include <unistd.h>
 
+#include <bbt/coroutine/coroutine.hpp>
 #include <bbt/coroutine/detail/GlobalConfig.hpp>
-#include <bbt/coroutine/detail/Scheduler.hpp>
-#include <bbt/coroutine/syntax/SyntaxMacro.hpp>
 
 #include <bbt/infra/common/NetworkTypes.hpp>
 #include <bbt/infra/common/Result.hpp>
 #include <bbt/infra/rpc/Request.hpp>
 #include <bbt/infra/rpc/Response.hpp>
 #include <bbt/framework/internal/InfraHttpHost.hpp>
+#include <bbt/framework/HostRuntime.hpp>
 
 using namespace bbt::infra;
 
@@ -53,8 +52,6 @@ constexpr std::size_t kTestMaxBody = 64 * 1024;
  * 服务端会话身份；客户端（tests/rpc_xlang_client.py）使用互异身份。
  */
 constexpr const char* kServerIdentity = "cpp-xlang-server";
-
-std::shared_ptr<bbt::framework::InfraHttpHost> g_host;
 
 result<rpc::Response> XlangRpcHandler(const rpc::Request& request,
                                       const std::function<void()>& on_dispatched) {
@@ -97,11 +94,16 @@ result<rpc::Response> XlangRpcHandler(const rpc::Request& request,
         "unknown route " + service + "/" + method));
 }
 
-void RuntimeSetup() {
-    auto* cfg = bbt::co::detail::GlobalConfig::GetInstance().get();
-    cfg->m_cfg_static_thread_num = 4;
-    if (!g_scheduler->IsInitialized())
-        g_scheduler->Start(bbt::co::SCHE_START_OPT_SCHE_THREAD);
+}
+
+void setup_runtime() {
+    g_bbt_coroutine_config->m_cfg_static_thread_num = 4;
+    g_bbt_coroutine_config->m_cfg_stack_size = 64 * 1024;
+}
+
+int bbtco_main(int argc, char* argv[]) {
+    if (argc < 3 || std::strcmp(argv[1], "server") != 0)
+        return 90;
 
     NetworkLimits limits{};
     limits.max_connections = 16;
@@ -110,42 +112,43 @@ void RuntimeSetup() {
     limits.max_body_bytes = kTestMaxBody;
     limits.incoming_timeout = std::chrono::milliseconds{5000};
 
-    g_host = std::make_shared<bbt::framework::InfraHttpHost>(
+    auto host = std::make_shared<bbt::framework::InfraHttpHost>(
         limits, ListenAddress{"127.0.0.1", 0}, kServerIdentity);
-    g_host->InstallRpcHandler(XlangRpcHandler);
-    if (!g_host->Create() || !g_host->Start()) {
-        g_host->Close();
-        g_host.reset();
-    }
-}
-
-void RuntimeTeardown() {
-    if (g_host) {
-        g_host->StopAccepting();
-        if (!g_host->WaitHandlersDone(std::chrono::steady_clock::now() +
-                                      std::chrono::seconds{5}))
-            std::abort();
-        g_host->Close();
-        if (g_host->close_error())
-            std::abort();
-        g_host.reset();
-    }
-}
-
-} // namespace
-
-int main(int argc, char* argv[]) {
-    if (argc < 3 || std::strcmp(argv[1], "server") != 0)
-        return 90;
-    RuntimeSetup();
-    if (!g_host)
+    host->InstallRpcHandler(XlangRpcHandler);
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+    if (auto created = host->Create(); !created) {
+        std::fprintf(stderr, "xlang: create host: %s\n", created.error().message.c_str());
         return 3;
+    }
+    if (auto started = bbt_co_await host->Start(Clock::now() + 5s); !started) {
+        std::fprintf(stderr, "xlang: start host: %s\n", started.error().message.c_str());
+        (void)bbt_co_await host->CoWaitOwnersReleased(Clock::now() + 5s);
+        return 3;
+    }
     {
         std::ofstream f(argv[2], std::ios::trunc);
-        f << g_host->bound_address()->port;
+        f << host->bound_address()->port;
     }
-    char buf[8];
-    while (::read(STDIN_FILENO, buf, sizeof(buf)) > 0) {}
-    RuntimeTeardown();
-    return 0;
+
+    /**
+     * stdin 管道由测试驱动器控制，不阻塞 runtime worker。
+     */
+    for (pollfd input{STDIN_FILENO, POLLIN, 0};;) {
+        const int ready = ::poll(&input, 1, 0);
+        if (ready == 0 || (ready < 0 && errno == EINTR)) {
+            bbt_co_await bbtco_sleep(10);
+            continue;
+        }
+        char buf[8];
+        if (ready < 0 || ::read(input.fd, buf, sizeof(buf)) <= 0)
+            break;
+    }
+    const auto deadline = Clock::now() + 5s;
+    const auto drained = bbt_co_await host->WaitHandlersDone(deadline);
+    host->Close(drained ? MakeError(ErrorCode::Closed, "xlang server stopped") : drained.error());
+    const auto released = bbt_co_await host->CoWaitOwnersReleased(deadline);
+    return drained && released ? 0 : 4;
 }
+
+BBT_FRAMEWORK_MAIN_WITH_SETUP_AND_ARGS()

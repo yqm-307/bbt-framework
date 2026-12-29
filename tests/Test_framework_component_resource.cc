@@ -55,7 +55,7 @@ fw::AppOptions MakeAppOptions() {
 }
 
 /**
- * 在受管协程内执行 fn；与 v2_core 相同的宿主线程 CV 等待模式。
+ * 在受管协程内执行 fn；与 core_assembly 相同的宿主线程 CV 等待模式。
  */
 template <class F>
 bool RunInManagedCoroutine(F&& fn,

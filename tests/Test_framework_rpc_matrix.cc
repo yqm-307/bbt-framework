@@ -56,6 +56,8 @@
 #include <bbt/coroutine/detail/Scheduler.hpp>
 
 #include <bbt/framework/internal/InfraHttpHost.hpp>
+#include <bbt/framework/internal/CoAppSeam.hpp>
+#include "TestEngineFixture.hpp"
 #include <bbt/framework/internal/RpcBridge.hpp>
 #include <bbt/infra/common/NetworkTypes.hpp>
 #include <bbt/infra/rpc/Request.hpp>
@@ -413,6 +415,7 @@ fw::AppOptions AppOpts(std::chrono::milliseconds lifecycle_budget) {
 }
 
 struct ServerHandle {
+    framework_test::TestEngineFixture engine;
     std::thread th;
     std::promise<std::shared_ptr<fw::CoApp>> app_ready;
     std::promise<bool> started;
@@ -465,7 +468,7 @@ void ServerTaskBody(ServerHandle* h, fw::AppOptions opts,
         h->done.store(true, std::memory_order_release);
     };
     try {
-        auto app = fw::CoApp::Create(std::move(opts), "matrix-server");
+        auto app = fw::MakeCoAppWithHostGateForTest(std::move(opts), "matrix-server", h->engine.Gate());
         h->app_ready.set_value(app);
         for (auto& [name, s] : components) {
             auto installed = bbt_co_await
@@ -591,6 +594,7 @@ bool WaitAppState(fw::CoApp& app, fw::AppState want,
  */
 
 struct ClientEnv {
+    framework_test::TestEngineFixture engine;
     std::shared_ptr<fw::InfraHttpHost> rt;
     std::shared_ptr<fw::RpcEgress> egress;
 
@@ -601,14 +605,8 @@ struct ClientEnv {
         lim.max_header_bytes = 16 * 1024;
         lim.max_body_bytes = 64 * 1024;
         lim.incoming_timeout = std::chrono::milliseconds{30000};
-        auto r = std::make_shared<fw::InfraHttpHost>(
-            lim, inf::ListenAddress{"127.0.0.1", 0}, "matrix-client");
-        if (!r)
-            return false;
-        rt = r;
-        if (auto s = rt->Create(); !s)
-            return false;
-        if (auto s = rt->Start(); !s)
+        rt = engine.MakeHost(lim, inf::ListenAddress{"127.0.0.1", 0}, "matrix-client");
+        if (auto s = framework_test::StartTestHost(*rt); !s)
             return false;
         if (!rt->has_rpc_client())
             return false;
@@ -616,9 +614,11 @@ struct ClientEnv {
         return true;
     }
     void Stop() {
-        if (rt)
-            rt->Close();
+        if (rt && !rt->CloseReason())
+            framework_test::CloseTestHost(*rt);
     }
+
+    ~ClientEnv() { Stop(); }
 };
 struct ClientStopOnExit {
     ClientEnv* c;

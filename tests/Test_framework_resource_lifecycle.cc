@@ -61,7 +61,7 @@
  * 机器面（测试缝构造/桩宿主）显式走 internal 头。
  */
 #include <bbt/framework/internal/CoAppSeam.hpp>
-#include <bbt/framework/internal/NetworkHost.hpp>
+#include "TestNetworkHostStub.hpp"
 
 namespace fw = bbt::framework;
 using bbt::framework::ErrorCode;
@@ -80,22 +80,25 @@ constexpr int kExitStartFailed = 1;
 /**
  * ── INetworkHost 桩：记录调用名。──
  */
-class StubNetHost final : public fw::INetworkHost {
+class StubNetHost final : public framework_test::NetworkHostStub {
 public:
     fw::result<void> Create() override {
         _Record("net.create");
         return fw::result<void>::ok();
     }
-    fw::result<void> Start() override {
+    bbt_co_async fw::result<void> Start(bbt::co::Deadline) override {
         _Record("net.start");
         return fw::result<void>::ok();
     }
     void StopAccepting() noexcept override { _Record("net.stop_accepting"); }
-    fw::result<void> WaitHandlersDone(bbt::co::Deadline) override {
+    bbt_co_async fw::result<void> WaitHandlersDone(bbt::co::Deadline deadline) override {
         _Record("net.wait_handlers");
-        return fw::result<void>::ok();
+        return bbt_co_await NetworkHostStub::WaitHandlersDone(deadline);
     }
-    void Close() noexcept override { _Record("net.close"); }
+    void Close(fw::Error reason) noexcept override {
+        NetworkHostStub::Close(std::move(reason));
+        _Record("net.close");
+    }
 
     std::vector<std::string> Names() const {
         std::lock_guard<std::mutex> lk(m_mtx);

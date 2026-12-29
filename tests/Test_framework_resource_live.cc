@@ -86,7 +86,7 @@
 #include <bbt/framework/CoApp.hpp>
 #include <bbt/framework/RequestContext.hpp>
 #include <bbt/framework/internal/CoAppSeam.hpp>
-#include <bbt/framework/internal/NetworkHost.hpp>
+#include "TestNetworkHostStub.hpp"
 
 namespace fw = bbt::framework;
 namespace co = bbt::co;
@@ -197,19 +197,13 @@ private:
  * ── INetworkHost 桩：live 用例不经真实 socket；宿主只提供生命周期骨架，
  * 入站由 dispatch_inbound 直接驱动。──
  */
-class NullNetHost final : public fw::INetworkHost {
+class NullNetHost final : public framework_test::NetworkHostStub {
 public:
     TestLatch start_seen{1};
-    fw::result<void> Create() override { return fw::result<void>::ok(); }
-    fw::result<void> Start() override {
+    bbt_co_async fw::result<void> Start(co::Deadline) override {
         start_seen.CountDown();
         return fw::result<void>::ok();
     }
-    void StopAccepting() noexcept override {}
-    fw::result<void> WaitHandlersDone(co::Deadline) override {
-        return fw::result<void>::ok();
-    }
-    void Close() noexcept override {}
 };
 
 /**

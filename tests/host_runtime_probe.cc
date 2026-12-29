@@ -1,0 +1,270 @@
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <fcntl.h>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <unistd.h>
+#include <bbt/coroutine/coroutine.hpp>
+#include <bbt/coroutine/sync/CoWaiter.hpp>
+#include <bbt/framework/Framework.hpp>
+#include <bbt/framework/HostRuntime.hpp>
+#include <bbt/framework/internal/HostGate.hpp>
+#include <bbt/infra/net/detail/EngineTestAccess.hpp>
+#include <bbt/infra/net/detail/TestHooks.hpp>
+
+namespace fw = bbt::framework;
+namespace co = bbt::co;
+namespace net = bbt::infra::net;
+using namespace std::chrono_literals;
+
+namespace {
+std::thread::id g_main_thread;
+std::atomic<int> g_runs{0};
+std::atomic<bool> g_native_main{true};
+
+/* 仅在 Run 期间借用观测，返回前锁内清空避免悬空。 */
+std::mutex g_engine_mutex;
+net::Engine* g_engine = nullptr;
+std::error_code g_run_error;
+net::EnginePhase g_run_phase{net::EnginePhase::Idle};
+std::weak_ptr<net::Engine> g_pending_engine;
+thread_local bool g_fail_on_wait = false;
+std::atomic<bool> g_injected{false};
+int g_hook_code = -1;
+
+int Fail(const char* what) {
+    std::fprintf(stderr, "probe failure: %s\n", what);
+    return 90;
+}
+
+bool IsEngineRunning() {
+    std::lock_guard lock(g_engine_mutex);
+    return g_engine && g_engine->Phase() == net::EnginePhase::Running;
+}
+
+/**
+ * 父进程为唯一写端，每阶段发 1 字节；经公开协程 fd 等待读入，不在原生主线程阻塞。
+ */
+bbt_co_async bool ReadCommand(char expected) {
+    bbtco_wait_for(STDIN_FILENO, bbtco_emev_readable, 5000);
+    char cmd{};
+    return ::read(STDIN_FILENO, &cmd, 1) == 1 && cmd == expected;
+}
+
+template <int Reply> class ProbeService final : public fw::CoService<> {
+public:
+    static constexpr std::string_view kServiceName = Reply == 17 ? "probe.first" : "probe.second";
+    explicit ProbeService(fw::detail::ConstructKey key) : fw::CoService<>(key) {}
+    fw::CoRpcResp Ping(fw::CoRpcReq) { return fw::CoRpcResp::From(std::int32_t{Reply}); }
+    static constexpr auto kRpcMethods = fw::RpcMethods(fw::Method<&ProbeService::Ping>("ping"));
+
+protected:
+    ~ProbeService() noexcept override = default;
+
+private:
+    friend class fw::detail::Registry;
+};
+
+bbt_co_async int RunServices(const std::shared_ptr<fw::CoApp>& app) {
+    std::printf("ready=%s\n", app->BoundEndpoint().c_str());
+    if (!(bbt_co_await ReadCommand('u')))
+        return Fail("missing uninstall command");
+    auto removed = bbt_co_await app->CoUninstallService<ProbeService<17>>();
+    if (!removed || app->FindService("probe.first") || !app->FindService("probe.second"))
+        return Fail(removed ? "service registry not updated" : removed.error().message.c_str());
+    std::puts("first-uninstalled");
+    if (!(bbt_co_await ReadCommand('s')))
+        return Fail("missing stop command");
+    auto stopped = bbt_co_await app->CoStop();
+    if (!stopped || app->State() != fw::AppState::Stopped || !IsEngineRunning())
+        return Fail("CoStop must reach AppState::Stopped while the Engine is still Running");
+    std::puts("app-stopped-before-engine");
+    return 0;
+}
+
+/**
+ * 与 infra EngineCloseFinalizeRetry 同款的瞬时 Unbind 故障，直接作用在真实 Engine 上。
+ */
+bbt_co_async int RunPending() {
+    auto engine = net::Engine::Create(nullptr);
+    g_pending_engine = engine;
+    net::EngineTestAccess::ArmFault(*engine, net::FaultPoint::Unbind);
+    net::EngineConfig config;
+    config.runtime_progress = net::RuntimeProgress::Independent;
+    config.options.num_event_loop = 1;
+    std::error_code error;
+    config.listen_addresses.push_back(net::Address::Ip("127.0.0.1", 0, error));
+    if (error || engine->EnableAcceptHandoff(8))
+        return Fail("pending: configure listener/handoff");
+    auto published = fw::detail::HostGate::RuntimeGate().Publish(engine, std::move(config));
+    if (!published)
+        return Fail(published.error().message.c_str());
+    auto running = bbt_co_await engine->CoWaitRunning({std::chrono::steady_clock::now() + 10s});
+    if (!running)
+        return Fail(running.error().message.c_str());
+    std::puts("pending-engine-running");
+
+    /**
+     * 在原生侧观测前释放主协程持有的强引用。
+     */
+    return 0;
+}
+
+bbt_co_async int ProbeMain(int argc, char** argv) {
+    const std::string_view mode = argv[1];
+    if (mode == "unpublished") {
+        std::puts("main-return=42-no-publication");
+        return 42;
+    }
+    if (mode == "pending")
+        return bbt_co_await RunPending();
+
+    const auto listen = argc == 3 ? std::string("127.0.0.1:") + argv[2] : "127.0.0.1:0";
+    fw::AppLimits limits{64, 64, 64, 64};
+    auto app = fw::CoApp::Create(fw::AppOptions{}
+                                     .Listen(listen)
+                                     .SetAppLimits(limits)
+                                     .SetNetworkLimits({64, 64, 16 * 1024, 64 * 1024, 3000ms})
+                                     .SetLifecycleBudget(10s)
+                                     .SetShutdownBudget(3s)
+                                     .SetLocalIdentity("host-runtime-probe"),
+                                 "host-runtime-probe");
+    const auto service = fw::ServiceOptions{}.SetExecution(fw::ExecutionPolicy::Concurrent).SetMaxInflight(8);
+    if (!(bbt_co_await app->CoInstallService<ProbeService<17>>(service)) ||
+        !(bbt_co_await app->CoInstallService<ProbeService<29>>(service)))
+        return Fail("install probe services");
+    auto started = bbt_co_await app->CoStart();
+    if (mode == "conflict") {
+        if (started)
+            return Fail("CoStart succeeded on an occupied port");
+        const auto cause = std::make_error_code(std::errc::address_in_use).message();
+        std::printf("CoStart: %s\n", started.error().message.c_str());
+        if (started.error().code == fw::ErrorCode::TimedOut || started.error().message.find(cause) == std::string::npos)
+            return Fail("CoStart did not return the bind error");
+        std::puts("main-observed-bind-failure");
+        return 43;
+    }
+    if (!started)
+        return Fail(started.error().message.c_str());
+    if (mode == "services")
+        return bbt_co_await RunServices(app);
+
+    /**
+     * 仅测试包装在等待登记回调里消费此 TLS 标志，避免依赖固定 sleep。
+     */
+    if (!IsEngineRunning())
+        return Fail("early exit requires a running Engine");
+    g_fail_on_wait = true;
+    auto waited = bbt_co_await app->CoWaitShutdownRequest({std::chrono::steady_clock::now() + 10s});
+    g_fail_on_wait = false;
+    if (waited)
+        return Fail("CoWaitShutdownRequest returned success after an Engine failure");
+    std::printf("CoWaitShutdownRequest: %s\n", waited.error().message.c_str());
+    if (!g_injected.load() || waited.error().code != fw::ErrorCode::RuntimeUnavailable || waited.error().message.empty())
+        return Fail("missing injected failure or real shutdown error");
+    std::puts("main-observed-network-failure");
+    return 44;
+}
+
+int ObserveHook(co::HostHookContext& ctx) {
+    g_hook_code = fw::HostHook(ctx);
+    return g_hook_code;
+}
+
+}
+
+/**
+ * 仅对本探测程序启用 GNU ld --wrap，真实运行 Engine 并记录调用次数，不改产品库。
+ */
+#define REAL(symbol) REAL_IMPL(symbol)
+#define REAL_IMPL(symbol) __real_##symbol
+#define WRAP(symbol) WRAP_IMPL(symbol)
+#define WRAP_IMPL(symbol) __wrap_##symbol
+
+extern "C" std::error_code REAL(PROBE_RUN)(net::Engine*, const net::EngineConfig&);
+extern "C" std::error_code WRAP(PROBE_RUN)(net::Engine* engine, const net::EngineConfig& config) {
+    if (std::this_thread::get_id() != g_main_thread)
+        g_native_main.store(false);
+    const auto first = g_runs.fetch_add(1) == 0;
+    if (first) {
+        std::lock_guard lock(g_engine_mutex);
+        g_engine = engine;
+    }
+    const auto error = REAL(PROBE_RUN)(engine, config);
+    if (first) {
+        std::lock_guard lock(g_engine_mutex);
+        g_engine = nullptr;
+        g_run_error = error;
+        g_run_phase = engine->Phase();
+    }
+    return error;
+}
+
+using WaitCallback = std::function<bool()>;
+extern "C" co::WaitStatus REAL(PROBE_WAIT)(co::sync::CoWaiter*, const co::WaitOptions&, const WaitCallback&, co::CoEventValue*);
+extern "C" co::WaitStatus WRAP(PROBE_WAIT)(co::sync::CoWaiter* waiter, const co::WaitOptions& options,
+                                           const WaitCallback& registered, co::CoEventValue* value) {
+    if (!std::exchange(g_fail_on_wait, false))
+        return REAL(PROBE_WAIT)(waiter, options, registered, value);
+    return REAL(PROBE_WAIT)(waiter, options, [&] {
+        const bool accepted = registered();
+        if (accepted) {
+            std::lock_guard lock(g_engine_mutex);
+            const auto error = g_engine ? net::EngineTestAccess::InjectDriverFailure(*g_engine)
+                                        : std::make_error_code(std::errc::operation_not_permitted);
+            g_injected.store(!error);
+            std::printf("shutdown-wait-registered fault=%s\n", error ? error.message().c_str() : "injected");
+        }
+        return accepted; }, value);
+}
+
+int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc < 2)
+        return Fail("missing scenario");
+    const std::string_view mode = argv[1];
+    if (mode != "unpublished" && mode != "conflict" && mode != "early" && mode != "pending" && mode != "services")
+        return Fail("unknown scenario");
+    if (mode == "services" && ::fcntl(STDIN_FILENO, F_SETFL, O_NONBLOCK) == -1)
+        return Fail("cannot set nonblocking command pipe");
+    g_main_thread = std::this_thread::get_id();
+    co::RuntimeOptions options;
+    options.initial_workers = 4;
+    options.default_stack = co::StackRequest{256 * 1024, true};
+    const auto completed = co::RuntimeMain::RunWithSetupArgsAndHostHook(
+        argc, argv, &fw::PrepareHostRuntime, &ProbeMain, &ObserveHook, options);
+    const bool pending = fw::HasPendingEngine();
+    std::printf("host=%d runs=%d native-main=%d pending=%d\n", g_hook_code, g_runs.load(), g_native_main.load(), pending);
+    if (g_runs.load() != (mode == "unpublished" ? 0 : 1) || !g_native_main.load())
+        return Fail("wrong Engine::Run count or execution thread");
+    if (g_run_error)
+        std::printf("run-error=%s\n", g_run_error.message().c_str());
+    if (mode == "services" && (g_run_error || g_run_phase != net::EnginePhase::Stopped || pending))
+        return Fail("normal shutdown did not physically stop the Engine");
+    if (mode == "services")
+        std::puts("engine-stopped");
+    if (mode == "early" && (!g_run_error || !g_injected.load()))
+        return Fail("Run did not report the driver failure");
+    if (mode == "pending") {
+        auto engine = g_pending_engine.lock();
+        if (!pending || !engine || g_run_phase != net::EnginePhase::Closing || engine->Phase() != net::EnginePhase::Closing ||
+            g_run_error != std::make_error_code(std::errc::io_error) || engine->LastError() != g_run_error)
+            return Fail("first reclaim must retain the same Closing Engine and Unbind error");
+        std::puts("first-reclaim=Closing owner-retained");
+        const auto error = fw::FinalizePendingEngine();
+        if (error || fw::HasPendingEngine() || engine->Phase() != net::EnginePhase::Stopped || engine->LastError() != g_run_error)
+            return Fail(error ? error.message().c_str() : "retry did not stop the same Engine or lost first cause");
+        engine.reset();
+        if (!g_pending_engine.expired())
+            return Fail("finalize reported no pending responsibility but still retains Engine");
+        std::puts("retry-reclaim=Stopped owner-released pending=0");
+    }
+    return completed.exit_code;
+}

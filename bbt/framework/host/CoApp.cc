@@ -13,14 +13,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
-#include <deque>
 #include <functional>
 #include <mutex>
 #include <unordered_set>
 #include <utility>
 #include <stdexcept>
-#include <thread>
 
 #include <boost/scope/scope_exit.hpp>
 #include <boost/scope/scope_fail.hpp>
@@ -121,10 +118,19 @@ EntityLifecycleStats GetEntityLifecycleStats(ObjectKind kind) noexcept {
 }
 
 std::shared_ptr<CoApp> CoApp::Create(AppOptions options, std::string name) {
+    return _Create(std::move(options), std::move(name), {});
+}
+
+std::shared_ptr<CoApp> MakeCoAppWithHostGateForTest(AppOptions options, std::string name,
+                                                    std::shared_ptr<detail::HostGate> gate) {
+    return CoApp::_Create(std::move(options), std::move(name), std::move(gate));
+}
+
+std::shared_ptr<CoApp> CoApp::_Create(AppOptions options, std::string name, std::shared_ptr<detail::HostGate> gate) {
     bbt::co::RequireCoroutineContext();
     auto armed = std::make_shared<std::atomic<bool>>(false);
     auto app = MakeEntityOwner<ObjectKind::App>(
-        new CoApp(std::move(options), std::move(name)), std::default_delete<CoApp>{}, armed);
+        new CoApp(std::move(options), std::move(name), std::move(gate)), std::default_delete<CoApp>{}, armed);
     CommitEntity(ObjectKind::App, *armed);
     return app;
 }
@@ -146,14 +152,35 @@ std::shared_ptr<detail::Registry> MakeRegistry(const AppOptions& options) {
 
 } // namespace
 
-CoApp::CoApp(AppOptions options, std::string name)
+struct CoApp::ShutdownSignal {
+    void Request(std::error_code failure = {}) noexcept {
+        std::shared_ptr<bbt::co::sync::CoWaiter> waiting;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            requested = true;
+            if (!network_failure)
+                network_failure = failure;
+            waiting = waiter;
+        }
+        if (waiting)
+            waiting->Notify();
+    }
+
+    std::mutex mutex;
+    bool requested{false};
+    std::error_code network_failure;
+    std::shared_ptr<bbt::co::sync::CoWaiter> waiter;
+};
+
+CoApp::CoApp(AppOptions options, std::string name, std::shared_ptr<detail::HostGate> gate)
     : m_options(std::move(options)),
       m_object_info(bbt::co::CreateObjectInfo("framework.CoApp", std::move(name)))
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
       ,
       m_diag_flag(0)
 #endif
-{
+      ,
+      m_shutdown(std::make_shared<ShutdownSignal>()) {
     m_registry = MakeRegistry(m_options);
     auto registered = _RegisterAppObject();
     if (!registered)
@@ -168,7 +195,8 @@ CoApp::CoApp(AppOptions options, std::string name)
      */
     m_default_host = std::make_shared<InfraHttpHost>(
         m_options.NetworkLimits(), m_options.ListenAddr(),
-        m_options.LocalIdentity());
+        m_options.LocalIdentity(), [signal = m_shutdown](std::error_code error) noexcept { signal->Request(error); },
+        nullptr, std::move(gate));
     m_network_host = m_default_host;
     m_runtime = std::make_shared<AppRuntimeState>();
     InstallRpcAdmission(*m_default_host, m_runtime);
@@ -189,7 +217,8 @@ CoApp::CoApp(AppOptions options, struct CoAppSeam seam)
       ,
       m_diag_flag(0)
 #endif
-{
+      ,
+      m_shutdown(std::make_shared<ShutdownSignal>()) {
     m_registry = MakeRegistry(m_options);
     auto registered = _RegisterAppObject();
     if (!registered)
@@ -362,55 +391,6 @@ struct Completion {
         std::lock_guard<std::mutex> lk(mtx);
         return std::move(rc);
     }
-};
-
-class NativeNetworkControl {
-public:
-    static NativeNetworkControl& Instance() {
-        static NativeNetworkControl control;
-        return control;
-    }
-
-    void Submit(std::function<void()> task) {
-        {
-            std::lock_guard<std::mutex> lock(m_mtx);
-            m_tasks.push_back(std::move(task));
-        }
-        m_cv.notify_one();
-    }
-
-private:
-    NativeNetworkControl() : m_runner([this] { _Run(); }) {}
-
-    ~NativeNetworkControl() {
-        {
-            std::lock_guard<std::mutex> lock(m_mtx);
-            m_stopping = true;
-        }
-        m_cv.notify_one();
-        m_runner.join();
-    }
-
-    void _Run() {
-        for (;;) {
-            std::function<void()> task;
-            {
-                std::unique_lock<std::mutex> lock(m_mtx);
-                m_cv.wait(lock, [this] { return m_stopping || !m_tasks.empty(); });
-                if (m_tasks.empty())
-                    return;
-                task = std::move(m_tasks.front());
-                m_tasks.pop_front();
-            }
-            task();
-        }
-    }
-
-    std::mutex m_mtx;
-    std::condition_variable m_cv;
-    std::deque<std::function<void()>> m_tasks;
-    bool m_stopping{false};
-    std::thread m_runner;
 };
 
 /**
@@ -671,7 +651,7 @@ result<void> CoApp::_StartImpl(const LifecycleOptions& life) {
             _RollbackStart(started, deadline);
             return r;
         }
-        if (auto r = _StartNetworkPhase(deadline); !r) {
+        if (auto r = bbt_co_await _StartNetworkPhase(deadline); !r) {
             _RollbackStart(started, deadline);
             return r;
         }
@@ -783,9 +763,9 @@ result<void> CoApp::_StopImpl(const LifecycleOptions& life) {
     const auto deadline = m_registry->ResolveShutdownDeadline(life);
 
     /*
-     * 网络收口先于业务对象（旧宿主顺序的对应物）：拒新接纳 → 等已接纳
+     * 网络收口先于业务对象：拒新接纳 → 等已接纳
      * handler 排空。本轮关闭的总期限是上方单一绝对 deadline（未显式
-     * SetDeadline 时为 shutdown_budget）：_DrainNetwork 与 _StopAll 的
+     * SetDeadline 时为 shutdown_budget）：排空与 _StopAll 的
      * 全部子步骤共享它，不得重置。排空被证实才允许继续对象收口；排空
      * 未被证实（预算耗尽/宿主 Close 打断/其他错误）→ 记失败项、撤销
      * 接纳并请求立即关闭，但**不销毁业务对象**：owner 与资源版本
@@ -793,22 +773,23 @@ result<void> CoApp::_StopImpl(const LifecycleOptions& life) {
      * （真实排空责任不因超时消失）。
      */
     bool network_closed = false;
+    const auto reason = MakeError(ErrorCode::Closed, "framework app stopped");
 
     /**
      * Close 打断后不能由业务对象的租约推断宿主在途归零（例如 HTTP handler
-     * 不借 Service）。先用本轮期限验证原生回收，再继续清理业务对象。
+     * 不借 Service）。先用本轮期限确认协议 owner 与 handler 已释放，再清理业务对象。
      */
     if (m_network_host != nullptr) {
         if (m_network_host->CloseReason() || (s == AppState::StopIncomplete && !m_network_published)) {
             m_runtime->Release();
-            if (!_CloseNetwork(deadline)) {
+            if (!(bbt_co_await _CloseNetwork(deadline, reason))) {
                 m_state.store(AppState::StopIncomplete);
                 return result<void>::ok();
             }
             network_closed = true;
         } else {
             m_network_host->StopAccepting();
-            if (auto drained = _DrainNetwork(deadline); !drained) {
+            if (auto drained = bbt_co_await m_network_host->WaitHandlersDone(deadline); !drained) {
                 LifecycleFailure f;
                 f.object_id = Handle().Id();
                 f.operation = "stop";
@@ -835,48 +816,51 @@ result<void> CoApp::_StopImpl(const LifecycleOptions& life) {
     }
 
     _StopAll(deadline);
-    network_closed = network_closed || _CloseNetwork(deadline);
+    network_closed = network_closed || (bbt_co_await _CloseNetwork(deadline, reason));
     const bool incomplete = !network_closed || !m_registry->PendingCleanup().empty();
     m_state.store(incomplete ? AppState::StopIncomplete : AppState::Stopped);
     return result<void>::ok();
 }
 
 void CoApp::RequestShutdown() noexcept {
-    std::shared_ptr<bbt::co::sync::CoWaiter> waiter;
-    {
-        std::lock_guard<std::mutex> lk(m_run_mtx);
-        m_shutdown_req.store(true, std::memory_order_release);
-        waiter = m_shutdown_waiter;
-    }
-    if (waiter)
-        waiter->Notify();
+    m_shutdown->Request();
 }
 
 bbt_co_async result<void> CoApp::CoWaitShutdownRequest(
     const bbt::co::WaitOptions& wait) {
     if (auto ctx = _CheckCoContext(); !ctx)
         return ctx;
+    const auto signal = m_shutdown;
+    const auto outcome = [&] {
+        if (signal->network_failure)
+            return result<void>::err(MakeError(ErrorCode::RuntimeUnavailable,
+                                               "network engine exited: " + signal->network_failure.message()));
+        return result<void>::ok();
+    };
     auto waiter = bbt::co::sync::CoWaiter::Create();
     {
-        std::lock_guard<std::mutex> lk(m_run_mtx);
-        if (m_shutdown_waiter)
+        std::lock_guard<std::mutex> lock(signal->mutex);
+        if (signal->waiter)
             return result<void>::err(MakeError(ErrorCode::Overloaded,
                                                "shutdown request already has a waiter"));
-        if (m_shutdown_req.load(std::memory_order_acquire))
-            return result<void>::ok();
-        m_shutdown_waiter = waiter;
+        if (signal->requested)
+            return outcome();
+        signal->waiter = waiter;
     }
-    const auto status = waiter->WaitWithCallback(wait, [this, waiter] {
-        if (m_shutdown_req.load(std::memory_order_acquire))
+    auto release = boost::scope::make_scope_exit([&] {
+        std::lock_guard<std::mutex> lock(signal->mutex);
+        signal->waiter.reset();
+    });
+    const auto status = bbt_co_await waiter->WaitWithCallback(wait, [signal, waiter] {
+        std::lock_guard<std::mutex> lock(signal->mutex);
+        if (signal->requested)
             waiter->Notify();
         return true;
     });
-    {
-        std::lock_guard<std::mutex> lk(m_run_mtx);
-        m_shutdown_waiter.reset();
+    if (status == bbt::co::WaitStatus::Completed) {
+        std::lock_guard<std::mutex> lock(signal->mutex);
+        return outcome();
     }
-    if (status == bbt::co::WaitStatus::Completed)
-        return result<void>::ok();
     if (status == bbt::co::WaitStatus::TimedOut)
         return result<void>::err(MakeError(ErrorCode::TimedOut, "shutdown request timed out"));
     if (status == bbt::co::WaitStatus::Cancelled)
@@ -950,13 +934,17 @@ void CoApp::_RollbackStart(const std::vector<ObjectId>& started,
             std::lock_guard<std::mutex> lk(m_registry->Mutex());
             m_state.store(AppState::Stopping);
         }
-        const bool network_closed = _CloseNetwork(deadline);
+        const bool network_closed = bbt_co_await _CloseNetwork(deadline, MakeError(ErrorCode::Closed, "framework start rolled back"));
         if (m_network_published) {
             m_runtime->Release();
             m_network_published = false;
         }
         if (started.empty()) {
             m_state.store(network_closed ? AppState::Stopped : AppState::StopIncomplete);
+            return;
+        }
+        if (!network_closed) {
+            m_state.store(AppState::StopIncomplete);
             return;
         }
 
@@ -977,7 +965,7 @@ void CoApp::_RollbackStart(const std::vector<ObjectId>& started,
             }
         }
 
-        bool incomplete = !network_closed;
+        bool incomplete = false;
         std::vector<const ObjectId*> services_to_finish;
         services_to_finish.reserve(services.size());
         auto release = boost::scope::make_scope_fail([&] {
@@ -2230,87 +2218,20 @@ result<void> CoApp::_UnbindComponentImpl(
     return result<void>::ok();
 }
 
-bbt_co_async result<void> CoApp::CoBindObject(const ObjectHandle& subject,
-                                              const ObjectHandle& target) {
-    if (auto ctx = _CheckCoContext(); !ctx)
-        return result<void>::err(std::move(ctx.error()));
-    (void)subject;
-    (void)target;
-    return result<void>::err(MakeError(ErrorCode::UnsupportedRoute,
-                                       "BindObject: non-owning relationship edges are not supported"));
-}
-
-bbt_co_async result<void> CoApp::CoUnbindObject(const ObjectHandle& subject,
-                                                const ObjectHandle& target) {
-    if (auto ctx = _CheckCoContext(); !ctx)
-        return result<void>::err(std::move(ctx.error()));
-    (void)subject;
-    (void)target;
-    return result<void>::err(MakeError(ErrorCode::UnsupportedRoute,
-                                       "UnbindObject: non-owning relationship edges are not supported"));
-}
-
-bool CoApp::_CloseNetwork(bbt::co::Deadline deadline) {
+bbt_co_async bool CoApp::_CloseNetwork(bbt::co::Deadline deadline, Error reason) {
     if (!m_network_host)
         return true;
-    if (std::chrono::steady_clock::now() >= deadline && !m_network_host->CloseReason())
-        m_network_host->Close();
-    auto closed = _RunNetworkTask(NetworkTask::Close, deadline, "stop: network finalization did not complete");
+    if (!m_network_host->CloseReason())
+        m_network_host->Close(std::move(reason));
+    auto closed = bbt_co_await m_network_host->CoWaitOwnersReleased(deadline);
     if (closed)
         return true;
     const auto handle = Handle();
     std::lock_guard<std::mutex> lk(m_registry->Mutex());
     m_registry->RecordFailure(LifecycleFailure{
-        handle.Id(), handle.Generation(), "stop", "finalize_network", closed.error().code,
+        handle.Id(), handle.Generation(), "stop", "wait_protocol_owners", closed.error().code,
         std::chrono::system_clock::now(), closed.error().message});
     return false;
-}
-
-result<void> CoApp::_RunNetworkTask(NetworkTask task,
-                                    bbt::co::Deadline deadline,
-                                    const char* timeout_message) {
-    auto slot = std::make_shared<Completion>();
-    try {
-        NativeNetworkControl::Instance().Submit([slot, host = m_network_host, task, deadline, timeout_message] {
-            try {
-                if (task != NetworkTask::Close && std::chrono::steady_clock::now() >= deadline) {
-                    slot->Publish(result<void>::err(MakeError(ErrorCode::TimedOut, timeout_message)));
-                    return;
-                }
-                switch (task) {
-                case NetworkTask::Start: {
-                    auto created = host->Create();
-                    if (created && std::chrono::steady_clock::now() >= deadline)
-                        created = result<void>::err(MakeError(ErrorCode::TimedOut, timeout_message));
-                    slot->Publish(created ? host->Start() : std::move(created));
-                    break;
-                }
-                case NetworkTask::Drain:
-                    slot->Publish(host->WaitHandlersDone(deadline));
-                    break;
-                case NetworkTask::Close:
-                    if (!host->CloseReason())
-                        host->Close();
-                    slot->Publish(host->FinalizeNative(deadline));
-                    break;
-                }
-            } catch (const std::exception& e) {
-                slot->Publish(result<void>::err(MakeError(ErrorCode::InternalError, e.what())));
-            } catch (...) {
-                slot->Publish(result<void>::err(MakeError(ErrorCode::InternalError, "network host task failed")));
-            }
-        });
-    } catch (const std::system_error& e) {
-        return result<void>::err(MakeError(ErrorCode::RuntimeUnavailable, e.what()));
-    }
-
-    /* 超时只结束本次等待，不取消原生操作。控制线程持有宿主，串行处理迟到结果与同代重试。 */
-    const auto status = AwaitCompletion(slot, deadline);
-    if (status != bbt::co::WaitStatus::Completed)
-        return result<void>::err(MakeError(ErrorCode::TimedOut,
-                                           std::string(timeout_message) + " (status " +
-                                               std::to_string(static_cast<int>(status)) + ")"));
-    return slot->Take();
 }
 
 std::shared_ptr<detail::Registry> RegistryForTest(const CoApp& app) {

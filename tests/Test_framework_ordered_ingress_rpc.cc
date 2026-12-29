@@ -33,6 +33,7 @@
 
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/framework/internal/InfraHttpHost.hpp>
+#include "TestEngineFixture.hpp"
 #include <bbt/framework/internal/RpcBridge.hpp>
 #include <bbt/framework/CoApp.hpp>
 #include <bbt/framework/Framework.hpp>
@@ -191,6 +192,8 @@ struct ServerState {
 };
 
 struct Fixture {
+    framework_test::TestEngineFixture server_engine;
+    framework_test::TestEngineFixture client_engine;
     inf::NetworkLimits limits{64, 64, 16384, 65536,
                               std::chrono::milliseconds{30000}};
     std::shared_ptr<fw::InfraHttpHost> host;
@@ -203,7 +206,7 @@ struct Fixture {
 
     void Start(std::atomic<int>& hits) {
         g_hits = &hits;
-        host = std::make_shared<fw::InfraHttpHost>(
+        host = server_engine.MakeHost(
             limits, inf::ListenAddress{"127.0.0.1", 0}, "ordered-server");
         InstallAdmissionForTest(host, server->app_slot);
 
@@ -335,12 +338,11 @@ struct Fixture {
             static_cast<int>(server->invalid_code),
             static_cast<int>(fw::ErrorCode::InvalidArgument));
 
-        auto runtime = std::make_shared<fw::InfraHttpHost>(
+        auto runtime = client_engine.MakeHost(
             limits, inf::ListenAddress{"127.0.0.1", 0}, "ordered-client");
         BOOST_REQUIRE(runtime);
         client_runtime = runtime;
-        BOOST_REQUIRE(client_runtime->Create());
-        BOOST_REQUIRE(client_runtime->Start());
+        BOOST_REQUIRE(framework_test::StartTestHost(*client_runtime));
         BOOST_REQUIRE(client_runtime->has_rpc_client());
         egress = std::make_shared<fw::RpcEgress>(client_runtime);
     }
@@ -392,19 +394,16 @@ struct Fixture {
     }
 
     ~Fixture() {
-        /**
-         * infra 关闭是同步契约：Close() 返回即物理释放。
-         */
         if (client_runtime)
-            client_runtime->Close();
+            framework_test::CloseTestHost(*client_runtime);
         if (App())
             App()->RequestShutdown();
         const auto until = Clock::now() + std::chrono::seconds{10};
         while (!server->done.load(std::memory_order_acquire) &&
                Clock::now() < until)
             std::this_thread::yield();
-        if (host)
-            host->Close();
+        if (host && server->done.load(std::memory_order_acquire))
+            framework_test::CloseTestHost(*host);
         g_hits = nullptr;
     }
 };

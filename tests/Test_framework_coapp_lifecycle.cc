@@ -47,7 +47,7 @@
  * 机器面（宿主桩/测试缝构造）显式走 internal 头。
  */
 #include <bbt/framework/internal/CoAppSeam.hpp>
-#include <bbt/framework/internal/NetworkHost.hpp>
+#include "TestNetworkHostStub.hpp"
 
 namespace fw = bbt::framework;
 namespace co = bbt::co;
@@ -137,7 +137,7 @@ struct NetCall {
     bool sched_ready;
 };
 
-class StubNetHost final : public fw::INetworkHost {
+class StubNetHost final : public framework_test::NetworkHostStub {
 public:
     fw::result<void> create_rc = fw::result<void>::ok();
     fw::result<void> start_rc = fw::result<void>::ok();
@@ -153,7 +153,7 @@ public:
         _Record("net.create");
         return create_rc;
     }
-    fw::result<void> Start() override {
+    bbt_co_async fw::result<void> Start(co::Deadline) override {
         _Record("net.start");
         start_seen.CountDown();
         auto rc = start_rc;
@@ -162,32 +162,20 @@ public:
         return rc;
     }
     void StopAccepting() noexcept override { _Record("net.stop_accepting"); }
-    fw::result<void> WaitHandlersDone(co::Deadline d) override {
+    bbt_co_async fw::result<void> WaitHandlersDone(co::Deadline d) override {
         _Record("net.wait_handlers");
+        if (auto reason = CloseReason())
+            return fw::result<void>::err(std::move(*reason));
         if (on_wait_handlers)
             return on_wait_handlers(d);
-        return fw::result<void>::ok();
+        return bbt_co_await NetworkHostStub::WaitHandlersDone(d);
     }
-    void Close() noexcept override {
+    void Close(bbt::infra::Error reason) noexcept override {
+        NetworkHostStub::Close(std::move(reason));
         _Record("net.close");
         const bool first = !closed.exchange(true, std::memory_order_acq_rel);
         if (first && on_closed)
             on_closed();
-    }
-    void Close(bbt::infra::Error reason) noexcept override {
-        {
-            std::lock_guard<std::mutex> lk(m_reason_mtx);
-            m_reason = std::move(reason);
-        }
-        Close();
-    }
-    std::optional<bbt::infra::Error> CloseReason() const noexcept override {
-        if (!closed.load(std::memory_order_acquire))
-            return std::nullopt;
-        std::lock_guard<std::mutex> lk(m_reason_mtx);
-        if (m_reason.message.empty())
-            return fw::MakeError(fw::ErrorCode::Closed, "host closed");
-        return m_reason;
     }
 
     std::vector<NetCall> Snapshot() const {
@@ -214,8 +202,6 @@ private:
     mutable std::mutex m_mtx;
     std::vector<NetCall> m_calls;
     std::atomic<bool> closed{false};
-    mutable std::mutex m_reason_mtx;
-    bbt::infra::Error m_reason{};
 };
 
 /**
@@ -632,6 +618,11 @@ CO_TEST_CASE(drain_failure_reports_incomplete_and_allows_retry) {
         BOOST_CHECK_MESSAGE(
             failures.back().message.find(expect) != std::string::npos,
             "排空错误未保留可观察: " << failures.back().message);
+        const auto code = timeout_mode ? fw::ErrorCode::TimedOut : fw::ErrorCode::InternalError;
+        const auto reason = host->CloseReason();
+        BOOST_REQUIRE(reason);
+        BOOST_CHECK(reason->code == code);
+        BOOST_CHECK_EQUAL(reason->message, expect);
         /**
          * 排空未被证实仍执行了宿主同步 Close（拒新接纳已完成，迟到
          * handler 终态由再次推进的对象收口负责）。
@@ -657,6 +648,10 @@ CO_TEST_CASE(drain_failure_reports_incomplete_and_allows_retry) {
         BOOST_REQUIRE(r);
         BOOST_CHECK(app->State() == fw::AppState::Stopped);
         BOOST_CHECK(wait_calls.load() == waits_before);
+        const auto retained = host->CloseReason();
+        BOOST_REQUIRE(retained);
+        BOOST_CHECK(retained->code == code);
+        BOOST_CHECK_EQUAL(retained->message, expect);
     }
 }
 

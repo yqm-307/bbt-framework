@@ -47,7 +47,7 @@ BOOST_AUTO_TEST_CASE(diagnostics_not_compiled) {
 #include <bbt/framework/internal/ActorMailbox.hpp>
 #include <bbt/framework/internal/CoAppSeam.hpp>
 #include <bbt/framework/internal/InboundDispatcher.hpp>
-#include <bbt/framework/internal/NetworkHost.hpp>
+#include "TestNetworkHostStub.hpp"
 #include <bbt/framework/internal/Registry.hpp>
 #include <bbt/framework/internal/RequestScope.hpp>
 
@@ -164,16 +164,7 @@ diag::RelationSnapshot QueryAttempt(diag::RelationKind kind, std::uint64_t local
     return snapshot;
 }
 
-class StubNetHost final : public fw::INetworkHost {
-public:
-    fw::result<void> Create() override { return fw::result<void>::ok(); }
-    fw::result<void> Start() override { return fw::result<void>::ok(); }
-    void StopAccepting() noexcept override {}
-    fw::result<void> WaitHandlersDone(co::Deadline) override {
-        return fw::result<void>::ok();
-    }
-    void Close() noexcept override {}
-};
+using StubNetHost = framework_test::NetworkHostStub;
 
 std::shared_ptr<fw::CoApp> MakeTestApp() {
     auto options = fw::AppOptions{}
