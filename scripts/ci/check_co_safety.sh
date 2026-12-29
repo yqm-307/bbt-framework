@@ -47,7 +47,7 @@ git -C "$coroutine_dir" archive HEAD scripts/checks/plugin.py scripts/checks/plu
     | tar -x -C "$scratch/coroutine" || fail 'cannot archive coroutine plugin HEAD'
 
 status=0
-TMPDIR="$scratch" python3 -IB - "$root" "$cdb" "$coroutine_dir" "$infra_dir" "$scratch" "$json_out" "$verify_negatives" <<'PY' || status=$?
+TMPDIR="$scratch" python3 -IB - "$root" "$build_dir" "$cdb" "$coroutine_dir" "$infra_dir" "$scratch" "$json_out" "$verify_negatives" <<'PY' || status=$?
 import collections
 import json
 import shlex
@@ -55,23 +55,62 @@ import subprocess
 import sys
 from pathlib import Path
 
-root, cdb, coroutine, infra, scratch = map(Path, sys.argv[1:6])
-json_out, verify_negatives = sys.argv[6:]
+root, build_dir, cdb, coroutine, infra, scratch = map(Path, sys.argv[1:7])
+json_out, verify_negatives = sys.argv[7:]
 checker = scratch / 'toolkit/tools/lint/bbt_check.py'
 plugin = scratch / 'coroutine/scripts/checks/plugin.json'
 rules = {f'{family}{i:02}' for family, count in (('A', 7), ('C', 4), ('D', 6)) for i in range(1, count + 1)}
-limited = {'A07', 'D06'}
+uncertainty_rules = {'A07', 'D06'}
 
 
-def read_groups():
+def read_cmake_bool(cache_path, key):
+    if not cache_path.is_file():
+        raise ValueError(f'missing {cache_path} for independent TU inventory')
+    prefix = f'{key}:BOOL='
+    for line in cache_path.read_text(encoding='utf-8').splitlines():
+        if line.startswith(prefix):
+            return line[len(prefix):].strip().upper() in ('ON', 'TRUE', '1', 'YES')
+    return False
+
+
+def expected_framework_tus():
+    repo_tus = {
+        path.relative_to(root).as_posix()
+        for path in (root / 'bbt/framework').rglob('*.cc')
+    }
+    if not repo_tus:
+        raise ValueError('no framework .cc sources found under bbt/framework')
+    diag_enabled = read_cmake_bool(build_dir / 'CMakeCache.txt', 'BBT_FRAMEWORK_ENABLE_DIAGNOSTICS')
+    res_file = build_dir / 'framework-resource-headers.txt'
+    if not res_file.is_file():
+        raise ValueError(f'missing {res_file} for independent resource TU inventory')
+    built_resources = {line.strip() for line in res_file.read_text(encoding='utf-8').splitlines() if line.strip()}
+    expected = set()
+    for tu in repo_tus:
+        if tu == 'bbt/framework/diagnostic/Diagnostics.cc':
+            if diag_enabled:
+                expected.add(tu)
+        elif tu == 'bbt/framework/RedisNetResource.cc':
+            if 'RedisNetResource.hpp' in built_resources:
+                expected.add(tu)
+        elif tu == 'bbt/framework/MongoDbResource.cc':
+            if 'MongoDbResource.hpp' in built_resources:
+                expected.add(tu)
+        else:
+            expected.add(tu)
+    return expected, repo_tus
+
+
+def read_groups(scan_root, db_path, subdir=None):
     groups = collections.defaultdict(dict)
-    entries = json.loads(cdb.read_text(encoding='utf-8'))
+    entries = json.loads(db_path.read_text(encoding='utf-8'))
     if not isinstance(entries, list):
         raise ValueError('CDB must be an array')
+    prefix = (scan_root / subdir).resolve() if subdir else scan_root.resolve()
     for entry in entries:
         directory = Path(entry['directory'])
         source = (directory / entry['file']).resolve()
-        if source.suffix != '.cc' or not source.is_relative_to(root / 'bbt/framework'):
+        if source.suffix != '.cc' or not source.is_relative_to(prefix):
             continue
         if not directory.is_absolute():
             raise ValueError(f'{source}: CDB working directory must be absolute')
@@ -92,11 +131,16 @@ def read_groups():
             elif arg.startswith('-') or (directory / arg).resolve() != source:
                 flags.append(arg)
         group = groups[(str(directory.resolve()), *flags)]
-        tu = source.relative_to(root).as_posix()
+        tu = source.relative_to(scan_root).as_posix()
         group.setdefault(tu, {**entry, 'arguments': args})
     if not groups:
-        raise ValueError('no framework .cc translation units in CDB')
-    return groups.values()
+        raise ValueError('no matching .cc translation units in CDB')
+    return list(groups.values())
+
+
+def check_tu_completeness(expected_tus, cdb_tus):
+    missing = sorted(expected_tus - cdb_tus)
+    return missing
 
 
 def run_check(scan_root, db, tus):
@@ -142,7 +186,25 @@ def verify():
     if (gap['exit'] != 2 or not any(row['id'] == 'INPUT' and row['code'] == 'NO_BUILD_DB' for row in gap['gaps'])):
         raise ValueError('coverage negative did not return exit 2 with INPUT/NO_BUILD_DB')
     print('co-safety: negative coverage exit=2 gap=INPUT/NO_BUILD_DB')
-    return dict(rule=rule, coverage=gap)
+
+    partial_dir = scratch / 'negative-partial'
+    partial_dir.mkdir()
+    present = partial_dir / 'present.cc'
+    omitted = partial_dir / 'omitted.cc'
+    present.write_text('int ok_present() { return 1; }\n', encoding='utf-8')
+    omitted.write_text('int ok_omitted() { return 2; }\n', encoding='utf-8')
+    partial_db = partial_dir / 'compile_commands.json'
+    partial_db.write_text(json.dumps([dict(directory=str(partial_dir), file=str(present),
+                                           arguments=['c++', '-std=c++17', '-c', str(present)])]),
+                          encoding='utf-8')
+    partial_groups = read_groups(partial_dir, partial_db)
+    partial_cdb_tus = {tu for g in partial_groups for tu in g}
+    partial_expected = {p.relative_to(partial_dir).as_posix() for p in partial_dir.rglob('*.cc')}
+    partial_missing = check_tu_completeness(partial_expected, partial_cdb_tus)
+    if partial_missing != ['omitted.cc']:
+        raise ValueError(f'partial CDB negative failed to detect omitted TU (missing={partial_missing})')
+    print('co-safety: negative partial-cdb exit=2 missing=omitted.cc')
+    return dict(rule=rule, coverage=gap, partial_cdb=dict(exit=2, missing_tus=partial_missing))
 
 
 def print_issue(row, detail):
@@ -150,10 +212,19 @@ def print_issue(row, detail):
 
 
 def main():
-    groups = read_groups()
-    total = sum(map(len, groups))
-    scans, findings, gaps, errors = [], [], [], []
-    parsed = 0
+    expected_tus, repo_tus = expected_framework_tus()
+    groups = read_groups(root, cdb, 'bbt/framework')
+    cdb_tus = {tu for group in groups for tu in group}
+    missing_tus = check_tu_completeness(expected_tus, cdb_tus)
+    unexpected_tus = sorted(cdb_tus - repo_tus)
+    total = len(expected_tus)
+    scans, findings, gaps, errors, upstream_exits = [], [], [], [], []
+    if missing_tus:
+        errors.append(f'CDB missing expected framework TUs: {", ".join(missing_tus)}')
+    if unexpected_tus:
+        errors.append(f'CDB contains unexpected non-repo TUs: {", ".join(unexpected_tus)}')
+
+    parsed_set = set()
     for index, group in enumerate(groups, 1):
         db = scratch / f'group-{index}.json'
         tus = sorted(group)
@@ -161,28 +232,29 @@ def main():
         try:
             report = run_check(root, db, tus)
             scans.append(dict(tus=tus, report=report))
+            upstream_exits.append(report['exit'])
             metrics = report.get('metrics')
             if (not isinstance(metrics, dict) or metrics.get('tu_ast') != len(tus)
                     or sorted(report['targets']) != tus or sorted(report['parsed']) != tus
                     or not rules.issubset(report['checks'])):
                 errors.append(f'group {index}: incomplete TU or rule coverage')
-            parsed += len(set(report['parsed']).intersection(tus))
+            parsed_set.update(set(report['parsed']).intersection(expected_tus))
             findings.extend(report['findings'])
             gaps.extend(report['gaps'])
         except (OSError, ValueError, TypeError) as error:
             errors.append(f'group {index}: {error}')
+    parsed = len(parsed_set)
 
     for row in findings:
         print_issue(row, row['message'])
     counts = collections.Counter()
-    blocking = []
+    input_or_header_gaps = []
     for gap in gaps:
-        # Keep the plugin's uncertainty records visible, but fail on input and include discovery errors.
-        if (gap['id'] == gap['code'] and gap['id'] in limited
+        if (gap['id'] == gap['code'] and gap['id'] in uncertainty_rules
                 and not any(text in gap['reason'] for text in ('include path', 'project-local header', 'untrusted header'))):
             counts[gap['id']] += 1
         else:
-            blocking.append(gap)
+            input_or_header_gaps.append(gap)
             print_issue(gap, f"{gap['code']}: {gap['reason']}")
 
     negatives = {}
@@ -193,13 +265,24 @@ def main():
             errors.append(str(error))
     for error in errors:
         print(f'co-safety: {error}', file=sys.stderr)
-    status = 2 if errors or blocking or parsed != total else int(bool(findings))
-    print(f'co-safety: tus={parsed}/{total} findings={len(findings)} gaps={len(blocking)} '
+
+    # Preserve strict upstream exit semantics: ANY analysis gap (including A07/D06),
+    # missing TU, or upstream exit=2 yields exit=2; never downgrade gaps to 0.
+    has_incomplete_coverage = bool(
+        errors or gaps or missing_tus or unexpected_tus or parsed != total
+        or any(code == 2 for code in upstream_exits)
+    )
+    has_findings = bool(findings or any(code == 1 for code in upstream_exits))
+    status = 2 if has_incomplete_coverage else (1 if has_findings else 0)
+    print(f'co-safety: exit={status} tus={parsed}/{total} findings={len(findings)} '
+          f'total_gaps={len(gaps)} input_or_header_gaps={len(input_or_header_gaps)} '
           f'A07={counts["A07"]} D06={counts["D06"]} groups={len(groups)}')
     if json_out:
         summary = dict(schema_version=1, exit=status, total_tus=total, parsed_tus=parsed,
-                       findings=findings, gaps=gaps, blocking_gaps=blocking,
-                       tool_uncertainty={rule: counts[rule] for rule in sorted(limited)},
+                       expected_tus=sorted(expected_tus), missing_tus=missing_tus,
+                       upstream_exits=upstream_exits, findings=findings, gaps=gaps,
+                       input_or_header_gaps=input_or_header_gaps,
+                       tool_uncertainty={rule: counts[rule] for rule in sorted(uncertainty_rules)},
                        errors=errors, groups=scans, negatives=negatives)
         Path(json_out).write_text(json.dumps(summary, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     return status

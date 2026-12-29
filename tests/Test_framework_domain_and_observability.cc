@@ -206,6 +206,28 @@ bbt_co_async void VerifyDomain() {
     content.request_bytes = "different from rejected content";
     auto rejected = content;
     rejected.request_bytes = "rejected";
+
+    /**
+     * P1-06：已取得的活动 ComponentBorrow 在原生线程中也不得解引用。
+     */
+    {
+        auto active_borrow = Value(handle.Borrow());
+        CHECK(active_borrow.Valid() && active_borrow.TryGet() != nullptr);
+        std::thread borrow_native([&] {
+            CHECK(!co::IsInCoroutineContext());
+            CHECK(active_borrow.TryGet() == nullptr);
+            bool borrow_get_rejected = false;
+            try {
+                (void)active_borrow.Get();
+            } catch (const std::logic_error&) {
+                borrow_get_rejected = true;
+            }
+            CHECK(borrow_get_rejected);
+        });
+        borrow_native.join();
+        CHECK(active_borrow.TryGet() != nullptr);
+        active_borrow.Release();
+    }
     const auto before = f.app->InspectApp();
     const auto object = Value(f.app->InspectObject(f.service.Id()));
     const auto standby_before = Value(f.app->InspectObject(standby.Id()));
@@ -298,6 +320,7 @@ bbt_co_async void VerifyDrain(bool uninstall) {
         CHECK(f.app->GetRegistryStats().active_borrows == 1);
         observer.release.Notify();
         bbt_co_await Wait(event_done);
+        CHECK(bbt_co_await token.CoRevoke(Clock::now() + 2s));
         CHECK(!close_returned && f.app->GetRegistryStats().observer_callbacks_inflight == 0);
         CHECK(f.app->GetRegistryStats().active_borrows == 1);
         borrow.Release();
@@ -477,6 +500,32 @@ bbt_co_async void VerifyBlockers() {
     CheckDrained(*f.app);
 }
 
+class FailingRedactionComponent final : public fw::CoComponent {
+public:
+    struct Options {
+        bool throw_on_start = false;
+        std::string secret;
+    };
+
+    FailingRedactionComponent(fw::detail::ConstructKey key, Options options)
+        : CoComponent(key), m_options(std::move(options)) {}
+
+protected:
+    ~FailingRedactionComponent() noexcept override = default;
+    bbt_co_async fw::result<void> OnStart() override {
+        if (m_options.throw_on_start)
+            throw std::runtime_error(m_options.secret);
+        return fw::result<void>::err(fw::MakeError(Code::InvalidArgument, m_options.secret));
+    }
+    void OnUninstall() override {
+        throw std::runtime_error(m_options.secret);
+    }
+    friend class fw::detail::Registry;
+
+private:
+    Options m_options;
+};
+
 bbt_co_async void VerifyRedaction() {
     Fixture f;
     bbt_co_await f.Start();
@@ -484,6 +533,39 @@ bbt_co_async void VerifyRedaction() {
     CHECK(Instance<Service>(*f.app, f.service).SpawnTask("throwing-task", [marker](fw::ObjectStopToken) {
         throw std::runtime_error(std::string(marker));
     }));
+    CHECK(bbt_co_await f.app->CoInstallComponent<FailingRedactionComponent>(
+        "err-hook", FailingRedactionComponent::Options{false, std::string(marker)}));
+    CHECK(bbt_co_await f.app->CoInstallComponent<FailingRedactionComponent>(
+        "throw-hook", FailingRedactionComponent::Options{true, std::string(marker)}));
+    const auto err_h = Value(f.app->FindComponent<FailingRedactionComponent>("err-hook"));
+    const auto throw_h = Value(f.app->FindComponent<FailingRedactionComponent>("throw-hook"));
+
+    /* 直接返回给调用方的错误仍保留详情；持久诊断（Info/Inspect/LifecycleFailures）全部脱敏。 */
+    const auto err_res = bbt_co_await f.app->CoStartObject(err_h, Deadline());
+    CheckError(err_res, Code::InvalidArgument);
+    CHECK(err_res.error().message.find(marker) != std::string::npos);
+    const auto throw_res = bbt_co_await f.app->CoStartObject(throw_h, Deadline());
+    CheckError(throw_res, Code::InternalError);
+    CHECK(throw_res.error().message.find(marker) != std::string::npos);
+
+    const auto check_no_leak = [&](const std::string& where, const std::string& text) {
+        if (text.find(marker) != std::string::npos) {
+            std::fprintf(stderr, "redaction leaked synthetic credential via %s: %s\n",
+                         where.c_str(), text.c_str());
+            CHECK(false);
+        }
+    };
+    for (const auto& h : {err_h, throw_h}) {
+        const auto info = Value(h.Info());
+        CHECK(info.last_error.has_value());
+        check_no_leak("ObjectHandle::Info.last_error", info.last_error->message);
+        const auto insp = Value(f.app->InspectObject(h.Id()));
+        CHECK(insp.last_error.has_value());
+        check_no_leak("InspectObject.last_error", insp.last_error->message);
+    }
+
+    CHECK(bbt_co_await f.app->CoUninstall(err_h, Deadline()));
+    CHECK(bbt_co_await f.app->CoUninstall(throw_h, Deadline()));
     CHECK(bbt_co_await f.app->CoStopObject(f.service, Deadline()));
     const auto snapshot = f.app->InspectApp();
     const auto direct = f.app->LifecycleFailures();
@@ -494,18 +576,15 @@ bbt_co_async void VerifyRedaction() {
     CHECK(std::count_if(snapshot.lifecycle_failures.begin(), snapshot.lifecycle_failures.end(), matches) == 1);
     CHECK(std::count_if(direct.begin(), direct.end(), matches) == 1);
     for (const auto& row : snapshot.lifecycle_failures)
-        CHECK(row.message.find(marker) == std::string::npos);
-    CHECK(bbt_co_await f.app->CoStop(Deadline()));
+        check_no_leak("InspectApp.lifecycle_failures", row.message);
     for (const auto& row : direct)
-        if (row.message.find(marker) != std::string::npos) {
-            std::fprintf(stderr, "LifecycleFailures exposed the synthetic credential in %s/%s; InspectApp did not\n",
-                         row.operation.c_str(), row.phase.c_str());
-            CHECK(false);
-        }
+        check_no_leak("LifecycleFailures", row.message);
+    CHECK(bbt_co_await f.app->CoStop(Deadline()));
 }
 
 /**
- * 退役中的慢回调仍占用全局额度；其他对象的真实状态推进不得等待它。
+ * 慢观察者不得阻塞触发事件的生命周期操作（按期限推进）；退役中的慢回调仍占用
+ * 全局额度并导致超限丢弃计数，释放后经 CoRevoke 干净排空。
  */
 bbt_co_async void VerifySlowObserver() {
     fw::AppLimits limits;
@@ -513,16 +592,16 @@ bbt_co_async void VerifySlowObserver() {
     Fixture f(fw::AppOptions{}.SetAppLimits(limits));
     bbt_co_await f.Start();
     Gate observer;
-    Signal removed;
     auto slow = Value(bbt_co_await f.app->CoObserve(f.app->Handle(), f.next, [&](const fw::ObjectStateEvent& event) {
         CHECK(event.id == f.next.Id() && event.generation == f.next.Generation());
         observer.entered.Notify();
         bbt_co_await Wait(observer.release);
     }));
-    bbtco [&]() {
-        CHECK(bbt_co_await f.app->CoUninstall(f.next, Deadline()));
-        removed.Notify();
-    };
+
+    /* P1-01：触发卸载的原操作必须在短期限内直接完成，不得被慢观察者挂死。 */
+    const auto uninstall_started = Clock::now();
+    CHECK(bbt_co_await f.app->CoUninstall(f.next, Deadline(250ms)));
+    CHECK(Clock::now() - uninstall_started < 200ms);
     bbt_co_await Wait(observer.entered);
     slow.Revoke();
     CHECK(f.app->GetRegistryStats().observer_callbacks_inflight == 1);
@@ -537,10 +616,25 @@ bbt_co_async void VerifySlowObserver() {
     CHECK(f.app->GetRegistryStats().observer_callbacks_inflight == 1 && delivered == 0);
     CHECK(f.app->GetRegistryStats().observer_events_dropped_total >= dropped + 16);
     observer.release.Notify();
-    bbt_co_await Wait(removed);
+    CHECK(bbt_co_await slow.CoRevoke(Clock::now() + 2s));
+    CHECK(f.app->GetRegistryStats().observer_callbacks_inflight == 0);
     CHECK(bbt_co_await f.app->CoPauseObject(f.service, Deadline()));
     CHECK(delivered > 0);
+    CHECK(bbt_co_await f.app->CoResumeObject(f.service, Deadline()));
     CHECK(bbt_co_await other.CoRevoke(Clock::now() + 2s));
+
+    /* 验证自身状态转换（CoPauseObject）也不被目标上的慢观察者无限阻塞。 */
+    Gate pause_observer;
+    auto slow_pause = Value(bbt_co_await f.app->CoObserve(f.app->Handle(), f.service, [&](const fw::ObjectStateEvent&) {
+        pause_observer.entered.Notify();
+        bbt_co_await Wait(pause_observer.release);
+    }));
+    const auto pause_started = Clock::now();
+    CHECK(bbt_co_await f.app->CoPauseObject(f.service, Deadline(250ms)));
+    CHECK(Clock::now() - pause_started < 200ms);
+    bbt_co_await Wait(pause_observer.entered);
+    pause_observer.release.Notify();
+    CHECK(bbt_co_await slow_pause.CoRevoke(Clock::now() + 2s));
     CHECK(bbt_co_await f.app->CoStop(Deadline()));
     CheckDrained(*f.app);
 }

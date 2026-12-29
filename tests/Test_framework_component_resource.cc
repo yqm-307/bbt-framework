@@ -141,6 +141,25 @@ static void resource_close_releases_published_client_body(const framework_test::
     auto owner = h.value().lock();
     BOOST_REQUIRE(owner);
 
+    /**
+     * P1-06：原生线程调用 WithClient 须在执行回调前返回 InvalidContext。
+     */
+    {
+        bool native_invoked = false;
+        fw::result<bbt::infra::redis::RedisCliStats> native_res = fw::result<bbt::infra::redis::RedisCliStats>::err(
+            fw::MakeError(ErrorCode::InternalError, "unset"));
+        std::thread native([&] {
+            native_res = owner->WithClient([&](auto& client) {
+                native_invoked = true;
+                return client.Stats();
+            });
+        });
+        native.join();
+        BOOST_CHECK(!native_invoked);
+        BOOST_REQUIRE(!native_res);
+        BOOST_CHECK(native_res.error().code == ErrorCode::InvalidContext);
+    }
+
     auto blocked = bbt_co_await app->CoUninstallComponent<fw::RedisNetResource>("cache");
     BOOST_CHECK(!blocked && blocked.error().code == ErrorCode::Overloaded);
 

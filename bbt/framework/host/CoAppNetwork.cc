@@ -49,7 +49,8 @@ result<void> CoApp::_ValidateNetworkConfig() const {
 
 bool CoApp::_NeedsNetwork() const noexcept {
     return m_net->seam_host || m_options.ListenUri().has_value() ||
-           !m_options.StaticRoutes().empty() || m_options.DynamicRoutes() || m_net->network_needed.load();
+           !m_options.StaticRoutes().empty() || m_options.DynamicRoutes() ||
+           !m_options.LocalIdentity().empty() || m_net->network_needed.load();
 }
 
 result<void> CoApp::_PublishService(const ObjectId& id, InboundDispatcher& dispatcher) {
@@ -66,10 +67,14 @@ result<void> CoApp::_PublishService(const ObjectId& id, InboundDispatcher& dispa
             ordered.max_cached_result_bytes});
         if (!ingress)
             return result<void>::err(std::move(ingress.error()));
-        for (const auto& g : m_net->pending_ordered_grants) {
-            if (g.service == name)
+        if (auto grants_it = m_net->pending_ordered_grants.find(id);
+            grants_it != m_net->pending_ordered_grants.end() &&
+            grants_it->second.generation == e->generation) {
+            for (const auto& g : grants_it->second.grants) {
                 if (auto r = ingress.value()->GrantStream(g); !r)
                     return r;
+            }
+            m_net->pending_ordered_grants.erase(grants_it);
         }
         description->ordered_ingress = std::move(ingress.value());
     }
@@ -143,10 +148,28 @@ bbt_co_domain_only result<void> CoApp::grant_ordered_stream(OrderedGrant grant) 
             "grant_ordered_stream: service '" + grant.service +
                 "' does not enable ordered_ingress"));
 
+    std::uint64_t generation = 0;
+    {
+        std::lock_guard<std::mutex> reg_lk(m_registry->Mutex());
+        const auto* entry = m_registry->FindEntryLocked(it->first);
+        if (!entry || entry->gate_closed || entry->state == ObjectState::InstallFailed)
+            return result<void>::err(MakeError(
+                ErrorCode::Closed,
+                "grant_ordered_stream: service '" + grant.service +
+                    "' is not eligible for grants"));
+        generation = entry->generation;
+    }
+
+    auto& bucket = m_net->pending_ordered_grants[it->first];
+    if (bucket.generation != generation) {
+        bucket.generation = generation;
+        bucket.grants.clear();
+    }
+
     /**
-     * 重复登记相同授权不报错。同一条流的授权内容若不同，则返回 StreamRejected；不同流互不影响。
+     * 重复登记相同授权不报错。同一条流的授权内容若不同，则返回 InvalidArgument；不同流互不影响。
      */
-    for (const auto& existing : m_net->pending_ordered_grants) {
+    for (const auto& existing : bucket.grants) {
         if (!SameOrderedStreamId(existing, grant))
             continue;
         if (existing == grant)
@@ -156,7 +179,7 @@ bbt_co_domain_only result<void> CoApp::grant_ordered_stream(OrderedGrant grant) 
             "grant_ordered_stream: conflicting grant for stream '" +
                 grant.service + "/" + grant.actor_key + "'"));
     }
-    m_net->pending_ordered_grants.push_back(std::move(grant));
+    bucket.grants.push_back(std::move(grant));
     return result<void>::ok();
 }
 

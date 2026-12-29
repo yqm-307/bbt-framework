@@ -36,9 +36,14 @@ struct CoApp::NetworkState : public bbt::co::CoRuntimeOnly {
     /* 各次发布共享累计值；旧分发仍可在摘表后记账。 */
     const std::shared_ptr<InboundDispatcher::Totals> dispatcher_totals{std::make_shared<InboundDispatcher::Totals>()};
 
-    /* 按实例保存描述直到卸载，有序入口只在首次发布时创建。 */
+    struct PendingOrderedGrants {
+        std::uint64_t generation = 0;
+        std::vector<OrderedGrant> grants;
+    };
+
+    /* 按实例保存描述与待发布有序授权直到卸载，有序入口只在首次发布时创建。 */
     std::map<ObjectId, std::shared_ptr<InboundDispatcher::ServiceDescription>> service_descriptions;
-    std::vector<OrderedGrant> pending_ordered_grants;
+    std::map<ObjectId, PendingOrderedGrants> pending_ordered_grants;
 
     /* 宿主启动与回滚阶段读写，不属于发布簿临界区。 */
     bool network_published{false};

@@ -251,9 +251,56 @@ extern "C" fw::result<void> WRAP(MONGO_SHUTDOWN)(mongo::MongoClient* self, bbt::
     return result;
 }
 
+bbt_co_async int VerifyFailedStartBlocksRetryUntilReclaimed() {
+    g_creates.store(0);
+    g_shutdowns.store(0);
+    g_original.reset();
+    g_identity_matches.store(true);
+
+    auto app = fw::CoApp::Create(fw::AppOptions{}.SetAppLimits({64, 64, 64, 64}).SetLifecycleBudget(3s).SetShutdownBudget(5s),
+                                 "mongo-failed-start-retry");
+    mongo::MongoClientOptions config{};
+    config.uri = "mongodb://127.0.0.1:27017/?directConnection=true";
+    config.worker_threads = 1;
+    config.max_queue = 4;
+    config.server_selection_timeout = 300ms;
+    config.connect_timeout = 300ms;
+    config.socket_timeout = 300ms;
+    config.wait_queue_timeout = 300ms;
+
+    /**
+     * 含 NUL 的库名使 OnStart 在 MongoClient::Create + Start 之后、GetDatabase 失败并进入 Closing。
+     */
+    const std::string bad_db("bad\0db", 6);
+    RequireOk(bbt_co_await app->CoInstallComponent<fw::MongoDbResource>(
+                  "bad_docs", fw::MongoDbResource::Options{}.SetConfig(config).SetDatabase(bad_db)),
+              "install failing Mongo");
+    const auto handle = Take(app->FindComponent<fw::MongoDbResource>("bad_docs"), "find failing Mongo");
+    const auto first_start = bbt_co_await app->CoStart();
+    Check(!first_start && first_start.error().code == fw::ErrorCode::InvalidArgument,
+          "OnStart must fail at invalid database name after creating client");
+    Check(g_creates.load() == 1, "first failed start must create exactly one client");
+
+    /* P1-02：旧客户端尚未完成回收前，重试启动必须被拒绝，不得新建第二代客户端覆盖旧 owner。 */
+    const auto retry_start = bbt_co_await app->CoStartObject(handle);
+    Check(!retry_start && retry_start.error().code == fw::ErrorCode::Overloaded,
+          "retry start while previous failed client is still Closing must return Overloaded");
+    Check(g_creates.load() == 1, "rejected retry must not construct a second MongoClient");
+
+    RequireOk(bbt_co_await app->CoStop(fw::LifecycleOptions{}.SetDeadline(Clock::now() + 5s)),
+              "stop app to reclaim failed Mongo client");
+    Check(app->State() == fw::AppState::Stopped, "app must reach Stopped after reclaiming failed Mongo");
+    Check(g_shutdowns.load() == 1 && g_identity_matches.load() && g_original.expired(),
+          "CoStop must reclaim the exact failed client without leaking");
+    std::puts("failed-start-retry: rejected with Overloaded, creates=1, reclaimed cleanly");
+    return 0;
+}
+
 bbt_co_async int bbtco_main() {
     try {
-        return bbt_co_await VerifySlowStop();
+        if (const int rc = bbt_co_await VerifySlowStop(); rc != 0)
+            return rc;
+        return bbt_co_await VerifyFailedStartBlocksRetryUntilReclaimed();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "Mongo component probe: %s\n", e.what());
         return 1;

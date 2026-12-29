@@ -25,7 +25,7 @@ python3 third-party/bbtools-pub/tools/complexity/complexity.py scan --root . \
 bash scripts/ci/check_co_safety.sh --build-dir build --verify-negatives
 ```
 
-- **协程语义与执行域检查**（`scripts/ci/check_co_safety.sh`）：将可信 `bbt_check.py` 与匹配 `bbtco` 插件归档到扫描根之外运行，按编译配置分组覆盖全部启用的 `bbt/framework/**/*.cc` 编译单元（规则 A01–A07、C01–C04、D01–D06）。退出码 `0` 表示全部编译单元完整解析、零合同违规且零输入/包含路径缺口；退出码 `1` 表示存在契约违规（如 `A02`/`D04`）；退出码 `2` 表示分析覆盖不完整或工具输入错误（绝不以漏检替代通过）。加 `--verify-negatives` 会额外在临时目录运行域违规（退出 `1`）与分析缺失（退出 `2`）双反例自证。
+- **协程语义与执行域检查**（`scripts/ci/check_co_safety.sh`）：将可信 `bbt_check.py` 与匹配 `bbtco` 插件归档到扫描根之外运行，按构建配置独立核对 `bbt/framework/**/*.cc` 预期编译单元清单并按编译标志分组扫描（规则 A01–A07、C01–C04、D01–D06）。严格保留上游退出码语义：退出码 `0` 仅表示全部预期编译单元完整解析、零契约违规且零分析缺口；退出码 `1` 表示覆盖完整但存在契约违规（如 `A02`/`D04`）；退出码 `2` 表示存在任何未解决的分析缺口（含工具层 `A07`/`D06` 不确定性、缺失编译单元或输入错误，绝不降级为 `0`）。加 `--verify-negatives` 会额外运行三组反例自证：规则违规（退出 `1`）、缺失 CDB（退出 `2`）与部分缺失 CDB（退出 `2`）。
 
 - **lint** 需要 Python 3.11+，使用 pub 的词法候选扫描；报告包含框架库、示例和测试。原始扫描退出 `0` 只表示未报告覆盖错误，退出 `2` 表示覆盖不足或工具错误。候选不是缺陷判定；已知词法局限与工具失败在 [CI](ci.md#1-组成) 中区别处理。规则与输出见 `third-party/bbtools-pub/tools/lint/README.md`。
 - **复杂度** 用 pub 的示例配置比较 `bbt/` 下的库代码与 `origin/main` 的共同基准。结果供 reviewer 定位新增或恶化项。缺少依赖、分析失败或覆盖不全时注明原因。工具环境与评分方法见 `third-party/bbtools-pub/tools/complexity/README.md`。

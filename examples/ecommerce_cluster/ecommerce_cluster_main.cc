@@ -10,10 +10,12 @@
  * 业务只给逻辑服务名，目标地址由宿主路由门从 DynamicRouteTable 解析；
  * 进程里没有任何实例地址注入（没有静态路由）。
  *
- * 宿主入口统一走 BBT_FRAMEWORK_MAIN_WITH_SETUP_AND_ARGS()：CoStart 启动资源并
- * 发布单一共享网络引擎；ConsulDiscoveryResource 借用同一共享网络源，CoStart
- * 后拉取首个权威快照并启动 watch，再完成自注册与 event=ready 发布；stdin EOF
- * 触发注销与 CoStop 收口，由标准宿主负责物理回收共享 Engine。
+ * 宿主入口统一走 BBT_FRAMEWORK_MAIN_WITH_SETUP_AND_ARGS()：先安装资源组件并
+ * CoStart 发布单一共享网络引擎，ConsulDiscoveryResource 借用同一共享网络源拉取
+ * 首个权威快照并启动 watch，再在共享 Engine 已 Running 后安装并 CoStartObject
+ * 角色服务（确保存储模式 Redis 建连发生在 Engine Running 之后并增量发布方法表），
+ * 最后完成自注册与 event=ready 发布；stdin EOF 触发注销与 CoStop 收口，由标准宿主
+ * 负责物理回收共享 Engine。
  */
 
 #include <chrono>
@@ -306,31 +308,10 @@ int bbtco_main(int argc, char* argv[]) {
     }
 #endif
 
-    /* 每个进程只装配本角色的服务：gateway 不监听业务下游，catalog 不装配上游。 */
-    auto svc_options = ConcurrentOptions();
-#ifdef EC_STORAGE_AVAILABLE
-    if (redis_address)
-        svc_options.BindComponent<RedisNetResource>("cache");
-    if (!mongo_collection.empty())
-        svc_options.BindComponent<MongoDbResource>(mongo_collection);
-#endif
-    bbt::infra::result<void> svc_installed =
-        args.mode == "gateway"
-            ? bbt_co_await app->CoInstallService<ecommerce::GatewayService>(svc_options)
-        : args.mode == "order"
-            ? bbt_co_await app->CoInstallService<ecommerce::OrderService>(svc_options)
-        : args.mode == "settlement"
-            ? bbt_co_await app->CoInstallService<ecommerce::SettlementService>(svc_options)
-            : bbt_co_await app->CoInstallService<ecommerce::CatalogService>(svc_options);
-    if (!svc_installed) {
-        std::fprintf(stderr, "ecommerce_cluster: CoInstallService(%s) failed: %s\n",
-                     args.mode.c_str(), svc_installed.error().message.c_str());
-        return 2;
-    }
-
+    const auto start_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds{30};
     auto started = bbt_co_await app->CoStart(
-        LifecycleOptions{}.SetDeadline(
-            std::chrono::steady_clock::now() + std::chrono::seconds{30}));
+        LifecycleOptions{}.SetDeadline(start_deadline));
     if (!started) {
         std::fprintf(stderr, "ecommerce_cluster: CoStart failed: %s\n",
                      started.error().message.c_str());
@@ -355,6 +336,47 @@ int bbtco_main(int argc, char* argv[]) {
                      watched.error().message.c_str());
         (void)bbt_co_await stop_app();
         return 4;
+    }
+
+    /*
+     * 在共享 Engine 已 Running 后再安装并启动角色服务：存储模式的 CatalogService::OnStart
+     * 会在共享网络就绪后连接 Redis，并按实例增量发布到活跃分发表。
+     */
+    auto svc_options = ConcurrentOptions();
+#ifdef EC_STORAGE_AVAILABLE
+    if (redis_address)
+        svc_options.BindComponent<RedisNetResource>("cache");
+    if (!mongo_collection.empty())
+        svc_options.BindComponent<MongoDbResource>(mongo_collection);
+#endif
+    bbt::infra::result<void> svc_installed =
+        args.mode == "gateway"
+            ? bbt_co_await app->CoInstallService<ecommerce::GatewayService>(svc_options)
+        : args.mode == "order"
+            ? bbt_co_await app->CoInstallService<ecommerce::OrderService>(svc_options)
+        : args.mode == "settlement"
+            ? bbt_co_await app->CoInstallService<ecommerce::SettlementService>(svc_options)
+            : bbt_co_await app->CoInstallService<ecommerce::CatalogService>(svc_options);
+    if (!svc_installed) {
+        std::fprintf(stderr, "ecommerce_cluster: CoInstallService(%s) failed: %s\n",
+                     args.mode.c_str(), svc_installed.error().message.c_str());
+        (void)bbt_co_await stop_app();
+        return 2;
+    }
+    auto svc_handle = app->FindService(service);
+    if (!svc_handle) {
+        std::fprintf(stderr, "ecommerce_cluster: FindService(%s) failed: %s\n",
+                     service.c_str(), svc_handle.error().message.c_str());
+        (void)bbt_co_await stop_app();
+        return 2;
+    }
+    if (auto svc_started = bbt_co_await app->CoStartObject(
+            svc_handle.value(), LifecycleOptions{}.SetDeadline(start_deadline));
+        !svc_started) {
+        std::fprintf(stderr, "ecommerce_cluster: CoStartObject(%s) failed: %s\n",
+                     service.c_str(), svc_started.error().message.c_str());
+        (void)bbt_co_await stop_app();
+        return 2;
     }
 
     const std::string endpoint = app->BoundEndpoint();

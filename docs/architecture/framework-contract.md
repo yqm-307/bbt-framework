@@ -33,7 +33,7 @@
 
 ## 4. 通用服务地址与调用目标
 
-`ServiceOptions::SetServiceAddress` 指定 RPC 服务逻辑名，缺省使用服务类型的默认服务名。一个 App 内已登记服务的逻辑地址不得重复；实例名、逻辑地址、远程 TCP 端点分别用于实例查找、方法分发、物理路由。`AppObjectAddress::Service(name, app)` 是可复制的逻辑地址值，`app` 可省略；`Validate()` 只拒绝空服务名，成功不代表该服务存在、可达或已接纳请求。RPC 调用传服务逻辑名和方法名；不使用 App 内部对象 ID 充当远端地址或授权凭据。
+`ServiceOptions::SetServiceAddress` 指定 RPC 服务逻辑名，缺省使用服务实例名（单实例 `CoInstallService<S>(options)` 的默认实例名为 `S::kServiceName`）。一个 App 内已登记服务的逻辑地址不得重复；实例名、逻辑地址、远程 TCP 端点分别用于实例查找、方法分发、物理路由。`AppObjectAddress::Service(name, app)` 是可复制的逻辑地址值，`app` 可省略；`Validate()` 只拒绝空服务名，成功不代表该服务存在、可达或已接纳请求。RPC 调用传服务逻辑名和方法名；不使用 App 内部对象 ID 充当远端地址或授权凭据。
 
 用 `CallOptions::target` 选择目标：
 
@@ -45,7 +45,7 @@
 
 `CoService` 的受保护 `call` 与 `ServiceCaller::Call` 共享请求构建、目的地选择、出站策略、预算与回复关联校验。服务可用 `CreateServiceCaller()` 显式把出站能力交给组件；该值不会保活源服务或 App，组件不必反查宿主。`call` 用于已有请求上下文的协程；持 `ServiceCaller` 的顶层受管调用没有父预算时须给 `CallOptions::deadline`。子请求只取更早期限，`RpcPolicy::Preflight` 只能拒绝或收紧预算；代码不会把逻辑 App 名、发信身份或业务路由字段当认证凭据。
 
-本地分发从同一个已发布的方法表进入，与网络入站共用 schema 校验、服务的接纳门、执行额度与错误边界，不走裸实例调用。本地上下文来自本 App；远端上下文的 peer 和期限来自 infra，明文 trusted-network 的 peer identity 不是认证 principal。关闭、取消、超时与已知/未知结果按实际边界返回。远端发送后无确切结果（如 `OutcomeUnknown`）不能推断业务未执行，框架不自动重发或换目标。
+本地分发从同一个已发布的方法表进入，与网络入站共用 schema 校验、服务的接纳门、执行额度与错误边界，不走裸实例调用。本地与明文远端路径同样不伪造认证主体（`peer_principal` 均为空，`peer_identity` 仅作非认证自报标识）；本地并发调用在独立受管协程执行，调用方按绝对预算与取消及时退出，迟到处理仍持有执行租约与并发容量。关闭、取消、超时与已知/未知结果按实际边界返回；无挂起取消状态查询当前集中在 `internal/CallOptionsAdapter.cc` 隔离锁定版本耦合，待上游 `bbtools-coroutine` 提供公开接口后替换。远端发送后无确切结果（如 `OutcomeUnknown`）不能推断业务未执行，框架不自动重发或换目标。
 
 ## 5. 服务方法与组件能力发布
 

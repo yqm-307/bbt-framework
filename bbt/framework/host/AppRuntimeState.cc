@@ -77,7 +77,7 @@ bbt_co_async result<bbt::infra::rpc::Response> AppRuntimeState::Send(
         return Reply::err(MakeError(ErrorCode::TimedOut, "rpc send budget expired before dispatch"));
     if (local) {
         auto request = std::make_unique<bbt::infra::rpc::Request>(env);
-        bbt::infra::rpc::detail::RequestContextAccess::Set(*request, {opt.deadline, local_identity, local_identity});
+        bbt::infra::rpc::detail::RequestContextAccess::Set(*request, {opt.deadline, local_identity, {}});
         return bbt_co_await Dispatch(*request, {}, 0, true);
     }
     if (default_egress)

@@ -4,8 +4,8 @@ namespace bbt::framework {
 
 namespace detail {
 template <class C>
-result<ComponentBorrow<C>> MakeComponentBorrow(std::shared_ptr<void> lease,
-                                               C* obj) {
+bbt_co_domain_only result<ComponentBorrow<C>> MakeComponentBorrow(
+    std::shared_ptr<CoLeaseBase> lease, C* obj) {
     if (!lease || obj == nullptr)
         return result<ComponentBorrow<C>>::err(MakeError(
             ErrorCode::InternalError, "MakeComponentBorrow: null lease/obj"));
@@ -25,13 +25,14 @@ ComponentBorrow<C>::~ComponentBorrow() noexcept {
 
 template <class C>
 C& ComponentBorrow<C>::Get() const {
+    bbt::co::RequireCoroutineContext();
     if (!Valid())
         throw std::logic_error("component borrow is no longer valid");
     return *m_obj;
 }
 
 template <class C>
-ComponentBorrow<C>::ComponentBorrow(std::shared_ptr<void> binding_lease, C* obj)
+ComponentBorrow<C>::ComponentBorrow(std::shared_ptr<detail::CoLeaseBase> binding_lease, C* obj)
     : m_binding(std::move(binding_lease)), m_obj(obj) {}
 
 template <class C>

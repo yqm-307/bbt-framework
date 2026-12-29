@@ -213,12 +213,27 @@ private:
     };
 
     /**
-     * 服务级 max_inflight 接纳计数（RAII 递减）。
+     * 服务级 max_inflight 接纳计数（RAII 递减；支持将释放权移交子协程）。
      */
     struct InflightGuard {
-        explicit InflightGuard(std::atomic_size_t& c) : c_(c) {}
-        ~InflightGuard() { c_.fetch_sub(1, std::memory_order_acq_rel); }
-        std::atomic_size_t& c_;
+        explicit InflightGuard(std::atomic_size_t& c) : c_(&c) {}
+        InflightGuard(InflightGuard&& other) noexcept : c_(std::exchange(other.c_, nullptr)) {}
+        InflightGuard& operator=(InflightGuard&& other) noexcept {
+            if (this != &other) {
+                Reset();
+                c_ = std::exchange(other.c_, nullptr);
+            }
+            return *this;
+        }
+        InflightGuard(const InflightGuard&) = delete;
+        InflightGuard& operator=(const InflightGuard&) = delete;
+        void Release() noexcept { c_ = nullptr; }
+        void Reset() noexcept {
+            if (auto* counter = std::exchange(c_, nullptr))
+                counter->fetch_sub(1, std::memory_order_acq_rel);
+        }
+        ~InflightGuard() { Reset(); }
+        std::atomic_size_t* c_;
     };
 
     /**

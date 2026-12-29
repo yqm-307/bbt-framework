@@ -435,7 +435,11 @@ BOOST_AUTO_TEST_SUITE(framework_f0)
 CO_TEST_CASE(component_role_publication_and_inflight_borrow) {
     using Clock = std::chrono::steady_clock;
     using Code = fw::ErrorCode;
-    auto app = fw::CoApp::Create(AppOpts());
+    auto app = fw::CoApp::Create(
+        fw::AppOptions{}
+            .SetAppLimits({64, 64, 64})
+            .SetShutdownBudget(std::chrono::milliseconds{2000})
+            .SetLifecycleBudget(std::chrono::milliseconds{2000}));
     BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoService>(fw::ServiceOptions{}.SetMaxInflight(4)));
     auto source = app->FindService(EchoService::kServiceName);
     BOOST_REQUIRE(source);

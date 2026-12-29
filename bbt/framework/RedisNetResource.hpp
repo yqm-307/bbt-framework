@@ -74,6 +74,8 @@ public:
         static_assert(!std::is_reference_v<Return>, "WithClient requires a value result");
         using Value = std::remove_cv_t<Return>;
         using Result = typename detail::RedisCallbackResult<Value>::Type;
+        if (!bbt::co::IsInCoroutineContext())
+            return Result::err(MakeError(ErrorCode::InvalidContext, "Redis WithClient requires coroutine context"));
         const auto client = LoadClient();
         if (!client)
             return Result::err(MakeError(ErrorCode::Closed, "Redis component is not open"));

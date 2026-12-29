@@ -558,3 +558,101 @@ BOOST_AUTO_TEST_CASE(ordered_direct_error_boundary_matches_replay) {
     BOOST_CHECK(app_replay.error().details == app_first.error().details);
     BOOST_CHECK_EQUAL(hits.load(), 3);
 }
+
+/**
+ * P0-03：有序授权绑定到目标服务实例身份与代次；同逻辑地址卸载重装后，新实例
+ * 拥有全新的空 OrderedIngress，绝不继承旧实例授权并重置序号历史。
+ */
+BOOST_AUTO_TEST_CASE(ordered_uninstall_reinstall_same_address_rejects_old_grant) {
+    if (!g_scheduler->IsInitialized()) {
+        g_bbt_coroutine_config->m_cfg_static_thread_num = 4;
+        g_bbt_coroutine_config->m_cfg_stack_size = 64 * 1024;
+        g_scheduler->Start();
+    }
+    std::atomic<int> hits{0};
+    auto ok = std::make_shared<std::promise<void>>();
+    auto done = ok->get_future();
+    bool submitted = false;
+    g_scheduler->RegistCoroutineTask(
+        [&hits, ok] {
+            try {
+                g_hits = &hits;
+                auto app = fw::CoApp::Create(
+                    fw::AppOptions{}.SetAppLimits({64, 64, 64}).SetLifecycleBudget(std::chrono::seconds{2}).SetShutdownBudget(std::chrono::seconds{2}));
+                const fw::ServiceOptions opts =
+                    fw::ServiceOptions{}
+                        .SetExecution(fw::ExecutionPolicy::ActorSerial)
+                        .SetMaxInflight(64)
+                        .SetMaxSerialKeys(8)
+                        .SetSerialQueueCapacity(16)
+                        .SetOrderedIngress(fw::OrderedIngressOptions{true, 8, 64, 65536});
+
+                /**
+                 * 路径 1：CoStart 前卸载重装同地址，旧暂存授权随实例销毁，不遗传给新实例。
+                 */
+                BOOST_REQUIRE(bbt_co_await app->CoInstallService<OrderedSvc>(opts));
+                fw::OrderedGrant grant;
+                grant.service = "ordered";
+                grant.actor_key = "acct-1";
+                grant.producer_id = "producer.test";
+                grant.producer_epoch = "producer-epoch-1";
+                grant.receiver_epoch = "receiver-epoch-1";
+                grant.peer_principal.clear();
+                BOOST_REQUIRE(app->grant_ordered_stream(grant));
+                BOOST_REQUIRE(bbt_co_await app->CoUninstallService<OrderedSvc>());
+                BOOST_REQUIRE(bbt_co_await app->CoInstallService<OrderedSvc>(opts));
+                BOOST_REQUIRE(bbt_co_await app->CoStart());
+                {
+                    auto req = MakeEnvelope("prestart-reinstall-1", "acct-1", 1, 1);
+                    inf::rpc::detail::RequestContextAccess::Set(
+                        req, {Clock::now() + std::chrono::seconds{2}, {}, {}});
+                    auto rejected = bbt_co_await fw::DispatchInboundForTest(*app, req);
+                    BOOST_REQUIRE(!rejected);
+                    BOOST_CHECK_EQUAL(rejected.error().domain, "framework.actor");
+                    BOOST_CHECK_EQUAL(rejected.error().domain_code, "StreamRejected");
+                    BOOST_CHECK_EQUAL(hits.load(), 0);
+                }
+                BOOST_REQUIRE(bbt_co_await app->CoStop());
+
+                /**
+                 * 路径 2：CoStart 后先执行 seq 1，卸载重装同地址再发 seq 1，必须拒绝而非重置序号。
+                 */
+                auto app2 = fw::CoApp::Create(
+                    fw::AppOptions{}.SetAppLimits({64, 64, 64}).SetLifecycleBudget(std::chrono::seconds{2}).SetShutdownBudget(std::chrono::seconds{2}));
+                BOOST_REQUIRE(bbt_co_await app2->CoInstallService<OrderedSvc>(opts));
+                BOOST_REQUIRE(app2->grant_ordered_stream(grant));
+                BOOST_REQUIRE(bbt_co_await app2->CoStart());
+                {
+                    auto req = MakeEnvelope("gen1-seq-1", "acct-1", 10, 1);
+                    inf::rpc::detail::RequestContextAccess::Set(
+                        req, {Clock::now() + std::chrono::seconds{2}, {}, {}});
+                    auto first = bbt_co_await fw::DispatchInboundForTest(*app2, req);
+                    BOOST_REQUIRE(first);
+                    BOOST_CHECK_EQUAL(hits.load(), 1);
+                }
+                BOOST_REQUIRE(bbt_co_await app2->CoUninstallService<OrderedSvc>());
+                BOOST_REQUIRE(bbt_co_await app2->CoInstallService<OrderedSvc>(opts));
+                auto reinstalled = app2->FindService("ordered");
+                BOOST_REQUIRE(reinstalled);
+                BOOST_REQUIRE(bbt_co_await app2->CoStartObject(reinstalled.value()));
+                {
+                    auto req = MakeEnvelope("gen2-seq-1-old-grant", "acct-1", 10, 1);
+                    inf::rpc::detail::RequestContextAccess::Set(
+                        req, {Clock::now() + std::chrono::seconds{2}, {}, {}});
+                    auto rejected = bbt_co_await fw::DispatchInboundForTest(*app2, req);
+                    BOOST_REQUIRE(!rejected);
+                    BOOST_CHECK_EQUAL(rejected.error().domain, "framework.actor");
+                    BOOST_CHECK_EQUAL(rejected.error().domain_code, "StreamRejected");
+                    BOOST_CHECK_EQUAL(hits.load(), 1);
+                }
+                BOOST_REQUIRE(bbt_co_await app2->CoStop());
+                ok->set_value();
+            } catch (...) {
+                ok->set_exception(std::current_exception());
+            }
+        },
+        submitted);
+    BOOST_REQUIRE(submitted);
+    BOOST_REQUIRE(done.wait_for(std::chrono::seconds{15}) == std::future_status::ready);
+    done.get();
+}

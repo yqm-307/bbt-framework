@@ -342,6 +342,13 @@ private:
 };
 
 /**
+ * @brief 组件借用租约的域受限基类；仅限受管协程域持有与释放。
+ */
+struct CoLeaseBase : public bbt::co::CoRuntimeOnly {
+    bbt_co_domain_only virtual ~CoLeaseBase() noexcept = default;
+};
+
+/**
  * @brief ComponentHandle<C>::Borrow 的类型擦除半身（Registry.cc 实现）。
  *
  * 返回的对象地址是 `CoComponent*` 而非 `void*`：CoComponent 可能不是
@@ -352,13 +359,13 @@ private:
  * @param binding_generation 发放 handle 时记录的绑定代。
  * @return 成功返回 (binding lease, 对象地址)；lease 归还计数由 BindingLease 析构驱动。
  */
-bbt_co_domain_only result<std::pair<std::shared_ptr<void>, CoComponent*>> BorrowImpl(
+bbt_co_domain_only result<std::pair<std::shared_ptr<CoLeaseBase>, CoComponent*>> BorrowImpl(
     const ObjectHandle& object, std::uint64_t binding_generation);
 
 /**
  * 查找角色与取得当前绑定代的借用在同一临界区内完成。
  */
-bbt_co_domain_only result<std::pair<std::shared_ptr<void>, CoComponent*>> BorrowBoundComponent(
+bbt_co_domain_only result<std::pair<std::shared_ptr<CoLeaseBase>, CoComponent*>> BorrowBoundComponent(
     const ObjectHandle& subject, const std::type_info& type, std::string_view role);
 
 /**
@@ -366,13 +373,13 @@ bbt_co_domain_only result<std::pair<std::shared_ptr<void>, CoComponent*>> Borrow
  *
  * Registry/CoApp 经本函数供给（业务不经由此路径构造句柄）。
  * @tparam C 组件类型。
- * @param lease 类型擦除的 BindingLease。
+ * @param lease 域受限的 BindingLease。
  * @param obj 组件对象指针（非拥有）。
  * @return 成功返回 ComponentBorrow<C>；lease 或 obj 为空返回 InternalError。
  */
 template <class C>
-result<ComponentBorrow<C>> MakeComponentBorrow(std::shared_ptr<void> lease,
-                                               C* obj);
+bbt_co_domain_only result<ComponentBorrow<C>> MakeComponentBorrow(std::shared_ptr<CoLeaseBase> lease,
+                                                                  C* obj);
 struct ComponentBindingSnapshot;
 /**
  * @brief 构造携带绑定代的类型化组件句柄（Registry/CoApp 专用）。
@@ -576,25 +583,29 @@ public:
     bool Valid() const noexcept { return m_obj != nullptr; }
 
     /**
-     * @brief 借用失效时返回 nullptr；成功时指针只在借用有效期间可用。
+     * @brief 借用失效或不在受管协程域时返回 nullptr；成功时指针只在借用有效期间可用。
      */
-    C* TryGet() const noexcept { return m_obj; }
+    C* TryGet() const noexcept {
+        if (!bbt::co::IsInCoroutineContext())
+            return nullptr;
+        return m_obj;
+    }
 
     /**
-     * @brief 被借用的组件引用；归还或移出后抛出 std::logic_error。
+     * @brief 被借用的组件引用；不在受管协程域、已归还或已移出时抛出 std::logic_error。
      */
     C& Get() const;
 
 private:
-    ComponentBorrow(std::shared_ptr<void> binding_lease, C* obj);
+    ComponentBorrow(std::shared_ptr<detail::CoLeaseBase> binding_lease, C* obj);
 
     /* binding lease 归还 Registry 的计数；组件对象由 Registry 持有。 */
-    std::shared_ptr<void> m_binding;
+    std::shared_ptr<detail::CoLeaseBase> m_binding;
     C* m_obj = nullptr;
 
     template <class T>
     friend result<ComponentBorrow<T>> detail::MakeComponentBorrow(
-        std::shared_ptr<void>, T*);
+        std::shared_ptr<detail::CoLeaseBase>, T*);
 };
 
 /**

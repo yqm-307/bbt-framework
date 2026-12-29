@@ -79,6 +79,10 @@ bool MongoDbResource::IsReclaimed() const noexcept {
 }
 
 bbt_co_async result<void> MongoDbResource::OnStart() {
+    if (m_closure.load() == Closure::Closing || m_closing_client)
+        return result<void>::err(MakeError(
+            ErrorCode::Overloaded,
+            "Mongo component previous client has not been reclaimed"));
     if (m_options.Database().empty() && !m_options.Collection().empty())
         return result<void>::err(MakeError(ErrorCode::InvalidArgument, "default Mongo collection requires a database"));
     auto created = mongo::MongoClient::Create(m_options.Config());
@@ -110,6 +114,7 @@ bbt_co_async result<void> MongoDbResource::OnStart() {
             handles->coll = std::move(coll).value();
         }
     }
+    m_closure.store(Closure::Open);
     std::atomic_store(&m_handles, std::move(handles));
     seal_on_failure.set_active(false);
     return result<void>::ok();

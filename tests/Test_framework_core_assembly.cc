@@ -33,6 +33,7 @@
 #include <string_view>
 #include <thread>
 #include <type_traits>
+#include <bbt/coroutine/sync/CoSignal.hpp>
 #include <vector>
 
 #include <bbt/coroutine/coroutine.hpp>
@@ -546,7 +547,8 @@ void CheckHookFailurePaths() {
         BOOST_CHECK_EQUAL(failures.back().object_id, handle.value().Id());
         BOOST_CHECK_EQUAL(failures.back().phase, "uninstall");
         BOOST_CHECK(failures.back().code == ErrorCode::InternalError);
-        BOOST_CHECK_EQUAL(failures.back().message, "void hook threw: uninstall probe");
+        BOOST_CHECK(failures.back().message.find("uninstall probe") == std::string::npos);
+        BOOST_CHECK(!failures.back().message.empty());
     }
 }
 
@@ -4378,6 +4380,184 @@ CO_TEST_CASE(role_graph_rejects_missing_supply_and_three_node_cycle) {
     BOOST_CHECK(AssemblyValue(info.Info()).state == fw::ObjectState::Installed);
     BOOST_CHECK(AssemblyValue(unrelated.Info()).state == fw::ObjectState::Running);
     BOOST_REQUIRE(bbt_co_await app->CoStop());
+}
+
+namespace {
+
+class SlowPauseRequiredService final : public fw::CoService<CounterComponent> {
+public:
+    static constexpr std::string_view kServiceName = "slow_pause_req";
+    inline static std::shared_ptr<bbt::co::sync::CoSignal> s_pause_entered;
+    inline static std::shared_ptr<bbt::co::sync::CoSignal> s_pause_release;
+
+    explicit SlowPauseRequiredService(fw::detail::ConstructKey key) : CoService(key) {}
+
+protected:
+    ~SlowPauseRequiredService() noexcept override = default;
+    bbt_co_async result<void> OnPause() override {
+        if (s_pause_entered)
+            s_pause_entered->Notify();
+        if (s_pause_release) {
+            bbt::co::WaitOptions opts;
+            opts.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            (void)bbt_co_await s_pause_release->Wait(opts);
+        }
+        return result<void>::ok();
+    }
+    friend class fw::detail::Registry;
+};
+
+class RoleMethodProbeComponent final : public fw::CoComponent {
+public:
+    struct Options {};
+    RoleMethodProbeComponent(fw::detail::ConstructKey key, Options) : CoComponent(key) {}
+    fw::CoRpcResp Ping(const fw::CoRpcReq&) { return fw::CoRpcResp::From(1); }
+
+protected:
+    ~RoleMethodProbeComponent() noexcept override = default;
+    friend class fw::detail::Registry;
+};
+
+class StaticRoleMethodService final : public fw::CoService<RoleMethodProbeComponent> {
+public:
+    static constexpr std::string_view kServiceName = "static_role_method_svc";
+    explicit StaticRoleMethodService(fw::detail::ConstructKey key) : CoService(key) {}
+
+    static constexpr auto kRpcMethods = fw::RpcMethods(
+        fw::RoleMethod<&RoleMethodProbeComponent::Ping>("undeclared_role", "ping"));
+
+protected:
+    ~StaticRoleMethodService() noexcept override = default;
+    friend class fw::detail::Registry;
+};
+
+class RecoverableStartService final : public fw::CoService<> {
+public:
+    static constexpr std::string_view kServiceName = "recoverable_start_svc";
+    inline static std::atomic<bool> s_fail_start{true};
+
+    explicit RecoverableStartService(fw::detail::ConstructKey key) : CoService(key) {}
+
+protected:
+    ~RecoverableStartService() noexcept override = default;
+    bbt_co_async result<void> OnStart() override {
+        if (s_fail_start.load(std::memory_order_acquire))
+            return result<void>::err(MakeError(ErrorCode::InternalError, "first-start-fail"));
+        return result<void>::ok();
+    }
+    friend class fw::detail::Registry;
+};
+
+class CountingNetHost final : public framework_test::NetworkHostStub {
+public:
+    std::atomic<int> starts{0};
+    bbt_co_async fw::result<void> Start(bbt::co::Deadline) override {
+        starts.fetch_add(1, std::memory_order_relaxed);
+        return fw::result<void>::ok();
+    }
+};
+
+}
+
+/**
+ * P1-03：强类型未注册 Running 服务换绑到未启动组件须拒绝并保留旧绑定；
+ * Pausing 中摘除必需角色须拒绝；静态 RoleMethod 对已注册类型未声明角色须与动态发布一致拒绝。
+ */
+CO_TEST_CASE(role_validation_unified_across_rebind_pausing_and_static_publish) {
+    auto app = fw::CoApp::Create(MakeAppOptions());
+    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>("c1", CounterComponent::Options{1}));
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoService>(
+        fw::ServiceOptions{}.SetMaxInflight(1).BindComponent<CounterComponent>("c1")));
+    BOOST_REQUIRE(bbt_co_await app->CoStart());
+    auto echo = AssemblyValue(app->FindService("echo"));
+
+    /**
+     * 1. 未显式 RegisterServiceType 的 Running 服务，换绑到未启动组件必须被拒绝且保旧。
+     */
+    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>("c2_unstarted", CounterComponent::Options{2}));
+    auto c2 = AssemblyValue(app->FindComponent<CounterComponent>("c2_unstarted"));
+    BOOST_CHECK(AssemblyValue(c2.Info()).state == fw::ObjectState::Installed);
+    auto bad_rebind = bbt_co_await app->CoRebindComponent<CounterComponent>(echo, "c1", "c2_unstarted");
+    BOOST_CHECK(!bad_rebind && bad_rebind.error().code == ErrorCode::InvalidArgument);
+    auto bad_bind = bbt_co_await app->CoBindComponent<CounterComponent>(echo, "extra_unstarted", "c2_unstarted", {});
+    BOOST_CHECK(!bad_bind && bad_bind.error().code == ErrorCode::InvalidArgument);
+    BOOST_REQUIRE(bbt_co_await app->CoStartObject(c2));
+    BOOST_REQUIRE(bbt_co_await app->CoRebindComponent<CounterComponent>(echo, "c1", "c2_unstarted"));
+
+    /* 2. Pausing 状态期间尝试摘除必需依赖，必须被拒绝。 */
+    fw::ServiceTypeSpec req_spec;
+    req_spec.RequireRole<CounterComponent>("store");
+    auto req_type = AssemblyValue(app->RegisterServiceType<SlowPauseRequiredService>("slow.pause.req", req_spec));
+    auto slow_svc = AssemblyValue(bbt_co_await app->CoCreateService(req_type, "slow_pause_req", fw::ServiceOptions{}));
+    BOOST_REQUIRE(bbt_co_await app->CoBindRole(slow_svc, "store", c2));
+    BOOST_REQUIRE(bbt_co_await app->CoStartObject(slow_svc));
+    SlowPauseRequiredService::s_pause_entered = std::make_shared<bbt::co::sync::CoSignal>();
+    SlowPauseRequiredService::s_pause_release = std::make_shared<bbt::co::sync::CoSignal>();
+    auto pause_done = std::make_shared<bbt::co::sync::CoSignal>();
+    result<void> pause_outcome = result<void>::ok();
+    bbtco [app, slow_svc, pause_done, &pause_outcome]() {
+        pause_outcome = bbt_co_await app->CoPauseObject(slow_svc);
+        pause_done->Notify();
+    };
+    bbt::co::WaitOptions wait_opts;
+    wait_opts.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    BOOST_REQUIRE(bbt_co_await SlowPauseRequiredService::s_pause_entered->Wait(wait_opts) == bbt::co::WaitStatus::Completed);
+    BOOST_CHECK(AssemblyValue(slow_svc.Info()).state == fw::ObjectState::Pausing);
+    auto unbind_while_pausing = bbt_co_await app->CoUnbindRole(slow_svc, "store");
+    BOOST_CHECK(!unbind_while_pausing && unbind_while_pausing.error().code == ErrorCode::InvalidArgument);
+    SlowPauseRequiredService::s_pause_release->Notify();
+    BOOST_REQUIRE(bbt_co_await pause_done->Wait(wait_opts) == bbt::co::WaitStatus::Completed);
+    BOOST_REQUIRE(pause_outcome);
+    SlowPauseRequiredService::s_pause_entered.reset();
+    SlowPauseRequiredService::s_pause_release.reset();
+
+    /* 3. 已注册服务类型的静态 RoleMethod 若引用未声明角色，安装期必须与动态发布一致拒绝。 */
+    fw::ServiceTypeSpec empty_spec;
+    auto static_type = AssemblyValue(app->RegisterServiceType<StaticRoleMethodService>("static.role.check", empty_spec));
+    auto bad_static_create = bbt_co_await app->CoCreateService(static_type, "bad_static_1", fw::ServiceOptions{}.SetMaxInflight(1));
+    BOOST_CHECK(!bad_static_create && bad_static_create.error().code == ErrorCode::InvalidArgument);
+    auto bad_static_install = bbt_co_await app->CoInstallService<StaticRoleMethodService>(
+        "bad_static_2", fw::ServiceOptions{}.SetMaxInflight(1));
+    BOOST_CHECK(!bad_static_install && bad_static_install.error().code == ErrorCode::InvalidArgument);
+
+    BOOST_REQUIRE(bbt_co_await app->CoStop());
+}
+
+/**
+ * P1-05：整批 CoStart 因部分对象失败跳过网络相位后，通过 CoStartObject 恢复启动
+ * 必须补齐尚未完成的网络相位（且宿主仅启动一次）。
+ */
+CO_TEST_CASE(partial_start_recovery_activates_deferred_network_phase) {
+    auto host = std::make_shared<CountingNetHost>();
+    RecoverableStartService::s_fail_start.store(true, std::memory_order_release);
+
+    auto app = fw::MakeCoAppForTest(
+        MakeAppOptions()
+            .SetLocalIdentity(std::string{"partial-start-recovery"})
+            .SetNetworkLimits(bbt::infra::NetworkLimits{64, 64, 8192, 65536, std::chrono::milliseconds{30000}}),
+        fw::CoAppSeam{host, {}});
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService<RecoverableStartService>(fw::ServiceOptions{}.SetMaxInflight(1)));
+    auto svc = AssemblyValue(app->FindService(RecoverableStartService::kServiceName));
+
+    auto first = bbt_co_await app->CoStart();
+    BOOST_REQUIRE(!first);
+    BOOST_CHECK(app->State() == fw::AppState::Running);
+    BOOST_CHECK_EQUAL(host->starts.load(std::memory_order_relaxed), 0);
+
+    RecoverableStartService::s_fail_start.store(false, std::memory_order_release);
+    BOOST_REQUIRE(bbt_co_await app->CoStartObject(svc));
+    BOOST_CHECK_EQUAL(host->starts.load(std::memory_order_relaxed), 1);
+
+    /**
+     * 再次启动新服务不会重复启动网络宿主。
+     */
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService<PlainService>(fw::ServiceOptions{}));
+    auto plain = AssemblyValue(app->FindService(PlainService::kServiceName));
+    BOOST_REQUIRE(bbt_co_await app->CoStartObject(plain));
+    BOOST_CHECK_EQUAL(host->starts.load(std::memory_order_relaxed), 1);
+
+    BOOST_REQUIRE(bbt_co_await app->CoStop());
+    BOOST_CHECK(app->State() == fw::AppState::Stopped);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

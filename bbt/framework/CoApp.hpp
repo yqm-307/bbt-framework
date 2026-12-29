@@ -86,17 +86,15 @@ public:
      * @param options C::Options 构造参数（按值传递，装配期移交给受控构造）。
      * @param placement 归属范围与 owner（Service scope 必须 SetOwner，
      *        App scope 禁止显式 owner）。
-     * @param life 生命周期选项。
-     * @return 成功 ok；App 已 Stopped 返回 Closed，重名/placement 非法
+     * @return 成功 ok（对象停在 Installed，需由 CoStart 或 CoStartObject 激活）；
+     *         App 已停止或正在停止返回 Closed，重名/placement 非法
      *         InvalidArgument，构造异常 InternalError，OnInstall 失败原错误
      *         透出且组件进入 InstallFailed（可 Find/卸载，不自动回滚）。
-     *         App 已 Running 时成功安装后继续 OnStart，失败组件进入 Failed。
      */
     template <class C>
     bbt_co_async result<void> CoInstallComponent(
         std::string name, typename C::Options options,
-        const ComponentOptions& placement = {},
-        const LifecycleOptions& life = {});
+        const ComponentOptions& placement = {});
     /**
      * @brief 卸载受管组件。
      * @tparam C 组件类型。
@@ -112,16 +110,17 @@ public:
     bbt_co_async result<void> CoUninstallComponent(
         std::string_view name, const ComponentOptions& placement = {},
         const LifecycleOptions& life = {});
+
     /**
-     * @brief 安装服务。
+     * @brief 安装服务（默认实例名为 S::kServiceName；未显式设置 ServiceAddress 时默认使用实例名）。
      * @tparam S 服务类型，必须继承 CoService\<...\>（CoServiceBase）、构造只接受
      *         ConstructKey、析构 protected/private；须声明非空 kServiceName。
-     * @param options ServiceOptions（Validate 要求 max_inflight 有限正值）；
+     * @param options ServiceOptions（存在 RPC 方法时要求 max_inflight 为正值）；
      *        其中声明的 BindComponent 条目在安装时逐个展开绑定。
-     * @return 成功 ok；App 已 Stopped 返回 Closed，重名/缺 kServiceName
+     * @return 成功 ok（对象停在 Installed，需由 CoStart 或 CoStartObject 激活）；
+     *         App 已停止或正在停止返回 Closed，重名/缺 kServiceName
      *         InvalidArgument；声明绑定失败原错误透出且已完成绑定被解绑；
      *         OnInstall 失败服务进入 InstallFailed（已成功的绑定不自动解绑）。
-     *         App 已 Running 时成功后继续 OnStart，失败服务进入 Failed。
      */
     template <class S>
     bbt_co_async result<void> CoInstallService(ServiceOptions options = {});
@@ -159,14 +158,14 @@ public:
         TypeId type_id, std::string instance_name, ServiceOptions options = {});
 
     /**
-     * @brief 通过类型目录安装组件实例；配置不匹配或解析失败时不登记对象。
+     * @brief 通过类型目录安装组件实例（停在 Installed）；配置不匹配或解析失败时不登记对象。
      */
     bbt_co_async result<ObjectHandle> CoCreateComponent(
         std::string_view type_key, std::string instance_name, std::any config = {},
-        const ComponentOptions& placement = {}, const LifecycleOptions& life = {});
+        const ComponentOptions& placement = {});
     bbt_co_async result<ObjectHandle> CoCreateComponent(
         TypeId type_id, std::string instance_name, std::any config = {},
-        const ComponentOptions& placement = {}, const LifecycleOptions& life = {});
+        const ComponentOptions& placement = {});
 
     /**
      * @brief 卸载服务。
@@ -275,20 +274,18 @@ public:
      *        必须属于本 App Registry，App handle 非法）。
      * @param name 目标组件逻辑名。
      * @param placement 目标组件归属。
-     * @param life 生命周期选项。
      * @return 成功 ComponentHandle<C>（携带 binding generation）；subject
      *         失效 NotFound，subject 属其他 Registry InvalidArgument，
      *         类型未在 Service 声明集合内 InvalidArgument，目标未找到
-     *         NotFound，重复绑定 InvalidArgument，额度满 Overloaded，
-     *         目标封门 Closed。绑定先于 OnBindingChanged 生效，subject 可在
-     *         通知中查询该绑定。通知在 Registry 锁外同步调用并保活 subject。
+     *         NotFound，目标未就绪 InvalidArgument，重复绑定 InvalidArgument，
+     *         额度满 Overloaded，目标封门 Closed。绑定先于 OnBindingChanged 生效，
+     *         subject 可在通知中查询该绑定。通知在 Registry 锁外同步调用并保活 subject。
      *         通知抛异常只记 LifecycleFailure，绑定结果保持不变。
      */
     template <class C>
     bbt_co_async result<ComponentHandle<C>> CoBindComponent(
         const ObjectHandle& subject, std::string_view name,
-        const ComponentOptions& placement = {},
-        const LifecycleOptions& life = {});
+        const ComponentOptions& placement = {});
 
     /**
      * @brief 将指定组件实例绑定到独立命名的角色。
@@ -296,7 +293,7 @@ public:
     template <class C>
     bbt_co_async result<ComponentHandle<C>> CoBindComponent(
         const ObjectHandle& subject, std::string_view role, std::string_view target_name,
-        const ComponentOptions& placement, const LifecycleOptions& life = {});
+        const ComponentOptions& placement);
 
     /**
      * @brief 按角色装配；句柄或 ID 均须属于本 App，target 必须是组件实例。
@@ -381,39 +378,23 @@ public:
     std::string BoundEndpoint() const;
 
     /**
-     * @brief 启动：组件按依赖拓扑 OnStart，再 Service 按安装顺序 OnStart。
+     * @brief 受管协程启动入口：组件按依赖拓扑 OnStart，再 Service 按安装顺序 OnStart，
+     *        随后发布分发表并按需启动网络相位。
+     * @pre 必须在受管协程上下文调用；非协程上下文或 hook 内同协程自等待返回 InvalidContext。
      * @param life 生命周期选项；本步所有 hook 共享同一有限 deadline。
-     * @return 全部成功 ok；已 Stopped/StopIncomplete 返回 Closed，非
-     *         Created/Paused 返回 Overloaded；协程上下文调用返回
-     *         InvalidContext。首个 hook 失败原错误透出、该对象记 Failed，
-     *         App 仍置 Running（部分启动诚实反映）。
-     */
-    /**
-     * @brief 暂停：对 Running 服务逐个 OnPause（受管协程）。
-     * @return 全部成功 ok；非 Running 返回 InvalidArgument；协程上下文
-     *         InvalidContext；首个失败即停止并透出错误，其后服务不再暂停，
-     *         该服务记 Failed。
-     */
-    /**
-     * @brief 恢复：对 Paused 服务逐个 OnResume（受管协程）。
-     * @return 全部成功 ok；非 Paused 返回 InvalidArgument；协程上下文
-     *         InvalidContext；首个失败即停止并透出错误，其后服务不再恢复，
-     *         该服务记 Failed。
-     */
-
-    /**
-     * @brief 受管协程启动入口：与 Start 相同语义，在当前受管协程内执行。
-     * @pre 必须在受管协程上下文调用；宿主/非协程上下文返回 InvalidContext。
-     *      本 App hook 执行中的协程再调同对象生命周期入口同样
-     *      InvalidContext（自等待）。
+     * @return 全部成功 ok；已 Stopped/StopIncomplete 返回 Closed，非 Created 返回 Overloaded；
+     *         首个 hook 失败原错误透出、该对象记 Failed，App 仍置 Running（部分启动诚实反映，
+     *         后续经 CoStartObject 恢复时将补齐尚未启动的网络相位）。
      */
     bbt_co_async result<void> CoStart(const LifecycleOptions& life = {});
+
     /**
-     * @brief 受管协程暂停入口（语义同 Pause；上下文约束同 CoStart）。
+     * @brief 受管协程暂停入口：对 Running 实例按逆拓扑执行 OnPause；非 Running 返回 InvalidArgument。
      */
     bbt_co_async result<void> CoPause(const LifecycleOptions& life = {});
+
     /**
-     * @brief 受管协程恢复入口（语义同 Resume；上下文约束同 CoStart）。
+     * @brief 受管协程恢复入口：对 Paused 实例按依赖拓扑执行 OnResume；非 Paused 返回 InvalidArgument。
      */
     bbt_co_async result<void> CoResume(const LifecycleOptions& life = {});
 
@@ -518,15 +499,13 @@ private:
 
     /**
      * OnStop 执行 + 前序 hook 在途检查。成功 ok；失败/前序未达真实终态时
-     * 经 `abort` 记录并完成收口失败收尾（abort 已带 EndOp 与状态转换）。
-     * `abort` 由调用方给出，用于区分「返回错误」与「void 收口路径仅记录」
-     * 两种退出形态。
+     * 经 _AbortDestroy 记录并完成收口失败收尾。
      */
-    template <class T, class Abort>
+    template <class T>
     bbt_co_async result<void> _EnsureHookSettled(
         const ObjectId& id, result<void> (T::*hook)(bbt::co::Deadline),
         const char* op_name, bbt::co::Deadline deadline,
-        Abort&& abort);
+        ObjectState incomplete_state);
 
     /**
      * 对象收口尾部：确认观察者已排空，再移除登记、派发事件并归还 owner。
@@ -537,15 +516,15 @@ private:
      * OnBindingChanged 锁外派发：调用方在锁内取得 subject 的回调资格，
      * 收口等已接纳通知退出。异常只记 LifecycleFailure，不回滚关系。
      */
-    void _NotifyBindingChanged(ObjectKind kind, void* subj,
+    void _NotifyBindingChanged(ObjectKind kind, ObjectBase* subj,
                                const BindingEvent& be, const char* op);
 
     /**
      * Install/Uninstall 的类型擦除执行体。
      */
-    result<ObjectHandle> _InstallComponentImpl(
+    bbt_co_async result<ObjectHandle> _InstallComponentImpl(
         const std::type_info& ctype, std::string name,
-        const ComponentOptions& placement, const LifecycleOptions& life,
+        const ComponentOptions& placement,
         const std::function<result<CoComponent*>(detail::ConstructKey)>& make,
         void (*destroy)(CoComponent*));
     bbt_co_async result<ObjectHandle> _InstallServiceImpl(
@@ -559,9 +538,9 @@ private:
     template <class T, class Base, class Spec>
     static result<detail::RegisteredType> _MakeType(std::string type_key, Spec spec);
 
-    result<ObjectHandle> _CreateComponentImpl(
+    bbt_co_async result<ObjectHandle> _CreateComponentImpl(
         result<std::shared_ptr<const detail::RegisteredType>> type, std::string name, std::any config,
-        const ComponentOptions& placement, const LifecycleOptions& life);
+        const ComponentOptions& placement);
     bbt_co_async result<ObjectHandle> _CreateServiceImpl(
         result<std::shared_ptr<const detail::RegisteredType>> type, std::string name, ServiceOptions options);
 
@@ -602,10 +581,12 @@ private:
     bbt_co_async result<void> _TransitionOne(const ObjectHandle& handle, const LifecycleOptions& life, ObjectTransition transition);
     bbt_co_async result<void> _TransitionObject(const ObjectHandle& handle, bbt::co::Deadline deadline,
                                                 ObjectTransition transition, bool* dependency_rejected = nullptr);
-    result<ObjectKind> _BeginObjectTransition(const ObjectHandle& handle, ObjectTransition transition,
-                                              const char* phase, bool& acquired, bool* dependency_rejected);
-    result<void> _FinishObjectTransition(const ObjectHandle& handle, ObjectTransition transition,
-                                         const char* phase, ObjectKind kind, result<void> outcome);
+    bbt_co_async result<ObjectKind> _BeginObjectTransition(const ObjectHandle& handle, ObjectTransition transition,
+                                                           const char* phase, bbt::co::Deadline deadline,
+                                                           bool& acquired, bool* dependency_rejected);
+    bbt_co_async result<void> _FinishObjectTransition(const ObjectHandle& handle, ObjectTransition transition,
+                                                      const char* phase, bbt::co::Deadline deadline,
+                                                      ObjectKind kind, result<void> outcome);
     std::vector<ObjectHandle> _SnapshotTransitionBatch(ObjectTransition transition);
     bbt_co_async result<void> _TransitionBatch(bbt::co::Deadline deadline, ObjectTransition transition,
                                                StartProgress* startup = nullptr);
@@ -637,7 +618,7 @@ private:
     result<void> _PublishService(const ObjectId& id, InboundDispatcher& dispatcher);
     bbt_co_domain_only result<void> _PublishComponentMethod(const ObjectHandle& service, RpcMethod method);
     result<detail::RegistryEntry*> _ResolvePublicationServiceLocked(const ObjectHandle& service) const;
-    result<void> _ValidateRoleTypeLocked(const CoServiceBase& service, const DependencySpec* dep,
+    result<void> _ValidateRoleTypeLocked(const CoServiceBase& service, const TypeInfo* type_info,
                                          std::string_view role, const std::type_info& type) const;
     void _ReplaceServiceMethodsLocked(const detail::RegistryEntry& service, std::shared_ptr<const RpcMethodTable> table);
     bbt_co_async bool _CloseNetwork(bbt::co::Deadline deadline, Error reason);
@@ -673,14 +654,14 @@ private:
                                                 bbt::co::Deadline deadline, bool uninstall = false, bool retain = false);
     bbt_co_async result<void> _DrainObject(const ObjectId& id, bbt::co::Deadline deadline,
                                            const char* operation, ObjectState incomplete);
-    void _FinishStop(const ObjectId& id);
+    bbt_co_async void _FinishStop(const ObjectId& id, bbt::co::Deadline deadline);
 
     /**
      * 记录清理失败的原因，标记未完成并结束本次操作。
      */
-    void _AbortDestroy(const ObjectId& id, const char* operation,
-                       const char* phase, const Error& err,
-                       ObjectState incomplete_state) noexcept;
+    bbt_co_async void _AbortDestroy(const ObjectId& id, const char* operation,
+                                    const char* phase, const Error& err,
+                                    ObjectState incomplete_state) noexcept;
 
     result<void> _RegisterAppObject();
 

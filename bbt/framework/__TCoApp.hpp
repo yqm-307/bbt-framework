@@ -117,7 +117,7 @@ bbt_co_domain_only result<TypeId> CoApp::RegisterComponentType(std::string type_
 template <class C>
 bbt_co_async result<void> CoApp::CoInstallComponent(
     std::string name, typename C::Options options,
-    const ComponentOptions& placement, const LifecycleOptions& life) {
+    const ComponentOptions& placement) {
     if (auto ctx = _CheckCoContext(); !ctx)
         return result<void>::err(std::move(ctx.error()));
     static_assert(std::is_base_of_v<CoComponent, C>,
@@ -127,8 +127,8 @@ bbt_co_async result<void> CoApp::CoInstallComponent(
     static_assert(!std::is_destructible_v<C>,
                   "CoInstallComponent: C destructor must be protected or private");
     static_assert(!std::is_pointer_v<typename C::Options>, "raw pointers are not construction options");
-    auto installed = _InstallComponentImpl(
-        typeid(C), std::move(name), placement, life,
+    auto installed = bbt_co_await _InstallComponentImpl(
+        typeid(C), std::move(name), placement,
         [&options](detail::ConstructKey k) {
             return result<CoComponent*>::ok(detail::Registry::NewManaged<C>(k, std::move(options)));
         },
@@ -203,19 +203,18 @@ result<ObjectHandle> CoApp::FindComponent(
 template <class C>
 bbt_co_async result<ComponentHandle<C>> CoApp::CoBindComponent(
     const ObjectHandle& subject, std::string_view name,
-    const ComponentOptions& placement, const LifecycleOptions& life) {
-    return CoBindComponent<C>(subject, name, name, placement, life);
+    const ComponentOptions& placement) {
+    return bbt_co_await CoBindComponent<C>(subject, name, name, placement);
 }
 
 template <class C>
 bbt_co_async result<ComponentHandle<C>> CoApp::CoBindComponent(
     const ObjectHandle& subject, std::string_view role, std::string_view target_name,
-    const ComponentOptions& placement, const LifecycleOptions& life) {
+    const ComponentOptions& placement) {
     if (auto ctx = _CheckCoContext(); !ctx)
         return result<ComponentHandle<C>>::err(std::move(ctx.error()));
     static_assert(std::is_base_of_v<CoComponent, C>,
                   "CoBindComponent: C must derive from CoComponent");
-    (void)life;
     auto r = _BindNamedComponent(typeid(C), subject, role, target_name, placement, false);
     if (!r)
         return result<ComponentHandle<C>>::err(std::move(r.error()));

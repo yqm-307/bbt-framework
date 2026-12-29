@@ -221,11 +221,11 @@ using ObserverEvents = std::vector<std::pair<std::uint64_t, ObjectStateEvent>>;
 /**
  * @brief 组件借用租约：析构时把 borrow 计数归还 Registry 并唤醒等待者。
  *
- * `ComponentBorrow<C>` 以 `shared_ptr<void>` 持有本租约。`BindingLease` 自身
+ * `ComponentBorrow<C>` 以 `shared_ptr<CoLeaseBase>` 持有本租约。`BindingLease` 自身
  * 持有组件对象版本的 owner，并在析构时按 (component, subject, generation)
  * 归还 Registry 的 borrow 计数；借用存在期间对象版本存活，租约不保活 Registry。
  */
-struct BindingLease {
+struct BindingLease : public CoLeaseBase {
     std::weak_ptr<Registry> reg_w;
     /**
      * borrow 持有实际对象版本，不保活 Registry。
@@ -237,7 +237,7 @@ struct BindingLease {
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
     diagnostics::detail::RelationToken diag_token;
 #endif
-    ~BindingLease();
+    bbt_co_domain_only ~BindingLease() noexcept override;
 };
 
 /**
@@ -348,7 +348,7 @@ public:
 
     /**
      * 统一状态推进（锁内）：记录 revision/last_error 并收集目标观察者回调
-     * 快照；返回待派发事件列表（锁外由 DispatchEvents 执行）。
+     * 快照；返回待派发事件列表（锁外由 CoDispatchEvents/DispatchEventsAsync 执行）。
      */
     ObserverEvents
     SetStateLocked(RegistryEntry& e, ObjectState s,
@@ -359,8 +359,19 @@ public:
     ObserverEvents
     SetStateAndGetEvents(const ObjectId& id, ObjectState s,
                          std::optional<ObjectError> err = std::nullopt);
-    void DispatchEvents(
-        ObserverEvents events);
+
+    /**
+     * 仅投递受管协程执行观察者回调，不等待回调完成（适用于 noexcept 错误收尾路径）。
+     */
+    void DispatchEventsAsync(ObserverEvents events) noexcept;
+
+    /**
+     * 投递受管协程执行观察者回调，并按有界窗口等待快速回调完成；
+     * 慢观察者超时后继续在租约保护下运行，不阻塞触发生命周期操作。
+     */
+    bbt_co_async void CoDispatchEvents(
+        ObserverEvents events,
+        std::optional<bbt::co::Deadline> deadline = std::nullopt);
 
     /**
      * 控制面互斥：进入/退出一个对象的进行中的转换；进行中返回 Busy。
@@ -418,7 +429,7 @@ public:
     result<void> ValidateActivationLocked(const RegistryEntry& subject);
     bbt_co_domain_only ComponentBindingSnapshot SnapshotBindingLocked(const RegistryEntry& target,
                                                                       std::uint64_t generation);
-    bbt_co_domain_only result<std::pair<std::shared_ptr<void>, CoComponent*>> AcquireBindingBorrowLocked(RegistryEntry& entry, Binding& binding);
+    bbt_co_domain_only result<std::pair<std::shared_ptr<CoLeaseBase>, CoComponent*>> AcquireBindingBorrowLocked(RegistryEntry& entry, Binding& binding);
     result<std::uint64_t> BindLocked(RegistryEntry& target,
                                      const RegistryEntry& subject,
                                      std::string_view slot, RegistryEntry* previous,
@@ -564,12 +575,13 @@ public:
     RegistryEntry* FindByTypeNameLocked(ObjectKind kind,
                                         std::string_view type_name);
     ObjectHandle MakeHandleLocked(const RegistryEntry& e);
+
     /**
-     * 派发事件快照（按 id 查条目并 SetStateLocked→解锁由调用方
-     * DispatchEvents 的二合一便捷形；内部先取快照再立即派发）。
+     * 派发事件快照（按 id 查条目并 SetStateLocked → 锁外有界派发）。
      */
-    void SetStateAndDispatch(const ObjectId& id, ObjectState s,
-                             std::optional<ObjectError> err = std::nullopt);
+    bbt_co_async void CoSetStateAndDispatch(const ObjectId& id, ObjectState s,
+                                            std::optional<ObjectError> err = std::nullopt,
+                                            std::optional<bbt::co::Deadline> deadline = std::nullopt);
 
     /**
      * 类型化构造/销毁：业务受管类（构造/析构 protected/private）把本类
@@ -623,6 +635,8 @@ private:
     void _NoteExecutionSettled(const ObjectId& id, bool stop_completed,
                                bool dispatch_lease) noexcept;
     using ObserverMap = std::map<std::uint64_t, ObserverRecord>;
+    struct ObserverDelivery;
+    std::vector<std::shared_ptr<ObserverDelivery>> _SubmitObserverEvents(ObserverEvents events) noexcept;
     bool _ObserverAtCapacityLocked(const ObserverRecord& observer) const noexcept;
     void _RetireObserverLocked(ObserverMap::iterator observer, std::unique_lock<std::mutex> lock) noexcept;
     void _ReleaseObserver(std::uint64_t token_id) noexcept;

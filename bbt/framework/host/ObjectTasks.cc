@@ -32,10 +32,10 @@ struct Registry::ManagedTask {
             return;
 
         /**
-         * 业务闭包与对象租约先于计数释放；排空成功后不再有迟到的捕获析构。
+         * 业务闭包先于计数释放；Registry 经 managed_tasks_in_flight 排空门保活对象本体，
+         * 不在跨调度器任务槽内额外保存类型擦除的对象 owner。
          */
         task = nullptr;
-        owner.reset();
         registry->SettleManagedTask(id, coroutine_id);
     }
 
@@ -46,7 +46,6 @@ struct Registry::ManagedTask {
     std::function<void(ObjectStopToken)> task;
     std::uint64_t generation = 0;
     std::uint64_t coroutine_id = 0;
-    std::shared_ptr<void> owner;
     std::shared_ptr<StopSignal> signal;
     std::shared_ptr<Registry> reg;
 };
@@ -90,7 +89,6 @@ result<void> Registry::SpawnTask(const ObjectHandle& handle, std::string_view na
             if (!e.stop_signal)
                 e.stop_signal = std::make_shared<StopSignal>();
             lease->generation = e.generation;
-            lease->owner = e.object;
             lease->signal = e.stop_signal;
             lease->reg = shared_from_this();
             ++e.managed_tasks_in_flight;

@@ -370,6 +370,12 @@ public:
         auto parsed = req.ParseProto<bbt::example::v1::GetValueRequest>();
         if (!parsed)
             return fw::CoRpcResp::Error(parsed.error());
+        if (auto p = g_probe) {
+            if (auto ctx = fw::CurrentRequestContext()) {
+                std::lock_guard<std::mutex> lk(p->mtx);
+                p->before["fast:" + parsed.value().key()] = SnapCtx(*ctx.value());
+            }
+        }
         bbt::example::v1::GetValueResponse out;
         out.set_found(true);
         out.set_value("fast:" + parsed.value().key());
@@ -844,6 +850,15 @@ BOOST_AUTO_TEST_CASE(explicit_local_and_remote_share_public_call_boundary) {
             const auto initial = app->GetDispatcherStats();
             const auto other_started = other->GetDispatcherStats().started_total;
             check_value(bbt_co_await owner->Send("Fast", target, 2s));
+
+            /**
+             * P0-02：非空 LocalIdentity 下，Local 与明文 Remote 的 peer_principal 必须一致为空。
+             */
+            {
+                const auto snap = g_probe->At(g_probe->before, "fast:matrix-key");
+                BOOST_CHECK(snap.valid);
+                BOOST_CHECK(snap.peer_principal.empty());
+            }
             check_value(bbt_co_await owner->SendThroughComponent(target));
             BOOST_CHECK_EQUAL(app->GetDispatcherStats().started_total, initial.started_total + 2);
             BOOST_CHECK_EQUAL(other->GetDispatcherStats().started_total, other_started);
@@ -883,20 +898,16 @@ BOOST_AUTO_TEST_CASE(explicit_local_and_remote_share_public_call_boundary) {
             reject(bbt_co_await owner->Send("Fast", target, 2s), Code::Overloaded);
 
             /**
-             * Concurrent Local invokes inline. Release the handler only after its budget expires.
+             * P1-04：Local 与 Remote 均必须在 handler 仍挂起时按预算返回，且并发槽位继续覆盖存活 handler。
              */
-            if (target.kind == fw::CallTargetKind::Local) {
-                const auto expired_by = Clock::now() + 750ms;
-                while (Clock::now() < expired_by)
-                    bbtco_sleep(1);
-                g_probe->CompleteAll();
-            }
             while (held.wait_for(0ms) != std::future_status::ready && Clock::now() < joined_by)
                 bbtco_sleep(1);
             BOOST_REQUIRE(held.wait_for(0ms) == std::future_status::ready);
             const auto result = held.get();
             if (target.kind == fw::CallTargetKind::Local) {
                 reject(result, Code::TimedOut);
+                BOOST_CHECK_EQUAL(app->GetDispatcherStats().executing, 1U);
+                g_probe->CompleteAll();
             } else {
                 reject(result, Code::OutcomeUnknown);
                 BOOST_CHECK(result.error().request_phase == inf::RequestPhase::RequestCommitted);
@@ -1357,6 +1368,64 @@ BOOST_AUTO_TEST_CASE(r8_shutdown_incomplete_late_completion) {
      */
     BOOST_CHECK(hi < ci);
     BOOST_TEST_MESSAGE("auth_state=" << kAuthState);
+}
+
+/**
+ * P1-05：纯显式出站 App（仅配 LocalIdentity + NetworkLimits，无 Listen、无静态/动态路由）
+ * 在 CoStart 时必须激活宿主 RPC 出站客户端，显式 CallTarget::Remote(endpoint) 正常通信。
+ */
+BOOST_AUTO_TEST_CASE(outbound_only_identity_app_supports_explicit_remote_target) {
+    using namespace std::chrono_literals;
+    g_probe = std::make_shared<ProbeState>(1);
+    g_seq.reset();
+    auto remote_run = RunServer(AppOpts(2s), 4);
+    auto remote_app = remote_run->app_ready.get_future().get();
+    BOOST_REQUIRE(remote_run->started.get_future().get());
+    RunJoinOnExit remote_guard{&remote_app, remote_run.get()};
+    const auto endpoint = WaitEndpoint(*remote_app);
+    BOOST_REQUIRE(!endpoint.empty());
+
+    framework_test::TestEngineFixture client_engine;
+    auto task = std::make_shared<std::packaged_task<void()>>([&, endpoint] {
+        auto outbound_app = fw::MakeCoAppWithHostGateForTest(
+            fw::AppOptions{}
+                .SetAppLimits({64, 64, 64})
+                .SetNetworkLimits({64, 64, 16384, 65536, 3s})
+                .SetLocalIdentity("outbound-only-client"),
+            "outbound-only-client", client_engine.Gate());
+        BOOST_REQUIRE(bbt_co_await outbound_app->CoInstallService<BoundaryCaller>(ConcurrentOpts(1)));
+        BOOST_REQUIRE(bbt_co_await outbound_app->CoStart());
+        BOOST_CHECK(outbound_app->BoundEndpoint().empty());
+
+        const auto handle = outbound_app->FindService(BoundaryCaller::kServiceName);
+        BOOST_REQUIRE(handle);
+        const auto owner = [&] {
+            auto registry = fw::RegistryForTest(*outbound_app);
+            std::lock_guard lock(registry->Mutex());
+            auto* entry = registry->FindEntryLocked(handle.value().Id());
+            BOOST_REQUIRE(entry);
+            return std::static_pointer_cast<BoundaryCaller>(entry->object);
+        }();
+        auto context = std::make_shared<fw::RequestContext>();
+        context->request_id = "outbound-only-req";
+        context->deadline = Clock::now() + 5s;
+        fw::RequestScope scope(context);
+
+        auto reply = bbt_co_await owner->Send("Fast", fw::CallTarget::Remote(endpoint), 2s);
+        BOOST_REQUIRE_MESSAGE(static_cast<bool>(reply), (reply ? std::string{} : reply.error().message));
+        BOOST_CHECK(reply.value().found());
+        BOOST_CHECK_EQUAL(reply.value().value(), "fast:matrix-key");
+        BOOST_REQUIRE(bbt_co_await outbound_app->CoStop());
+        BOOST_CHECK(outbound_app->State() == fw::AppState::Stopped);
+    });
+    auto done = task->get_future();
+    bool submitted = false;
+    g_scheduler->RegistCoroutineTask([task] { (*task)(); }, submitted);
+    BOOST_REQUIRE(submitted);
+    BOOST_REQUIRE(done.wait_for(kWait) == std::future_status::ready);
+    done.get();
+    remote_app->RequestShutdown();
+    remote_guard.JoinNow();
 }
 
 BOOST_AUTO_TEST_SUITE_END()
