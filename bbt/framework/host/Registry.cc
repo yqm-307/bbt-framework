@@ -1430,6 +1430,8 @@ ObjectRuntimeSnapshot Registry::_MakeRuntimeSnapshotLocked(const RegistryEntry& 
 }
 
 void Registry::_AppendCleanup(const RegistryEntry& e, const RuntimeActivity& activity, std::vector<CleanupInfo>& out) {
+    if (e.kind == ObjectKind::App)
+        return;
     const auto callbacks = e.hooks_in_flight + activity.observer_callbacks;
     if (callbacks == 0 && e.managed_tasks_in_flight == 0 && e.destroy_phase.empty() &&
         e.state != ObjectState::StopIncomplete && e.state != ObjectState::UninstallIncomplete)

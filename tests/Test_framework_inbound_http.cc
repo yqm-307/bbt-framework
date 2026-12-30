@@ -1027,8 +1027,11 @@ void InstallAdmissionForTest(
 AppBox StartApp(std::chrono::milliseconds incoming_timeout,
                 std::chrono::milliseconds step_budget,
                 const std::vector<std::string>& routed,
-                const std::function<fw::result<fw::ObjectHandle>(fw::CoApp&)>& register_fn) {
+                const std::function<fw::result<fw::ObjectHandle>(fw::CoApp&)>& register_fn,
+                std::shared_ptr<TestLatch> after_first_stop_override = {}) {
     AppBox box;
+    if (after_first_stop_override)
+        box.after_first_stop = std::move(after_first_stop_override);
     const auto limits = Limits(incoming_timeout);
     box.server_engine = std::make_unique<framework_test::TestEngineFixture>();
     box.host = box.server_engine->MakeHost(limits, {"127.0.0.1", 0}, "inbound-server");
@@ -1769,8 +1772,8 @@ BOOST_AUTO_TEST_CASE(handler_drain_shutdown_late) {
                         /*routed*/ {},
                         [](fw::CoApp& app) {
                             return bbt_co_await app.CoInstallService<ProbeSvc>(ConcurrentOpts());
-                        });
-    box.after_first_stop = std::make_shared<TestLatch>(1);
+                        },
+                        std::make_shared<TestLatch>(1));
 
     /**
      * 让 handler 停在 per-rid 门上：真实 in-flight 请求。

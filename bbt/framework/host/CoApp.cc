@@ -414,7 +414,11 @@ result<void> CoApp::_RegisterAppObject() {
 void CoApp::_SetAppStateLocked(AppState state) noexcept {
     m_state.store(state);
     if (auto* e = m_registry->FindEntryLocked(m_self.Id())) {
-        e->state = AppStateToObjectState(state);
+        const auto next = AppStateToObjectState(state);
+        if (e->state != next) {
+            e->state = next;
+            ++e->revision;
+        }
         e->gate_closed = state == AppState::Stopping || state == AppState::StopIncomplete || state == AppState::Stopped;
     }
 }
