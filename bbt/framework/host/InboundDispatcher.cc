@@ -760,19 +760,28 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
 #else
                     RequestScope scope(ctx);
 #endif
-                    slot->r = [&]() -> result<std::vector<std::uint8_t>> {
-                        ExecGuard executing(*totals, *service);
+                    try {
+                        slot->r = [&]() -> result<std::vector<std::uint8_t>> {
+                            ExecGuard executing(*totals, *service);
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-                        slot->StartDiagnosticExecution(enqueued_ns);
+                            slot->StartDiagnosticExecution(enqueued_ns);
 #endif
-                        if (method->component_type != nullptr) {
-                            auto comp = instance->_GetComponentLookup(*method->component_type, method->role);
-                            if (!comp)
-                                return result<std::vector<std::uint8_t>>::err(std::move(comp.error()));
-                            return method->invoke_component(*comp.value(), payload);
-                        }
-                        return method->invoke(*instance, payload);
-                    }();
+                            if (method->component_type != nullptr) {
+                                auto comp = instance->_GetComponentLookup(*method->component_type, method->role);
+                                if (!comp)
+                                    return result<std::vector<std::uint8_t>>::err(std::move(comp.error()));
+                                return method->invoke_component(*comp.value(), payload);
+                            }
+                            return method->invoke(*instance, payload);
+                        }();
+                    } catch (const std::exception& e) {
+                        slot->r = result<std::vector<std::uint8_t>>::err(
+                            MakeError(ErrorCode::InternalError,
+                                      std::string("serial handler failed: ") + e.what()));
+                    } catch (...) {
+                        slot->r = result<std::vector<std::uint8_t>>::err(
+                            MakeError(ErrorCode::InternalError, "serial handler failed"));
+                    }
                     notify();
                 });
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS

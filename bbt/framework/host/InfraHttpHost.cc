@@ -25,7 +25,7 @@ Error EngineError(std::error_code ec, const char* what) {
 InfraHttpHost::InfraHttpHost(bbt::infra::NetworkLimits limits, bbt::infra::ListenAddress listen,
                              std::string local_identity, detail::HostGate::OnRunFailure on_failure,
                              std::shared_ptr<net::Engine> engine, std::shared_ptr<detail::HostGate> host_gate)
-    : m_limits(std::move(limits)), m_listen(std::move(listen)), m_local_identity(std::move(local_identity)), m_state(std::make_shared<HandlerState>()), m_on_run_failure(std::move(on_failure)), m_host_gate(std::move(host_gate)), m_engine(std::move(engine)) {
+    : m_limits(std::move(limits)), m_listen(std::move(listen)), m_local_identity(std::move(local_identity)), m_state(std::make_shared<HandlerState>()), m_on_run_failure(std::move(on_failure)), m_host_gate(std::move(host_gate)), m_borrows_engine(static_cast<bool>(engine)), m_engine(std::move(engine)) {
     m_state->max_inflight = m_limits.max_inflight;
 }
 
@@ -82,12 +82,12 @@ result<void> InfraHttpHost::Create() {
             return valid;
     }
 
-    auto engine = m_engine ? m_engine : net::Engine::Create(std::shared_ptr<net::RawHandler>{});
+    auto engine = m_borrows_engine ? m_engine : net::Engine::Create(std::shared_ptr<net::RawHandler>{});
     auto dialer = std::make_shared<net::TcpClient>(engine);
     std::shared_ptr<net::TcpServer> acceptor;
     if (!config.listen_addresses.empty()) {
         acceptor = std::make_shared<net::TcpServer>(engine);
-        if (!m_engine) {
+        if (!m_borrows_engine) {
             if (auto ec = acceptor->EnableAcceptHandoff(std::min<std::size_t>(m_limits.max_connections, 64)))
                 return result<void>::err(EngineError(ec, "EnableAcceptHandoff failed"));
         }
@@ -359,7 +359,7 @@ bbt_co_async result<void> InfraHttpHost::Start(bbt::co::Deadline deadline) {
 
 bbt_co_async result<void> InfraHttpHost::_Start(bbt::co::Deadline deadline) {
     const auto engine = SharedEngine();
-    if (engine->Phase() == net::EnginePhase::Idle) {
+    if (!m_borrows_engine) {
         auto& gate = m_host_gate ? *m_host_gate : detail::HostGate::RuntimeGate();
         if (auto published = gate.Publish(engine, std::move(m_config), m_on_run_failure); !published)
             return published;

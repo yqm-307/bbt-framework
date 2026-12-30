@@ -155,6 +155,7 @@ private:
     const std::shared_ptr<HandlerState> m_state;
     const detail::HostGate::OnRunFailure m_on_run_failure;
     const std::shared_ptr<detail::HostGate> m_host_gate;
+    const bool m_borrows_engine;
     std::shared_ptr<bbt::infra::net::Engine> m_engine;
     std::shared_ptr<bbt::infra::net::TcpServer> m_acceptor;
     std::shared_ptr<bbt::infra::net::TcpClient> m_dialer;
