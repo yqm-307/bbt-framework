@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-31",
+  "commit": "a71de1a889b6e12999e6850bdcac8e4d4feb039d",
+  "base": "7fa735c289cc977bac922c9dd0d5195047a07767",
+  "result": "pass",
+  "reviewer": "acpx reviewer",
+  "summary": "分段只读独立审查覆盖 7fa735c..a71de1a（Batch 1 生产/CMake/lint、Batch 2a 错误边界/分发/有序票据/诊断、Batch 2b 生命周期/App状态/关闭顺序/测试修复、增量修复 8ec7cb7 与 9dc4c6e、以及 VerifyDrain 唤醒顺序竞态修复 a71de1a）：P1（InfraHttpHost 借用 Idle Engine 所有权语义）已在 8ec7cb7 恢复 m_borrows_engine 闭环；P2（SerialByKey drain 异常时 waiter 通知保障）已在 9dc4c6e 改为 noexcept notify_guard 闭环；a71de1a 已复核 PASS。最终无未决 P0/P1/阻断性 P2。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "Batch 1 (7fa735c..92913f4)、Batch 2a/2b (92913f4..c9cbf25)、增量修复 (c9cbf25..8ec7cb7、8ec7cb7..9dc4c6e) 及 VerifyDrain 竞态修复 (9dc4c6e..a71de1a) 全部经独立只读 acpx reviewer 核验闭环，无未决 P0/P1。",
+      "evidence": {
+        "reviewer": "acpx reviewer",
+        "scope": "7fa735c..a71de1a (Batch 1 prod/build/lint, Batch 2a error/dispatch/ordered/diag, Batch 2b lifecycle/App state/shutdown/tests, fixes 8ec7cb7, 9dc4c6e, and a71de1a)"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": [
+      {
+        "rule_id": "review-lint-scope",
+        "priority": "P2",
+        "path": ".config/lint.toml",
+        "line": 21,
+        "summary": "CreateOptions 与 RouteTraits 当前使用 path = \"*\"，按原 Plan 保留，后续如有同名业务类型可收窄匹配路径。"
+      },
+      {
+        "rule_id": "review-test-dep",
+        "priority": "P2",
+        "path": "tests/CMakeLists.txt",
+        "line": 143,
+        "summary": "诊断关联器测试显式链接 bbt::infra_http_net（生产库已解耦），后续可按测试条件收口。"
+      },
+      {
+        "rule_id": "review-portability",
+        "priority": "P2",
+        "path": "bbt/framework/host/CoApp.cc",
+        "line": 1796,
+        "summary": "沿用既有虚成员函数指针相等比较（hook == &ObjectBase::OnStart），后续可改为显式阶段枚举。"
+      },
+      {
+        "rule_id": "review-test-coverage",
+        "priority": "P2",
+        "path": "tests/Test_framework_core_assembly.cc",
+        "line": 3394,
+        "summary": "新增测试直接返回 TimedOut 验证失败保护；后续可补真实在途等待超时、非级联组件关闭、_RollbackStart 与 revision 递增专项断言。"
+      }
+    ]
+  }
+}
