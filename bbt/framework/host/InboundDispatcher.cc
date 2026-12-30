@@ -713,7 +713,7 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                     });
 #endif
                     const auto& service = slot->service;
-                    const auto notify = [&] {
+                    const auto notify = [&]() noexcept {
                         slot->inflight.Reset();
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
                         slot->CompleteDiagnostic();
@@ -721,12 +721,14 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
 #endif
                         waiter->Notify();
                     };
+                    auto notify_guard = boost::scope::make_scope_exit([&]() noexcept {
+                        notify();
+                    });
                     if (lease_acquire && !lease_acquire()) {
                         _CountRequest(*totals, service.get(), &RequestCounters::rejected_closed_total);
                         slot->r = result<std::vector<std::uint8_t>>::err(
                             MakeError(ErrorCode::Closed,
                                       "serial handler refused: service closing"));
-                        notify();
                         return;
                     }
                     struct LeaseGuard {
@@ -746,13 +748,11 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                         slot->r = result<std::vector<std::uint8_t>>::err(
                             MakeError(ErrorCode::InternalError,
                                       std::string("inbound execution registration failed: ") + e.what()));
-                        notify();
                         return;
                     } catch (...) {
                         slot->r = result<std::vector<std::uint8_t>>::err(
                             MakeError(ErrorCode::InternalError,
                                       "inbound execution registration failed"));
-                        notify();
                         return;
                     }
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
@@ -774,15 +774,10 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                             }
                             return method->invoke(*instance, payload);
                         }();
-                    } catch (const std::exception& e) {
-                        slot->r = result<std::vector<std::uint8_t>>::err(
-                            MakeError(ErrorCode::InternalError,
-                                      std::string("serial handler failed: ") + e.what()));
                     } catch (...) {
                         slot->r = result<std::vector<std::uint8_t>>::err(
                             MakeError(ErrorCode::InternalError, "serial handler failed"));
                     }
-                    notify();
                 });
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
 
