@@ -110,29 +110,34 @@ bbt_co_async result<void> RedisNetResource::CoReload(Options options, ReloadOpti
     if (!created)
         return result<void>::err(std::move(created.error()));
     auto candidate = std::move(created).value();
+    bool candidate_committed = false;
+    auto cleanup_candidate = boost::scope::make_scope_exit([&]() noexcept {
+        if (!candidate_committed && candidate)
+            (void)candidate->Close();
+    });
 
     if (reload.VerifyConnect()) {
         const bbt::infra::CallOptions connect_opts{effective_deadline};
-        if (auto connected = bbt_co_await candidate->Connect(connect_opts); !connected) {
-            (void)candidate->Close();
+        if (auto connected = bbt_co_await candidate->Connect(connect_opts); !connected)
             return connected;
-        }
     }
+
+    if (std::chrono::steady_clock::now() >= effective_deadline)
+        return result<void>::err(MakeError(ErrorCode::TimedOut, "Redis reload deadline expired before commit"));
 
     std::shared_ptr<bbt::infra::redis::CoRedisCli> old_client;
     auto committed = bbt_co_await CoCommitReload(
         [&] {
             old_client = std::atomic_exchange(&m_client, candidate);
+            candidate_committed = true;
         },
         [&] {
             if (old_client)
                 (void)old_client->Close();
         },
         effective_deadline);
-    if (!committed) {
-        (void)candidate->Close();
+    if (!committed)
         return committed;
-    }
     return result<void>::ok();
 }
 

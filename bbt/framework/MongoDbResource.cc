@@ -271,26 +271,43 @@ bbt_co_async result<void> MongoDbResource::CoReload(Options options, bbt::co::De
         return result<void>::err(std::move(built.error()));
     }
     auto candidate = std::move(built).value();
-
-    std::shared_ptr<Handles> old_handles;
-    auto committed = bbt_co_await CoCommitReload(
-        [&] {
-            old_handles = std::atomic_exchange(&m_handles, candidate);
-        },
-        [&] {
-            if (old_handles) {
-                if (old_handles->coll)
-                    old_handles->coll->Close();
-                (void)old_handles->client->Close();
-            }
-        },
-        effective_deadline);
-    if (!committed) {
+    auto retire_candidate = [&] {
         if (candidate->coll)
             candidate->coll->Close();
         (void)candidate->client->Close();
         *retire_slot.begin() = candidate->client;
         DrainRetiredClients(*m_reload_gate, effective_deadline, std::move(retire_slot), nullptr);
+    };
+
+    if (std::chrono::steady_clock::now() >= effective_deadline) {
+        retire_candidate();
+        return result<void>::err(MakeError(ErrorCode::TimedOut, "Mongo reload deadline expired before commit"));
+    }
+
+    std::shared_ptr<Handles> old_handles;
+    bool candidate_committed = false;
+    result<void> committed = result<void>::ok();
+    try {
+        committed = bbt_co_await CoCommitReload(
+            [&] {
+                old_handles = std::atomic_exchange(&m_handles, candidate);
+                candidate_committed = true;
+            },
+            [&] {
+                if (old_handles) {
+                    if (old_handles->coll)
+                        old_handles->coll->Close();
+                    (void)old_handles->client->Close();
+                }
+            },
+            effective_deadline);
+    } catch (...) {
+        if (!candidate_committed)
+            retire_candidate();
+        throw;
+    }
+    if (!committed) {
+        retire_candidate();
         return committed;
     }
 

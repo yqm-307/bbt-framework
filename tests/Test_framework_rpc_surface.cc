@@ -491,6 +491,8 @@ CO_TEST_CASE(component_role_publication_and_inflight_dispatch) {
 
     reject(call("user-info"), Code::NotFound);
     check_value(call("declared-user-info"), 29);
+    reject(bbt_co_await app->CoBindRole(declared.value(), "user_info", old.value()), Code::InvalidArgument);
+    check_value(call("declared-user-info"), 29);
     reject(call("user.old"), Code::NotFound);
     reject(app->PublishComponentMethod<&UserInfoComp::QueryUserInfo>(target.value(), "unknown", "unlisted"), Code::InvalidArgument);
     reject(app->PublishComponentMethod<&DummyComponent::Query>(target.value(), "user_info", "wrong-type"), Code::InvalidArgument);
