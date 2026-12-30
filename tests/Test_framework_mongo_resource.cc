@@ -165,15 +165,11 @@ bbt_co_async int VerifySlowStop() {
               "install Mongo");
     RequireOk(bbt_co_await app->CoInstallService<MongoUser>(fw::ServiceOptions{}.SetMaxInflight(1)), "install Mongo user");
     const auto user = Take(app->FindService(MongoUser::kServiceName), "find Mongo user");
-    const auto docs_comp = Take(app->FindComponent<fw::MongoDbResource>("docs"), "find Mongo docs");
     RequireOk(bbt_co_await app->CoBindComponent<fw::MongoDbResource>(user, "docs"), "bind Mongo");
     RequireOk(bbt_co_await app->CoStart(), "start Mongo app");
     auto resource = Take(app->GetComponent<fw::MongoDbResource>("docs"), "get Mongo");
     Check(resource && !resource->IsClosed() && !resource->IsReclaimed(), "Mongo must be published and open");
 
-    /**
-     * AC4.4: 原生线程调用 CoReload 返回 InvalidContext
-     */
     {
         fw::result<void> native_res = fw::result<void>::ok();
         std::thread native([&] {
@@ -186,9 +182,6 @@ bbt_co_async int VerifySlowStop() {
               "native thread Mongo CoReload must return InvalidContext");
     }
 
-    /**
-     * AC4.1: 非法配置重载失败不破坏旧快照且不派发 Reloaded 事件
-     */
     {
         auto obs = std::make_shared<ObservedEvents>();
         auto docs_h = Take(app->FindComponent<fw::MongoDbResource>("docs"), "find docs");
@@ -218,9 +211,6 @@ bbt_co_async int VerifySlowStop() {
         RequireOk(bbt_co_await tok.CoRevoke(Clock::now() + 2s), "revoke docs observer");
     }
 
-    /**
-     * AC1.2: 仍有激活使用者时拒绝单独卸载
-     */
     {
         auto blocked = bbt_co_await app->CoUninstallComponent<fw::MongoDbResource>("docs");
         Check(!blocked && blocked.error().code == fw::ErrorCode::Overloaded, "bound Mongo uninstall must be rejected");
@@ -438,7 +428,7 @@ bbt_co_async int VerifyReloadSwapsAndReclaimsRetired() {
                                                                                         ev.revision > running_rev; }, &reloaded_ev), "Mongo CoReload must emit Reloaded with monotonic revision");
     Check(g_creates.load() == 2 && g_original.expired(), "old Mongo client must be reclaimed after reload");
 
-    /* AC4.2 / retired_clients 恢复路径：旧集合挂起握手后短期限 CoReload 返回 TimedOut 且新快照生效；关对端后 CoStop 回收。 */
+    /* 旧集合挂起握手后短期限 CoReload 返回 TimedOut 且新快照生效；关对端后 CoStop 回收。 */
     const auto filter = Take(mongo::Document::FromJson("{}"), "build empty filter for retired reload");
     const bbt::infra::CallOptions call{Clock::now() + 4s};
     auto in_flight = Submit([coll = coll2, filter, call] { return bbt_co_await coll->FindOne(filter, call); });

@@ -95,7 +95,6 @@ class Service final : public fw::CoService<Cache> {
 public:
     static constexpr std::string_view kServiceName = "stage6-service";
     explicit Service(fw::detail::ConstructKey key) : CoService(key) {}
-    auto CacheHandle() const { return Value(GetComponent<Cache>("cache")); }
     auto LookupCache() const { return GetComponent<Cache>("cache"); }
     auto Caller() const { return CreateServiceCaller(); }
     using CoService::SpawnTask;
@@ -185,8 +184,7 @@ bbt_co_async void VerifyDomain() {
     bbt_co_await f.Start();
     CHECK(bbt_co_await f.app->CoInstallComponent<Cache>("standby", Cache::Options{33, {}}));
     const auto standby = Value(f.app->FindComponent("standby"));
-    const auto cached_comp = Instance<Service>(*f.app, f.service).CacheHandle();
-    CHECK(cached_comp != nullptr);
+    CHECK(Value(Instance<Service>(*f.app, f.service).LookupCache()) != nullptr);
     fw::OrderedGrant grant;
     grant.service = "svc";
     grant.actor_key = "actor";

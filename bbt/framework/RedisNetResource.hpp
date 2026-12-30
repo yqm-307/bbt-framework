@@ -111,7 +111,6 @@ private:
     struct ReloadGate;
 
     std::shared_ptr<bbt::infra::redis::CoRedisCli> LoadClient() const noexcept;
-    void CloseClient() noexcept;
 
     const Options m_options;
     std::shared_ptr<ReloadGate> m_reload_gate;

@@ -475,8 +475,6 @@ bbt_co_async result<void> Registry::CoCommitReload(
     std::function<void()> commit_swap,
     std::function<void()> after_swap_unlocked,
     bbt::co::Deadline deadline) {
-    if (!bbt::co::IsInCoroutineContext())
-        return result<void>::err(MakeError(ErrorCode::InvalidContext, "CoCommitReload requires coroutine context"));
     ObserverEvents events;
     {
         std::lock_guard<std::mutex> lk(m_mtx);
@@ -504,8 +502,6 @@ bbt_co_async result<void> Registry::CoCommitReload(
 }
 
 bbt_co_async void Registry::CoNotifyReloaded(const ObjectHandle& handle, bbt::co::Deadline deadline) {
-    if (!bbt::co::IsInCoroutineContext())
-        return;
     ObserverEvents events;
     {
         std::lock_guard<std::mutex> lk(m_mtx);
@@ -997,20 +993,11 @@ bbt_co_domain_only result<std::uint64_t> Registry::BindLocked(RegistryEntry& tar
     if (target.gate_closed)
         return BindResult::err(MakeError(ErrorCode::Closed,
                                          "BindComponent: component gate closed"));
-    if (subject.state == ObjectState::Stopping || subject.state == ObjectState::Uninstalling ||
-        subject.state == ObjectState::StopIncomplete || subject.state == ObjectState::UninstallIncomplete ||
-        subject.state == ObjectState::Destroyed || subject.state == ObjectState::Invalidated ||
-        (subject.gate_closed && subject.state != ObjectState::Stopped))
-        return BindResult::err(MakeError(ErrorCode::Closed,
-                                         "BindComponent: subject is closing"));
     if (CountBindingsLocked() >= m_limits.max_bindings)
         return BindResult::err(MakeError(ErrorCode::Overloaded,
                                          "BindComponent: binding limit reached"));
 
     auto* base = EntryObjectBase(subject);
-    if (!base)
-        return BindResult::err(MakeError(ErrorCode::InvalidArgument,
-                                         "BindComponent: subject has no object instance"));
 
     const auto generation = m_next_generation++;
     target.bindings.push_back(Binding{subject.id, generation, std::string(slot)});

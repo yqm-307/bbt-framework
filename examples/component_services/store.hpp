@@ -109,9 +109,6 @@ public:
     int UnitPriceCents() const noexcept {
         return m_unit_price.load(std::memory_order_acquire);
     }
-    int ReloadVersion() const noexcept {
-        return m_reload_version.load(std::memory_order_acquire);
-    }
     int InstanceSeq() const noexcept { return m_instance_seq; }
     int CatalogSize() const {
         return Locked([this] { return int(m_catalog.size()); });

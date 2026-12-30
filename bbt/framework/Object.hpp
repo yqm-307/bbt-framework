@@ -454,7 +454,6 @@ struct ObjectStateEvent {
     /* 错误码和相位，不包含自由文本。 */
     std::optional<ObjectError> error;
 
-    /* 事件类别。 */
     ObjectEventKind kind = ObjectEventKind::StateChanged;
 };
 

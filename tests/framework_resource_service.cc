@@ -158,8 +158,8 @@ fw::CoRpcResp KvSvc::Get(fw::CoRpcReq req) {
     auto deadline_r = CtxDeadline();
     if (!deadline_r)
         return fw::CoRpcResp::Error(deadline_r.error());
-    auto cache_r = Res<fw::RedisNetResource>("cache");
-    auto docs_r = Res<fw::MongoDbResource>("docs");
+    auto cache_r = GetComponent<fw::RedisNetResource>("cache");
+    auto docs_r = GetComponent<fw::MongoDbResource>("docs");
     if (!cache_r)
         return _Missing("cache");
     if (!docs_r)
@@ -210,7 +210,7 @@ fw::CoRpcResp KvSvc::Insert(fw::CoRpcReq req) {
     auto deadline_r = CtxDeadline();
     if (!deadline_r)
         return fw::CoRpcResp::Error(deadline_r.error());
-    auto docs_r = Res<fw::MongoDbResource>("docs");
+    auto docs_r = GetComponent<fw::MongoDbResource>("docs");
     if (!docs_r)
         return _Missing("docs");
     inf::CallOptions o;
@@ -240,8 +240,8 @@ fw::CoRpcResp KvSvc::Update(fw::CoRpcReq req) {
     auto deadline_r = CtxDeadline();
     if (!deadline_r)
         return fw::CoRpcResp::Error(deadline_r.error());
-    auto cache_r = Res<fw::RedisNetResource>("cache");
-    auto docs_r = Res<fw::MongoDbResource>("docs");
+    auto cache_r = GetComponent<fw::RedisNetResource>("cache");
+    auto docs_r = GetComponent<fw::MongoDbResource>("docs");
     if (!cache_r)
         return _Missing("cache");
     if (!docs_r)
@@ -283,7 +283,7 @@ fw::CoRpcResp KvSvc::Exists(fw::CoRpcReq req) {
     auto deadline_r = CtxDeadline();
     if (!deadline_r)
         return fw::CoRpcResp::Error(deadline_r.error());
-    auto cache_r = Res<fw::RedisNetResource>("cache");
+    auto cache_r = GetComponent<fw::RedisNetResource>("cache");
     if (!cache_r)
         return _Missing("cache");
     inf::CallOptions o;
@@ -307,7 +307,7 @@ fw::CoRpcResp KvSvc::Ping(fw::CoRpcReq req) {
     auto deadline_r = CtxDeadline();
     if (!deadline_r)
         return fw::CoRpcResp::Error(deadline_r.error());
-    auto cache_r = Res<fw::RedisNetResource>("cache");
+    auto cache_r = GetComponent<fw::RedisNetResource>("cache");
     if (!cache_r)
         return _Missing("cache");
     inf::CallOptions o;
@@ -355,7 +355,7 @@ fw::CoRpcResp KvSvc::ExpiredSet(fw::CoRpcReq req) {
     auto deadline_r = CtxDeadline();
     if (!deadline_r)
         return fw::CoRpcResp::Error(deadline_r.error());
-    auto cache_r = Res<fw::RedisNetResource>("cache");
+    auto cache_r = GetComponent<fw::RedisNetResource>("cache");
     if (!cache_r)
         return _Missing("cache");
     inf::CallOptions o;
@@ -382,7 +382,7 @@ fw::CoRpcResp KvSvc::ExpiredSet(fw::CoRpcReq req) {
 
 /**
  * 关闭中在途：停在宿主注入的闸门上直到放行（真实 HTTP handler 在途）；放行后
- * 在关闭排空期间（资源尚未收束）经 Borrow 取 Redis/Mongo 执行真实操作，
+ * 在关闭排空期间（资源尚未收束）经 GetComponent 取 Redis/Mongo 执行真实操作，
  * 证明资源本体在排空完成前仍活跃可用。
  */
 fw::CoRpcResp KvSvc::Hold(fw::CoRpcReq req) {
@@ -400,8 +400,8 @@ fw::CoRpcResp KvSvc::Hold(fw::CoRpcReq req) {
      * 放行后（排空期间）：真实 Redis 写-读回环 + Mongo 落库。失败路径原样
      * 回传底层错误（不泛化），并如实向观察者报告 false。
      */
-    auto cache_r = Res<fw::RedisNetResource>("cache");
-    auto docs_r = Res<fw::MongoDbResource>("docs");
+    auto cache_r = GetComponent<fw::RedisNetResource>("cache");
+    auto docs_r = GetComponent<fw::MongoDbResource>("docs");
     if (!cache_r)
         return _Missing("cache");
     if (!docs_r)

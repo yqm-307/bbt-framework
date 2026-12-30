@@ -96,9 +96,7 @@ struct StartupTrace {
     std::atomic<int> failed_runs{0};
     std::atomic<int> successful_runs{0};
     std::atomic<bool> entered_running{false};
-    std::atomic<bool> resample{false};
     std::atomic<int> first_value{0};
-    std::atomic<int> rebound_value{0};
     std::atomic<bool> stopped{false};
     std::function<void(fw::ObjectStopToken)> on_entered;
 };
@@ -143,11 +141,8 @@ protected:
             if (trace->on_entered)
                 trace->on_entered(token);
             if constexpr (std::is_same_v<Base, fw::CoComponent>) {
-                const auto sample = [this] {
-                    auto comp = this->template GetComponent<SharedValue>("value");
-                    return comp ? comp.value()->Value() : -1;
-                };
-                trace->first_value = sample();
+                auto comp = this->template GetComponent<SharedValue>("value");
+                trace->first_value = comp ? comp.value()->Value() : -1;
             }
             const auto result = bbt_co_await token.CoWaitStop(std::chrono::steady_clock::now() + 6s);
             trace->stopped = result == co::WaitStatus::Completed && token.IsStopRequested();

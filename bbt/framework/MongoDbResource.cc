@@ -3,7 +3,6 @@
 #include <chrono>
 #include <list>
 #include <mutex>
-#include <vector>
 
 #include <boost/scope/scope_exit.hpp>
 
@@ -22,7 +21,6 @@ struct MongoDbResource::ReloadGate {
     std::mutex mutex;
     bool open = false;
     bool reloading = false;
-    bool stopping = false;
     std::shared_ptr<bbt::co::sync::CoWaiter> stop_waiter;
     std::list<std::shared_ptr<mongo::MongoClient>> retired_clients;
 };
@@ -226,7 +224,6 @@ bbt_co_async result<void> MongoDbResource::OnStart() {
         m_closure.store(Closure::Open);
         std::atomic_store(&m_handles, std::move(built).value());
         m_reload_gate->open = true;
-        m_reload_gate->stopping = false;
     }
     return result<void>::ok();
 }
@@ -241,7 +238,7 @@ bbt_co_async result<void> MongoDbResource::CoReload(Options options, bbt::co::De
 
     {
         std::lock_guard<std::mutex> lk(m_reload_gate->mutex);
-        if (m_reload_gate->stopping || !m_reload_gate->open)
+        if (!m_reload_gate->open)
             return result<void>::err(NotOpen());
         if (m_reload_gate->reloading)
             return result<void>::err(MakeError(ErrorCode::Overloaded, "Mongo reload already in progress"));
@@ -274,28 +271,6 @@ bbt_co_async result<void> MongoDbResource::CoReload(Options options, bbt::co::De
         return result<void>::err(std::move(built.error()));
     }
     auto candidate = std::move(built).value();
-
-    if (std::chrono::steady_clock::now() >= effective_deadline) {
-        if (candidate->coll)
-            candidate->coll->Close();
-        (void)candidate->client->Close();
-        *retire_slot.begin() = candidate->client;
-        DrainRetiredClients(*m_reload_gate, effective_deadline, std::move(retire_slot), nullptr);
-        return result<void>::err(MakeError(ErrorCode::TimedOut, "Mongo reload deadline expired before commit"));
-    }
-
-    {
-        std::unique_lock<std::mutex> lk(m_reload_gate->mutex);
-        if (m_reload_gate->stopping || !m_reload_gate->open) {
-            lk.unlock();
-            if (candidate->coll)
-                candidate->coll->Close();
-            (void)candidate->client->Close();
-            *retire_slot.begin() = candidate->client;
-            DrainRetiredClients(*m_reload_gate, effective_deadline, std::move(retire_slot), nullptr);
-            return result<void>::err(MakeError(ErrorCode::Closed, "Mongo component stopped during reload"));
-        }
-    }
 
     std::shared_ptr<Handles> old_handles;
     auto committed = bbt_co_await CoCommitReload(
@@ -334,7 +309,6 @@ bbt_co_async result<void> MongoDbResource::OnStop(bbt::co::Deadline deadline) {
     std::shared_ptr<Handles> to_close;
     {
         std::lock_guard<std::mutex> lk(m_reload_gate->mutex);
-        m_reload_gate->stopping = true;
         m_reload_gate->open = false;
         if (m_closure.load() == Closure::Open) {
             to_close = std::atomic_exchange(&m_handles, decltype(m_handles){});
@@ -376,17 +350,6 @@ bbt_co_async result<void> MongoDbResource::OnStop(bbt::co::Deadline deadline) {
                                   ? ErrorCode::Cancelled
                                   : ErrorCode::RuntimeUnavailable;
             return result<void>::err(MakeError(code, "Mongo stop waiting for in-flight reload"));
-        }
-    }
-
-    if (m_closure.load() == Closure::Open) {
-        auto handles = std::atomic_exchange(&m_handles, decltype(m_handles){});
-        if (handles) {
-            m_closing_client = handles->client;
-            m_closure.store(Closure::Closing);
-            if (handles->coll)
-                handles->coll->Close();
-            (void)m_closing_client->Close();
         }
     }
 

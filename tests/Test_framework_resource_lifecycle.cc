@@ -414,9 +414,7 @@ CO_TEST_CASE(factory_resources_start_and_close_in_order) {
     };
 
     /**
-     * 资源（组件）先安装，服务按模板声明集合允许绑定（服务安装不展开
-     * 绑定，共享/隔离断言走用例内显式 CoBindComponent——与旧
-     * 「两个服务都按名取同一资源」等价）。
+     * 资源（组件）先安装，服务在安装选项中声明式绑定，验证双服务共享同名实例与不同名隔离。
      */
     BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<StubResource>("cache",
         StubResource::Options{cache_s}));
@@ -459,14 +457,9 @@ CO_TEST_CASE(factory_resources_start_and_close_in_order) {
      * 两个服务绑定同名资源得到同一托管实例；不同名隔离。
      */
     {
-        auto svc1 = app->FindService("cache-svc");
-        auto svc2 = app->FindService("second-svc");
-        BOOST_REQUIRE(svc1 && svc2);
         auto cache1 = app->GetComponent<StubResource>("cache");
-        auto cache2 = app->GetComponent<StubResource>("cache");
         auto sess1 = app->GetComponent<StubResource>("session");
-        BOOST_REQUIRE(cache1 && cache2 && sess1);
-        BOOST_CHECK(cache1.value().get() == cache2.value().get());
+        BOOST_REQUIRE(cache1 && sess1);
         BOOST_CHECK(cache1.value().get() != sess1.value().get());
         BOOST_CHECK(CacheSvc::s_cache_addr.load(std::memory_order_acquire) == SecondSvc::s_cache_addr.load(std::memory_order_acquire));
         BOOST_CHECK(CacheSvc::s_cache_addr.load(std::memory_order_acquire) == reinterpret_cast<std::uintptr_t>(cache1.value().get()));

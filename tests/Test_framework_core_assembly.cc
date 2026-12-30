@@ -12,7 +12,7 @@
  * - Observe：状态事件与轻量 Reloaded 事件按 revision 单调到达。
  *
  * 不依赖网络；生命周期断言运行在真实协程中，全部断言走真实公共面
- * （CoApp + 公开 handle/组件借用），不走 stub。
+ * （CoApp + 公开 handle 与组件访问），不走 stub。
  */
 
 #define BOOST_TEST_MODULE framework.core_assembly
@@ -102,7 +102,6 @@ public:
     int stop_count = 0;
     int uninstall_count = 0;
 
-    static std::atomic<int> s_gc_ok;
     static std::atomic<int> s_gc_start_ok;
     static std::atomic<int> s_gc_stop_ok;
 
@@ -115,8 +114,6 @@ protected:
 
     result<void> OnInstall() override {
         ++install_count;
-        if (auto c = GetComponent<CounterComponent>("counter"); c)
-            ++s_gc_ok;
         return result<void>::ok();
     }
     bbt_co_async result<void> OnStart() override {
@@ -136,7 +133,6 @@ protected:
     friend class fw::detail::Registry;
 };
 
-std::atomic<int> EchoService::s_gc_ok{0};
 std::atomic<int> EchoService::s_gc_start_ok{0};
 std::atomic<int> EchoService::s_gc_stop_ok{0};
 
@@ -549,7 +545,7 @@ private:
 };
 
 /**
- * 可显式触发轻量重载通知的测试组件（验证 R5 / AC5.1）。
+ * 可显式触发轻量重载通知的测试组件。
  */
 class ReloadableProbeComponent final : public fw::CoComponent {
 public:
@@ -575,47 +571,37 @@ public:
     explicit PhaseService(fw::detail::ConstructKey k)
         : fw::CoService<DepComponent>(k) {}
 
-    static std::atomic<int> s_stop_entered;
     static std::atomic<bool> s_hold_stop;
     static void hold_stop() { s_hold_stop.store(true); }
 
     static std::shared_ptr<StageGate> s_stop_enter_gate;
     static std::shared_ptr<StageGate> s_stop_done_gate;
     static std::shared_ptr<StageGate> s_stop_finish_gate;
-    static std::atomic<int> s_stop_done_wait_timedouts;
 
     static void reset() {
-        s_stop_entered.store(0);
         s_hold_stop.store(false);
         s_stop_enter_gate = std::make_shared<StageGate>();
         s_stop_done_gate = std::make_shared<StageGate>();
         s_stop_finish_gate = std::make_shared<StageGate>();
-        s_stop_done_wait_timedouts.store(0);
     }
 
 protected:
     ~PhaseService() noexcept override = default;
 
     bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
-        ++s_stop_entered;
         if (s_stop_enter_gate)
             s_stop_enter_gate->Open();
-        if (s_hold_stop.load(std::memory_order_acquire) && s_stop_done_gate) {
-            int rc = s_stop_done_gate->Wait(3000);
-            if (rc != 0)
-                s_stop_done_wait_timedouts.fetch_add(1, std::memory_order_relaxed);
-        }
+        if (s_hold_stop.load(std::memory_order_acquire) && s_stop_done_gate)
+            (void)s_stop_done_gate->Wait(3000);
         return result<void>::ok();
     }
     friend class fw::detail::Registry;
 };
 
-std::atomic<int> PhaseService::s_stop_entered{0};
 std::atomic<bool> PhaseService::s_hold_stop{false};
 std::shared_ptr<StageGate> PhaseService::s_stop_enter_gate;
 std::shared_ptr<StageGate> PhaseService::s_stop_done_gate;
 std::shared_ptr<StageGate> PhaseService::s_stop_finish_gate;
-std::atomic<int> PhaseService::s_stop_done_wait_timedouts{0};
 
 BOOST_AUTO_TEST_SUITE(core_assembly)
 
@@ -965,7 +951,7 @@ private:
 }
 
 /**
- * AC1.3: 在途受管任务持续通过裸指针访问组件时，CoStop 与私有联动卸载必须先排空任务、执行服务 OnStop，再停止/销毁组件。
+ * 在途受管任务持续通过裸指针访问组件时，CoStop 与私有联动卸载必须先排空任务、执行服务 OnStop，再停止/销毁组件。
  */
 CO_TEST_CASE(stop_and_uninstall_preserve_component_pointer_until_drain) {
     for (bool use_uninstall : {false, true}) {
@@ -1011,7 +997,6 @@ CO_TEST_CASE(stop_and_uninstall_preserve_component_pointer_until_drain) {
 }
 
 CO_TEST_CASE(bind_component_and_get_component) {
-    EchoService::s_gc_ok = 0;
     EchoService::s_gc_start_ok = 0;
     EchoService::s_gc_stop_ok = 0;
     auto app = fw::CoApp::Create(MakeAppOptions());
@@ -1041,15 +1026,11 @@ CO_TEST_CASE(bind_component_and_get_component) {
     auto missing = app->GetComponent<CounterComponent>("missing");
     BOOST_CHECK(!missing && missing.error().code == ErrorCode::NotFound);
 
-    /* AC1.1: Running 服务拒绝绑定与解绑 */
     auto late_unbind = bbt_co_await app->CoUnbindComponent<CounterComponent>(svc_h.value(), "counter");
     BOOST_CHECK(!late_unbind && late_unbind.error().code == ErrorCode::InvalidArgument);
     auto late_bind = bbt_co_await app->CoBindComponent<CounterComponent>(svc_h.value(), "extra", "counter", {});
     BOOST_CHECK(!late_bind && late_bind.error().code == ErrorCode::InvalidArgument);
 
-    /**
-     * AC2.4: 持有 CoApp::GetComponent 返回的 shared_ptr 不阻塞 CoStop
-     */
     BOOST_REQUIRE(bbt_co_await app->CoStop());
     BOOST_CHECK(app->State() == fw::AppState::Stopped);
     BOOST_CHECK_EQUAL(EchoService::s_gc_stop_ok.load(), 1);
@@ -1068,7 +1049,6 @@ CO_TEST_CASE(uninstall_pause_stop_component_busy_with_active_user) {
     BOOST_REQUIRE(bbt_co_await app->CoBindComponent<CounterComponent>(svc_h.value(), "c"));
     BOOST_REQUIRE(bbt_co_await app->CoStart());
 
-    /* AC1.2: 存在激活使用者时拒绝单独暂停、停止、卸载 */
     auto pause_r = bbt_co_await app->CoPauseObject(comp_h.value());
     BOOST_CHECK(!pause_r && pause_r.error().code == ErrorCode::Overloaded);
     auto stop_r = bbt_co_await app->CoStopObject(comp_h.value());
@@ -1077,9 +1057,6 @@ CO_TEST_CASE(uninstall_pause_stop_component_busy_with_active_user) {
     BOOST_CHECK(!uninstall_r && uninstall_r.error().code == ErrorCode::Overloaded);
     BOOST_CHECK(comp_h.value().Info().value().state == fw::ObjectState::Running);
 
-    /**
-     * P1-02: 单服务暂停进入 Paused 后，仍保护其绑定组件不被单独暂停或停止
-     */
     BOOST_REQUIRE(bbt_co_await app->CoPauseObject(svc_h.value()));
     BOOST_CHECK(svc_h.value().Info().value().state == fw::ObjectState::Paused);
     auto paused_comp_pause = bbt_co_await app->CoPauseObject(comp_h.value());
@@ -1088,9 +1065,6 @@ CO_TEST_CASE(uninstall_pause_stop_component_busy_with_active_user) {
     BOOST_CHECK(!paused_stop && paused_stop.error().code == ErrorCode::Overloaded);
     BOOST_REQUIRE(bbt_co_await app->CoResumeObject(svc_h.value()));
 
-    /**
-     * CoApp::CoPause 仍可按服务先、组件后顺序暂停
-     */
     BOOST_REQUIRE(bbt_co_await app->CoPause());
     BOOST_CHECK(comp_h.value().Info().value().state == fw::ObjectState::Paused);
     BOOST_REQUIRE(bbt_co_await app->CoResume());
@@ -1213,11 +1187,9 @@ CO_TEST_CASE(component_dep_getcomponent_and_cycle) {
     UserComponent::s_get_ok = 0;
     BOOST_REQUIRE(bbt_co_await app->CoBindComponent<DepComponent>(user_h.value(), "dep"));
 
-    /* dep -> user 成环 -> InvalidArgument */
     auto cyc = bbt_co_await app->CoBindComponent<UserComponent>(dep_h.value(), "user");
     BOOST_CHECK(!cyc && cyc.error().code == ErrorCode::InvalidArgument);
 
-    /* AC2.1: CoComponent::GetComponent 类型不匹配 -> InvalidArgument，未绑定 -> NotFound */
     auto user_sp = app->GetComponent<UserComponent>(user_h.value());
     BOOST_REQUIRE(user_sp);
     auto ok_ptr = user_sp.value()->Lookup<DepComponent>("dep");
@@ -1231,7 +1203,6 @@ CO_TEST_CASE(component_dep_getcomponent_and_cycle) {
     BOOST_REQUIRE(bbt_co_await app->CoStart());
     BOOST_CHECK_EQUAL(UserComponent::s_get_ok.load(), 1);
 
-    /* Running 态解绑被拒，停止后可解绑 */
     auto reject_unbind = bbt_co_await app->CoUnbindComponent<DepComponent>(user_h.value(), "dep");
     BOOST_CHECK(!reject_unbind && reject_unbind.error().code == ErrorCode::InvalidArgument);
     BOOST_REQUIRE(bbt_co_await app->CoStopObject(user_h.value()));
@@ -1275,9 +1246,6 @@ CO_TEST_CASE(notify_reloaded_emits_event_only_when_running) {
     });
     BOOST_REQUIRE(token);
 
-    /**
-     * Installed 态不派发 Reloaded
-     */
     bbt_co_await comp.value()->TriggerReload();
     bbtco_sleep(5);
     {
@@ -1295,9 +1263,7 @@ CO_TEST_CASE(notify_reloaded_emits_event_only_when_running) {
         return item.kind == fw::ObjectEventKind::Reloaded && item.revision > running_rev;
     },
                              &ev));
-    BOOST_CHECK(ev.kind == fw::ObjectEventKind::Reloaded);
     BOOST_CHECK(ev.state == fw::ObjectState::Running);
-    BOOST_CHECK_GT(ev.revision, running_rev);
     BOOST_REQUIRE(bbt_co_await token.value().CoRevoke(std::chrono::steady_clock::now() + std::chrono::seconds(2)));
     BOOST_REQUIRE(bbt_co_await app->CoStop());
 }
@@ -3266,8 +3232,8 @@ public:
 }
 
 /**
- * P1-03：强类型未注册 Running 服务换绑到未启动组件须拒绝并保留旧绑定；
- * Pausing 中摘除必需角色须拒绝；静态 RoleMethod 对已注册类型未声明角色须与动态发布一致拒绝。
+ * 强类型未注册 Running 服务新增绑定须拒绝；Pausing/Paused 中摘除必需角色须拒绝；
+ * 静态 RoleMethod 对已注册类型未声明角色须与动态发布一致拒绝。
  */
 CO_TEST_CASE(role_validation_frozen_across_running_pausing_and_static_publish) {
     auto app = fw::CoApp::Create(MakeAppOptions());
@@ -3313,7 +3279,6 @@ CO_TEST_CASE(role_validation_frozen_across_running_pausing_and_static_publish) {
     cleanup_pause_gate.set_active(false);
     SlowPauseRequiredService::SetPauseGate({});
 
-    /* Paused 态也拒绝解绑 */
     auto unbind_while_paused = bbt_co_await app->CoUnbindRole(slow_svc, "store");
     BOOST_CHECK(!unbind_while_paused && unbind_while_paused.error().code == ErrorCode::InvalidArgument);
 

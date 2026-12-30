@@ -68,30 +68,20 @@ public:
         : fw::CoService<fw::RedisNetResource, fw::MongoDbResource>(k) {}
 
     /**
-     * 资源缝观察口：返回冻结绑定表上的非拥有组件指针。
-     */
-    fw::result<fw::RedisNetResource*> Cache() {
-        return Res<fw::RedisNetResource>("cache");
-    }
-    fw::result<fw::MongoDbResource*> Docs() {
-        return Res<fw::MongoDbResource>("docs");
-    }
-
-    /**
      * 经 Service 侧真实调用计数，让「cache hit 未再查 Mongo」可观察而非猜测。
      * 静态成员：新模型下宿主测试拿不到 Service 实例（FindService 只发非
      * 拥有 handle），观察状态经静态成员注入。
      */
     static inline std::atomic<int> s_mongo_reads{0};
 
-    /**
+    /*
      * 显式测试钩子（静态成员注入，同上原因）：关闭中在途用例的闸门与
      * 「放行后真实资源操作完成」通知由宿主测试装配注入/放行。业务实现
      * 不持有全局测试状态、不管理线程或连接（排空语义由框架保证）。
      * 为空表示该钩子未装配。
      * - s_hold_gate：Hold 进入后调用（阻塞在宿主闸门上，真实 HTTP
      *   handler 在途）；
-     * - s_hold_op_report：Hold 放行后经 Borrow 取 Redis/Mongo 执行真实
+     * - s_hold_op_report：Hold 放行后经 GetComponent 取 Redis/Mongo 执行真实
      *   操作，操作结果（true=成功）经此回调报告给独立持有的观察者，而不经
      *   Service 实例本身——避免测试持 Service 指针与关闭释放竞争。
      */
@@ -128,11 +118,6 @@ public:
         fw::Method<&KvSvc::ProbeDeadline>("probe_deadline"),
         fw::Method<&KvSvc::ExpiredSet>("expired_set"),
         fw::Method<&KvSvc::Hold>("hold"));
-
-    template <class R>
-    fw::result<R*> Res(std::string_view name) {
-        return GetComponent<R>(name);
-    }
 
     static fw::result<co::Deadline> CtxDeadline();
 

@@ -31,7 +31,7 @@
  * C3 关闭中在途请求：真实 V2 handler 停在宿主注入的闸门上 →
  *   RequestShutdown → CoStop 预算耗尽 → StopIncomplete + 排空失败记录、
  *   资源尚未收口：存在在途 handler 排空未完成）→ 放行后 handler 在
- *   StopIncomplete 期间经组件借用取 Redis/Mongo 执行真实操作成功 →
+ *   StopIncomplete 期间经 GetComponent 取 Redis/Mongo 执行真实操作成功 →
  *   同步等客户端明确结果 → 再次 CoStop 推进完整收口 → Stopped；
  *   最终对象销毁后 Service 句柄失效。客户端结果按 InfraHttpHost.hpp
  *   「Close 开始后尚未交给传输层的回复不承诺送达」契约判定：只接受
@@ -834,8 +834,8 @@ BOOST_AUTO_TEST_CASE(combined_finite_deadline_propagation) {
  * C3：关闭中在途请求——真实 V2 handler 未排空 → CoStop 预算耗尽
  * （shutdown_budget 消费）→ StopIncomplete + 排空失败记录（资源尚未
  * 收口：在途 handler 尚未排空）→ 放行后 handler 在 StopIncomplete
- * 期间经组件借用取 Redis/Mongo 执行真实操作成功（Service owner 仍
- * 活跃）→ 同步等客户端明确回包 → 归还借用再次 CoStop 推进收口至
+ * 期间经 GetComponent 取 Redis/Mongo 执行真实操作成功（Service owner 仍
+ * 活跃）→ 同步等客户端明确回包 → 再次 CoStop 推进收口至
  * Stopped；最终对象销毁后 Service 句柄失效。观察者由外部状态独立
  * 持有（Service 钩子捕获其 shared_ptr，lambda 寿命安全）；测试不持
  * Service 实例（新模型无公开实例出口，经静态成员注入）。
@@ -984,14 +984,15 @@ BOOST_AUTO_TEST_CASE(combined_shutdown_drains_inflight) {
      */
     BOOST_REQUIRE(st->released.WaitFor(kWait));
     const auto released_at = Clock::now();
+
     /**
-     * 放行后（仍在 StopIncomplete、资源未收束）handler 经组件借用取
+     * 放行后（仍在 StopIncomplete、资源未收束）handler 经 GetComponent 取
      * Redis/Mongo 执行真实操作成功——由独立 RunState 观察，不读可能被
      * 释放的 Service。
      */
     BOOST_REQUIRE(st->op_done.WaitFor(kWait));
     BOOST_CHECK_MESSAGE(st->op_ok.load(),
-                        "StopIncomplete 期间经组件借用的真实 Redis/Mongo 操作未成功");
+                        "StopIncomplete 期间经 GetComponent 的真实 Redis/Mongo 操作未成功");
     /**
      * 同步等客户端明确结果（不悬挂）
      */

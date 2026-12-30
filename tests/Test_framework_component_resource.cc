@@ -144,7 +144,6 @@ static void resource_close_releases_published_client_body(const framework_test::
     BOOST_REQUIRE(svc);
     BOOST_REQUIRE(bbt_co_await app->CoBindComponent<fw::RedisNetResource>(svc.value(), "cache"));
 
-    /* AC3.1 & AC4.4: Installed 态 Client() 与 CoReload() 返回 Closed */
     auto pre_owner = app->GetComponent<fw::RedisNetResource>("cache");
     BOOST_REQUIRE(pre_owner);
     auto pre_cli = pre_owner.value()->Client();
@@ -165,9 +164,6 @@ static void resource_close_releases_published_client_body(const framework_test::
     auto cli = owner.value()->Client();
     BOOST_REQUIRE(cli && cli.value());
 
-    /**
-     * AC4.4: 原生线程调用 CoReload 返回 InvalidContext
-     */
     {
         fw::result<void> native_res = fw::result<void>::ok();
         std::thread native([&] {
@@ -180,7 +176,6 @@ static void resource_close_releases_published_client_body(const framework_test::
         BOOST_CHECK(native_res.error().code == ErrorCode::InvalidContext);
     }
 
-    /* AC1.2: 仍有激活使用者时拒绝卸载、暂停、停止目标组件 */
     auto comp_h = app->FindComponent<fw::RedisNetResource>("cache");
     BOOST_REQUIRE(comp_h);
     auto blocked = bbt_co_await app->CoUninstallComponent<fw::RedisNetResource>("cache");
@@ -190,9 +185,6 @@ static void resource_close_releases_published_client_body(const framework_test::
     auto blocked_pause = bbt_co_await app->CoPauseObject(comp_h.value());
     BOOST_CHECK(!blocked_pause && blocked_pause.error().code == ErrorCode::Overloaded);
 
-    /**
-     * AC2.4 & AC3.1: 持有 CoApp::GetComponent 强引用不阻塞 CoStop，关闭后返回 Closed
-     */
     BOOST_REQUIRE(bbt_co_await app->CoStop());
     BOOST_CHECK(app->State() == fw::AppState::Stopped);
     BOOST_CHECK(!comp_h.value().IsValid());
@@ -271,9 +263,6 @@ static void redis_reload_semantics_and_exclusion_body(const framework_test::Test
     auto snap1 = owner.value()->Client();
     BOOST_REQUIRE(snap1 && snap1.value());
 
-    /**
-     * AC4.1 & AC5.1: 非法地址或探活超时失败时保留旧快照且不派发 Reloaded 事件
-     */
     {
         auto invalid_addr = bbt_co_await owner.value()->CoReload(
             fw::RedisNetResource::Options{}.SetAddress(inf::net::Address{}),
@@ -307,9 +296,6 @@ static void redis_reload_semantics_and_exclusion_body(const framework_test::Test
         BOOST_CHECK_EQUAL(last_event().revision, running_rev);
     }
 
-    /**
-     * AC4.2 & AC5.1: 懒建连重载成功原子切换快照、关闭旧客户端、派发 Reloaded 事件
-     */
     {
         auto ok = bbt_co_await owner.value()->CoReload(
             fw::RedisNetResource::Options{}.SetAddress(slow_addr),
@@ -324,13 +310,10 @@ static void redis_reload_semantics_and_exclusion_body(const framework_test::Test
             return item.kind == fw::ObjectEventKind::Reloaded && item.revision > running_rev;
         },
                                  &ev));
-        BOOST_CHECK(ev.kind == fw::ObjectEventKind::Reloaded);
         BOOST_CHECK(ev.state == fw::ObjectState::Running);
-        BOOST_CHECK_GT(ev.revision, running_rev);
     }
 
     /**
-     * AC4.3: 慢重载进行中并发 CoReload 返回 Overloaded；CoStop 短期限返回 StopIncomplete，完成后可正常收口。
      * 独立创建监听 socket，避免 accept 到前序超时探活的残留连接。
      */
     {
@@ -373,9 +356,6 @@ static void redis_reload_semantics_and_exclusion_body(const framework_test::Test
         BOOST_REQUIRE(bbt_co_await app->CoStop(fw::LifecycleOptions{}.SetDeadline(Clock::now() + 40ms)));
         BOOST_CHECK(app->State() == fw::AppState::StopIncomplete);
 
-        /**
-         * P1-02: 停止等待重载超时返回 StopIncomplete 后，资源须已立即封口拒新
-         */
         BOOST_CHECK(owner.value()->IsClosed());
         auto closed_cli = owner.value()->Client();
         BOOST_CHECK(!closed_cli && closed_cli.error().code == ErrorCode::Closed);
@@ -425,9 +405,6 @@ static void service_uninstall_collects_service_scope_component_body(const framew
     auto blocked = bbt_co_await app->CoUninstallComponent<fw::RedisNetResource>("cache", placement);
     BOOST_CHECK(!blocked && blocked.error().code == ErrorCode::Overloaded);
 
-    /**
-     * 联动卸载服务时自动回收私有组件，不影响共享组件
-     */
     BOOST_REQUIRE(bbt_co_await app->CoUninstallService<RedisUser>());
     BOOST_CHECK(!app->FindService("redis_user"));
     BOOST_CHECK(!app->FindComponent<fw::RedisNetResource>("cache", placement));

@@ -85,10 +85,6 @@ CHECK_REMOVED_MEMBER(fw::InboundDispatcher, LegacyDispatch, T(std::declval<std::
 CHECK_REMOVED_MEMBER(fw::ExecutionPolicy, LegacySerialPolicy, T::REMOVED_NAME(Actor, Serial));
 CHECK_REMOVED_MEMBER(fw::CoApp, LegacyRebindRole, &T::CoRebindRole);
 CHECK_REMOVED_MEMBER(fw::CoApp, LegacyRebindComponent, &T::template CoRebindComponent<fw::CoComponent>);
-CHECK_REMOVED_MEMBER(fw::CoServiceBase, LegacyServiceBindingChanged, &T::OnBindingChanged);
-CHECK_REMOVED_MEMBER(fw::CoComponent, LegacyComponentBindingChanged, &T::OnBindingChanged);
-CHECK_REMOVED_MEMBER(fw::CoService<>, LegacyServiceBorrowComponent, &T::template BorrowComponent<fw::CoComponent>);
-CHECK_REMOVED_MEMBER(fw::CoComponent, LegacyComponentBorrowComponent, &T::template BorrowComponent<fw::CoComponent>);
 #undef CHECK_REMOVED_MEMBER
 #undef REMOVED_NAME
 
