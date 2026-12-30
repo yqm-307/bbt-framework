@@ -639,16 +639,6 @@ fw::RelationSnapshot CaptureFramework(const CaptureBudget& budget, const fw::Con
             return record.exec_coroutine_id == query.coroutine_id || record.dispatch_coroutine_id == query.coroutine_id;
         });
         Merge(snapshot, extra);
-
-        fw::QueryOptions mailbox;
-        mailbox.kind_filter = fw::RelationKind::MailboxTask;
-        mailbox.entity_name_filter = query.service_name;
-        mailbox.entity_generation_filter = query.service_generation;
-        auto hotspots = read(std::move(mailbox));
-        hotspots.active_relations.clear();
-        hotspots.recent_events.clear();
-        if (Merge(snapshot, hotspots))
-            snapshot.mailbox_hotspots = std::move(hotspots.mailbox_hotspots);
     }
     return snapshot;
 }

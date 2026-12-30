@@ -2730,7 +2730,7 @@ CO_TEST_CASE(co_uninstall_service_retains_failed_component_dependencies) {
     BOOST_CHECK_EQUAL(DepRetainService::s_stop.load(std::memory_order_relaxed),
                       1);
     BOOST_CHECK_EQUAL(DepRetainService::s_uninstall.load(std::memory_order_relaxed),
-                      1);
+                      0);
 
     /**
      * 清除失败源后重试：U、D 按逆拓扑（先 U 后 D）收口，Service 销毁；
@@ -3292,6 +3292,215 @@ CO_TEST_CASE(partial_start_recovery_activates_deferred_network_phase) {
 
     BOOST_REQUIRE(bbt_co_await app->CoStop());
     BOOST_CHECK(app->State() == fw::AppState::Stopped);
+}
+
+/**
+ * app->Handle().Info() 在 Created / Running / Paused / Running / Stopped
+ * 间与 CoApp::State() 保持一致。
+ */
+CO_TEST_CASE(app_handle_info_tracks_app_state) {
+    auto app = fw::CoApp::Create(MakeAppOptions());
+    BOOST_CHECK(app->State() == fw::AppState::Created);
+    BOOST_CHECK(AssemblyValue(app->Handle().Info()).state == fw::ObjectState::Created);
+
+    BOOST_REQUIRE(bbt_co_await app->CoStart());
+    BOOST_CHECK(app->State() == fw::AppState::Running);
+    BOOST_CHECK(AssemblyValue(app->Handle().Info()).state == fw::ObjectState::Running);
+
+    BOOST_REQUIRE(bbt_co_await app->CoPause());
+    BOOST_CHECK(app->State() == fw::AppState::Paused);
+    BOOST_CHECK(AssemblyValue(app->Handle().Info()).state == fw::ObjectState::Paused);
+
+    BOOST_REQUIRE(bbt_co_await app->CoResume());
+    BOOST_CHECK(app->State() == fw::AppState::Running);
+    BOOST_CHECK(AssemblyValue(app->Handle().Info()).state == fw::ObjectState::Running);
+
+    BOOST_REQUIRE(bbt_co_await app->CoStop());
+    BOOST_CHECK(app->State() == fw::AppState::Stopped);
+    BOOST_CHECK(AssemblyValue(app->Handle().Info()).state == fw::ObjectState::Stopped);
+}
+
+struct CascadeProbeState {
+    std::mutex mtx;
+    std::vector<std::string> events;
+    std::atomic<bool> fail_parent_stop{false};
+    std::atomic<bool> saw_priv_not_found_in_parent_uninstall{false};
+
+    void Record(const std::string& e) {
+        std::lock_guard<std::mutex> lk(mtx);
+        events.push_back(e);
+    }
+
+    int IndexOf(const std::string& e) {
+        std::lock_guard<std::mutex> lk(mtx);
+        auto it = std::find(events.begin(), events.end(), e);
+        return it == events.end() ? -1 : static_cast<int>(it - events.begin());
+    }
+};
+
+class CascadeSharedComponent final : public fw::CoComponent {
+public:
+    struct Options {
+        std::shared_ptr<CascadeProbeState> state;
+    };
+    explicit CascadeSharedComponent(fw::detail::ConstructKey k, Options o)
+        : fw::CoComponent(k), m_state(std::move(o.state)) {}
+
+protected:
+    ~CascadeSharedComponent() noexcept override = default;
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
+        m_state->Record("G.stop");
+        return result<void>::ok();
+    }
+    void OnUninstall() override { m_state->Record("G.uninstall"); }
+
+private:
+    std::shared_ptr<CascadeProbeState> m_state;
+    friend class fw::detail::Registry;
+};
+
+class CascadePrivateComponent final : public fw::CoComponent {
+public:
+    struct Options {
+        std::shared_ptr<CascadeProbeState> state;
+    };
+    explicit CascadePrivateComponent(fw::detail::ConstructKey k, Options o)
+        : fw::CoComponent(k), m_state(std::move(o.state)) {}
+
+protected:
+    ~CascadePrivateComponent() noexcept override = default;
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
+        m_state->Record("P.stop");
+        return result<void>::ok();
+    }
+    void OnUninstall() override { m_state->Record("P.uninstall"); }
+
+private:
+    std::shared_ptr<CascadeProbeState> m_state;
+    friend class fw::detail::Registry;
+};
+
+class CascadeParentService final : public fw::CoService<CascadePrivateComponent> {
+public:
+    static constexpr std::string_view kServiceName = "cascade_parent";
+    inline static std::shared_ptr<CascadeProbeState> s_state;
+    explicit CascadeParentService(fw::detail::ConstructKey k)
+        : fw::CoService<CascadePrivateComponent>(k), m_state(s_state) {}
+
+protected:
+    ~CascadeParentService() noexcept override = default;
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
+        m_state->Record("S.stop");
+        if (m_state->fail_parent_stop.load(std::memory_order_acquire))
+            return result<void>::err(fw::MakeError(ErrorCode::TimedOut, "parent stop timed out"));
+        return result<void>::ok();
+    }
+    void OnUninstall() override {
+        m_state->Record("S.uninstall");
+        auto priv = GetComponent<CascadePrivateComponent>("priv");
+        m_state->saw_priv_not_found_in_parent_uninstall.store(
+            !priv && priv.error().code == ErrorCode::NotFound, std::memory_order_release);
+    }
+
+private:
+    std::shared_ptr<CascadeProbeState> m_state;
+    friend class fw::detail::Registry;
+};
+
+/**
+ * 级联私有组件关闭顺序：
+ * - CoUninstall(S) 与 CoStop() 均保证 S.OnStop < P.OnStop < P.OnUninstall < S.OnUninstall，
+ *   且在 S.OnUninstall 内 GetComponent<P> 返回 NotFound。
+ * - CoStop() 中 S.OnStop 超时时，App/Handle().Info() 为 StopIncomplete，P 与传递共享依赖 G
+ *   均不被停止或销毁，直到重试成功。
+ */
+CO_TEST_CASE(cascade_private_component_uninstall_order_and_stop_timeout_protects_deps) {
+    {
+        auto state = std::make_shared<CascadeProbeState>();
+        CascadeParentService::s_state = state;
+        auto app = fw::CoApp::Create(MakeAppOptions());
+        auto g = AssemblyValue(bbt_co_await app->CoInstallComponent<CascadeSharedComponent>(
+            "g", CascadeSharedComponent::Options{state}));
+        auto s = AssemblyValue(bbt_co_await app->CoInstallService<CascadeParentService>(fw::ServiceOptions{}));
+        fw::ComponentOptions owned;
+        owned.SetScope(fw::ComponentScope::Service).SetOwner(s);
+        auto p = AssemblyValue(bbt_co_await app->CoInstallComponent<CascadePrivateComponent>(
+            "p", CascadePrivateComponent::Options{state}, owned));
+        BOOST_REQUIRE(app->CoBindRole(s, "priv", p));
+        BOOST_REQUIRE(app->CoBindRole(p, "shared", g));
+        BOOST_REQUIRE(bbt_co_await app->CoStart());
+
+        BOOST_REQUIRE(bbt_co_await app->CoUninstall(s));
+        BOOST_CHECK(!app->FindService("cascade_parent"));
+        BOOST_CHECK(!app->FindComponent<CascadePrivateComponent>("p", owned));
+        auto g2 = app->FindComponent<CascadeSharedComponent>("g");
+        BOOST_REQUIRE(g2);
+        BOOST_CHECK(AssemblyValue(g2.value().Info()).state == fw::ObjectState::Running);
+
+        const int s_stop = state->IndexOf("S.stop");
+        const int p_stop = state->IndexOf("P.stop");
+        const int p_un = state->IndexOf("P.uninstall");
+        const int s_un = state->IndexOf("S.uninstall");
+        BOOST_REQUIRE(s_stop >= 0 && p_stop >= 0 && p_un >= 0 && s_un >= 0);
+        BOOST_CHECK(s_stop < p_stop);
+        BOOST_CHECK(p_stop < p_un);
+        BOOST_CHECK(p_un < s_un);
+        BOOST_CHECK(state->saw_priv_not_found_in_parent_uninstall.load(std::memory_order_acquire));
+
+        BOOST_REQUIRE(bbt_co_await app->CoStop());
+    }
+
+    {
+        auto state = std::make_shared<CascadeProbeState>();
+        state->fail_parent_stop.store(true, std::memory_order_release);
+        CascadeParentService::s_state = state;
+        auto app = fw::CoApp::Create(MakeAppOptions());
+        auto g = AssemblyValue(bbt_co_await app->CoInstallComponent<CascadeSharedComponent>(
+            "g", CascadeSharedComponent::Options{state}));
+        auto s = AssemblyValue(bbt_co_await app->CoInstallService<CascadeParentService>(fw::ServiceOptions{}));
+        fw::ComponentOptions owned;
+        owned.SetScope(fw::ComponentScope::Service).SetOwner(s);
+        auto p = AssemblyValue(bbt_co_await app->CoInstallComponent<CascadePrivateComponent>(
+            "p", CascadePrivateComponent::Options{state}, owned));
+        BOOST_REQUIRE(app->CoBindRole(s, "priv", p));
+        BOOST_REQUIRE(app->CoBindRole(p, "shared", g));
+        BOOST_REQUIRE(bbt_co_await app->CoStart());
+
+        BOOST_REQUIRE(bbt_co_await app->CoStop());
+        BOOST_CHECK(app->State() == fw::AppState::StopIncomplete);
+        BOOST_CHECK(AssemblyValue(app->Handle().Info()).state == fw::ObjectState::StopIncomplete);
+        BOOST_CHECK(AssemblyValue(s.Info()).state == fw::ObjectState::StopIncomplete);
+        BOOST_CHECK(AssemblyValue(p.Info()).state == fw::ObjectState::Running);
+        BOOST_CHECK(AssemblyValue(g.Info()).state == fw::ObjectState::Running);
+        BOOST_CHECK_EQUAL(state->IndexOf("P.stop"), -1);
+        BOOST_CHECK_EQUAL(state->IndexOf("P.uninstall"), -1);
+        BOOST_CHECK_EQUAL(state->IndexOf("S.uninstall"), -1);
+        BOOST_CHECK_EQUAL(state->IndexOf("G.stop"), -1);
+        BOOST_CHECK_EQUAL(state->IndexOf("G.uninstall"), -1);
+
+        state->fail_parent_stop.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(state->mtx);
+            state->events.clear();
+        }
+        BOOST_REQUIRE(bbt_co_await app->CoStop());
+        BOOST_CHECK(app->State() == fw::AppState::Stopped);
+        BOOST_CHECK(AssemblyValue(app->Handle().Info()).state == fw::ObjectState::Stopped);
+
+        const int s_stop = state->IndexOf("S.stop");
+        const int p_stop = state->IndexOf("P.stop");
+        const int p_un = state->IndexOf("P.uninstall");
+        const int s_un = state->IndexOf("S.uninstall");
+        const int g_stop = state->IndexOf("G.stop");
+        const int g_un = state->IndexOf("G.uninstall");
+        BOOST_REQUIRE(s_stop >= 0 && p_stop >= 0 && p_un >= 0 && s_un >= 0 && g_stop >= 0 && g_un >= 0);
+        BOOST_CHECK(s_stop < p_stop);
+        BOOST_CHECK(p_stop < p_un);
+        BOOST_CHECK(p_un < s_un);
+        BOOST_CHECK(s_un < g_stop);
+        BOOST_CHECK(g_stop < g_un);
+        BOOST_CHECK(state->saw_priv_not_found_in_parent_uninstall.load(std::memory_order_acquire));
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

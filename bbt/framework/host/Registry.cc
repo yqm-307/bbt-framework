@@ -1284,12 +1284,26 @@ result<RegistryEntry*> Registry::BeginDestroyLocked(std::string_view id, bool re
                                                      "BeginDestroy: object not found"));
 
     if (e->kind == ObjectKind::Component) {
-        if (!retain && !e->bindings.empty())
-            return result<RegistryEntry*>::err(MakeError(ErrorCode::Overloaded,
-                                                         "UninstallComponent: active bindings remain"));
-        if (retain && HasActiveBindingUsersForStopLocked(*e, cascade_owner_id))
+        if (!retain) {
+            if (!e->bindings.empty()) {
+                const auto* owner = (cascade_owner_id && e->scope == ComponentScope::Service && e->owner_id == *cascade_owner_id)
+                                        ? FindEntryLocked(*cascade_owner_id)
+                                        : nullptr;
+                const bool owner_ready = owner && owner->stop_hook_done &&
+                                         owner->hooks_in_flight == 0 && owner->managed_tasks_in_flight == 0;
+                const bool all_owned_by_cascade =
+                    owner_ready &&
+                    std::all_of(e->bindings.begin(), e->bindings.end(), [&](const Binding& binding) {
+                        return binding.subject_id == *cascade_owner_id;
+                    });
+                if (!all_owned_by_cascade)
+                    return result<RegistryEntry*>::err(MakeError(ErrorCode::Overloaded,
+                                                                 "UninstallComponent: active bindings remain"));
+            }
+        } else if (HasActiveBindingUsersForStopLocked(*e, cascade_owner_id)) {
             return result<RegistryEntry*>::err(MakeError(ErrorCode::Overloaded,
                                                          "StopObject: active binding users remain"));
+        }
     }
     if (e->op_in_progress)
         return result<RegistryEntry*>::err(MakeError(ErrorCode::Overloaded,
@@ -1305,6 +1319,14 @@ bbt_co_domain_only std::pair<std::shared_ptr<void>,
 Registry::FinishDestroyLocked(RegistryEntry& e) {
     auto events = SetStateLocked(e, ObjectState::Destroyed);
     RemoveSubjectBindingsLocked(e.id);
+    std::vector<std::pair<ObjectId, std::string>> to_unbind;
+    to_unbind.reserve(e.bindings.size());
+    for (const auto& binding : e.bindings)
+        to_unbind.emplace_back(binding.subject_id, binding.slot);
+    for (const auto& [subject_id, slot] : to_unbind) {
+        if (auto* subject = FindEntryLocked(subject_id))
+            (void)UnbindLocked(e, *subject, slot);
+    }
     m_index.erase(e.id);
     auto it = m_entries.begin();
     for (; it != m_entries.end(); ++it) {
@@ -1355,7 +1377,8 @@ std::vector<Registry::RuntimeActivity> Registry::_CollectRuntimeActivityLocked(c
         }
         if (target.kind == ObjectKind::Component && target.scope == ComponentScope::Service && target.cascade_lifecycle) {
             if (const auto* owner = FindEntryLocked(target.owner_id);
-                owner && (owner->uninstall_hook_done || target.state != ObjectState::Stopped)) {
+                owner && ((owner->stop_hook_done && !owner->destroy_phase.empty()) ||
+                          target.state != ObjectState::Stopped)) {
                 if (auto* subject = for_id(target.owner_id))
                     subject->owned_components_remain = true;
             }
@@ -1537,35 +1560,6 @@ void Registry::RecordFailure(LifecycleFailure f) {
 std::vector<LifecycleFailure> Registry::Failures() const {
     std::lock_guard<std::mutex> lk(m_mtx);
     return std::vector<LifecycleFailure>(m_failures.begin(), m_failures.end());
-}
-
-/**
- * ---- ResolveBoundComponentForDispatch（入站角色方法解析）----
- *
- * 在冻结拓扑下直接校验服务与目标组件状态并返回 CoComponent*；
- * 执行期间由入站服务的 exec_lease 保证组件不被停止或销毁。
- */
-bbt_co_domain_only result<CoComponent*> ResolveBoundComponentForDispatch(
-    const ObjectHandle& service, const std::type_info& type, std::string_view role) {
-    using ResolveResult = result<CoComponent*>;
-    auto reg = Registry::FromObjectHandle(service);
-    if (!reg)
-        return ResolveResult::err(MakeError(ErrorCode::Closed, "Dispatch: registry closed"));
-    std::lock_guard lock(reg->Mutex());
-    auto resolved = reg->ResolveHandleLocked(service);
-    if (!resolved)
-        return ResolveResult::err(std::move(resolved.error()));
-    auto* svc = resolved.value();
-    if (svc->kind != ObjectKind::Service || svc->gate_closed || svc->state != ObjectState::Running)
-        return ResolveResult::err(MakeError(ErrorCode::Closed, "Dispatch: service is not running"));
-    auto [target, binding] = reg->FindBindingLocked(service.Id(), nullptr, role);
-    if (!target)
-        return ResolveResult::err(MakeError(ErrorCode::NotFound, "Dispatch: component role is not bound"));
-    if (*target->object_type != type)
-        return ResolveResult::err(MakeError(ErrorCode::InvalidArgument, "Dispatch: bound component has the wrong type"));
-    if (target->gate_closed || target->state != ObjectState::Running)
-        return ResolveResult::err(MakeError(ErrorCode::Closed, "Dispatch: target component is not running"));
-    return ResolveResult::ok(static_cast<CoComponent*>(target->object.get()));
 }
 
 }

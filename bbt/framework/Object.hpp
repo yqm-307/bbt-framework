@@ -340,17 +340,6 @@ private:
     friend class Registry;
     friend class ::bbt::framework::CoApp;
 };
-
-/**
- * @brief 在服务冻结绑定表中解析并校验目标组件（供入站派发使用）。
- *
- * @param service 服务对象句柄。
- * @param type 目标组件类型。
- * @param role 角色名。
- * @return 成功返回目标组件非拥有指针；服务或组件未运行或已封门返回 Closed。
- */
-bbt_co_domain_only result<CoComponent*> ResolveBoundComponentForDispatch(
-    const ObjectHandle& service, const std::type_info& type, std::string_view role);
 }
 
 /**

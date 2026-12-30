@@ -58,10 +58,9 @@ inline constexpr const char* kStreamRejected = "StreamRejected";
 }
 
 /**
- * @brief 一张票对应一个序号和一个请求编号。首次发送时记录请求内容，以后只能用它重试同一请求。
+ * @brief 有序发送票据的绑定内容定义；运行时票据状态由 OrderedStamp 内嵌持有。
  */
-class OrderedTicket : public bbt::co::CoRuntimeOnly {
-public:
+struct OrderedTicket : public bbt::co::CoRuntimeOnly {
     /**
      * 首次发送时绑定的请求内容：
      * service/method、actor-key、custom 与编码后的请求字节。
@@ -74,38 +73,6 @@ public:
         std::string custom;
         std::string request_bytes;
     };
-
-    OrderedTicket(std::uint64_t sequence, std::string request_id);
-    ~OrderedTicket();
-
-    OrderedTicket(const OrderedTicket&) = delete;
-    OrderedTicket& operator=(const OrderedTicket&) = delete;
-
-    std::uint64_t sequence() const noexcept { return sequence_; }
-    const std::string& request_id() const noexcept { return request_id_; }
-
-    /**
-     * @brief 票据是否已绑定请求。丢弃未绑定的票会留下序号缺口，不会自动补号。
-     */
-    bool IsSent() const;
-
-    /**
-     * 发送路径调用：未绑定 → 记录内容并标记已发送，返回 true；
-     * 已绑定 → 内容一致返回 true（允许重发同一请求），不一致返回
-     * false（调用方本地拒绝为 SequenceConflict，不发出）。
-     */
-    bool BindOrCheck(const BoundContent& content);
-
-    /**
-     * 拷贝当前绑定内容；未绑定（未发送）返回 false。
-     */
-    bool BoundContentOf(BoundContent& out) const;
-
-private:
-    struct State;
-    const std::uint64_t sequence_;
-    const std::string request_id_;
-    std::unique_ptr<State> state_;
 };
 
 }

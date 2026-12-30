@@ -88,55 +88,6 @@ protected:
      */
     bbt_co_async result<std::shared_ptr<bbt::infra::net::ISource>> BorrowNetworkSource() const;
 
-    /**
-     * @brief 安装钩子，在组件登记为 Installing 之后、Installed 之前执行。
-     *
-     * 调用点：CoApp::CoInstallComponent。在调用协程中同步执行，
-     * 不得做 I/O。失败时组件进入 InstallFailed（仍可 Find/卸载，不自动回滚），
-     * 错误写入 last_error 并记入 LifecycleFailures。
-     * 装配窗口借用：本对象处于 Installing 期间，经 GetComponent 取得的依赖
-     * 允许借 Installed 状态的组件做纯内存装配（Registry 按 subject 状态放行）。
-     *
-     * @return 成功返回 ok；失败返回的错误即安装失败原因。
-     */
-    virtual result<void> OnInstall() { return result<void>::ok(); }
-
-    /**
-     * @brief 启动钩子，组件先于服务启动，按依赖拓扑顺序执行。
-     *
-     * 由 CoStart 或 CoStartObject 调用，安装不启动组件。
-     * 可用 SpawnTask 提交首个受管任务；任务在本次启动成功后才执行，不可在此等待。
-     * 在受管协程中执行，可挂起；失败时组件进入 Failed，
-     * 错误记入 LifecycleFailures。
-     *
-     * @return 成功返回 ok；失败返回的错误即启动失败原因。
-     */
-    bbt_co_async virtual result<void> OnStart() { return result<void>::ok(); }
-
-    /**
-     * @brief 新接纳已关，协作确认组件到达暂停安全点。失败不进入 Paused。
-     */
-    bbt_co_async virtual result<void> OnPause() { return result<void>::ok(); }
-
-    /**
-     * @brief 恢复组件；返回成功后重开接纳。
-     */
-    bbt_co_async virtual result<void> OnResume() { return result<void>::ok(); }
-
-    /**
-     * @brief 停止应用或卸载组件时，在受管协程中停止该组件。
-     * @param deadline 本轮停止或卸载的绝对期限；重试使用新一轮的期限。
-     * @return 失败时框架记录 LifecycleFailures 并保留组件，以便重试。
-     */
-    bbt_co_async virtual result<void> OnStop(bbt::co::Deadline deadline) {
-        (void)deadline;
-        return result<void>::ok();
-    }
-    /**
-     * @brief OnStop 之后、移除组件之前调用。抛出的异常记入 LifecycleFailures。
-     */
-    virtual void OnUninstall() {}
-
 private:
     friend class detail::Registry;
     friend class CoApp;

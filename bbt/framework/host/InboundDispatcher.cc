@@ -407,15 +407,59 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                                                    "' reached max_inflight"));
     }
     InflightGuard guard(svc->inflight);
-    auto bound = method->BindForDispatch(target.handle);
-    if (!bound) {
-        const auto code = bound.error().code;
+    const auto reject_binding_error = [&](const Error& err) {
+        const auto code = err.code;
         count(code == ErrorCode::Closed       ? &RequestCounters::rejected_closed_total
               : code == ErrorCode::Overloaded ? &RequestCounters::rejected_overloaded_total
                                               : &RequestCounters::rejected_invalid_total);
-        return result<Response>::err(std::move(bound.error()));
+        return result<Response>::err(err);
+    };
+    const bool is_serial = method->extract_key != nullptr;
+    struct LeaseGuard {
+        std::function<void()> release;
+        void Release() noexcept { release = nullptr; }
+        ~LeaseGuard() noexcept {
+            if (release)
+                release();
+        }
+    };
+    static_assert(std::is_nothrow_move_constructible_v<std::function<void()>>);
+    static_assert(std::is_nothrow_move_assignable_v<std::function<void()>>);
+    LeaseGuard concurrent_lease{};
+    CoComponent* concurrent_component = nullptr;
+    if (is_serial) {
+        if (method->component_type != nullptr) {
+            if (!target.instance)
+                return result<Response>::err(MakeError(ErrorCode::RuntimeUnavailable, "service instance not bound"));
+            std::function<void()> transient_release = target.lease_release;
+            if (target.lease_acquire && !target.lease_acquire()) {
+                count(&RequestCounters::rejected_closed_total);
+                return result<Response>::err(MakeError(
+                    ErrorCode::Closed, "inbound dispatch: service '" + request.Service() + "' is closing"));
+            }
+            LeaseGuard transient_lease{std::move(transient_release)};
+            auto comp = target.instance->_GetComponentLookup(*method->component_type, method->role);
+            if (!comp)
+                return reject_binding_error(comp.error());
+        }
+    } else {
+        if (!target.instance)
+            return result<Response>::err(MakeError(ErrorCode::RuntimeUnavailable, "service instance not bound"));
+        std::function<void()> release_lease_fn = target.lease_release;
+        if (target.lease_acquire && !target.lease_acquire()) {
+            count(&RequestCounters::rejected_closed_total);
+            return result<Response>::err(MakeError(
+                ErrorCode::Closed,
+                "inbound dispatch: service '" + request.Service() + "' is closing"));
+        }
+        concurrent_lease.release = std::move(release_lease_fn);
+        if (method->component_type != nullptr) {
+            auto comp = target.instance->_GetComponentLookup(*method->component_type, method->role);
+            if (!comp)
+                return reject_binding_error(comp.error());
+            concurrent_component = comp.value();
+        }
     }
-    auto invoke = std::move(bound.value());
     count(&RequestCounters::admitted_total);
 
     /* 未构造出终态就抛异常时仍记一次 error；拒绝计数只在对应的框架拒绝点更新。 */
@@ -432,6 +476,8 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
         }
     });
     const auto finish_error = [&](Error error) {
+        if (auto valid = ValidateErrorAtBoundary(error); !valid)
+            error = std::move(valid.error());
         auto response = result<Response>::err(std::move(error));
         terminal_error = response.error().code;
         return response;
@@ -538,21 +584,8 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
             if (admitted.value().kind == OrderedIngress::DecisionKind::Replay) {
                 count(&RequestCounters::ordered_replayed_total);
                 const auto& replay = admitted.value().replay;
-                if (!replay.is_ok) {
-                    /**
-                     * Replay 是缓存终态离开本组件的边界。
-                     * 尽管 Complete 入缓存前已规范化，这里仍对出缓存的
-                     * 错误做同一边界校验作防御——任何经其他路径进入缓存的
-                     * 非法错误不会经非 HTTP Dispatch 原样重放。
-                     */
-                    const Error* rep = &replay.error;
-                    Error safe;
-                    if (auto v = ValidateErrorAtBoundary(*rep); !v) {
-                        safe = v.error();
-                        rep = &safe;
-                    }
-                    return finish_error(*rep);
-                }
+                if (!replay.is_ok)
+                    return finish_error(replay.error);
                 return finish_success({replay.payload.begin(), replay.payload.end()});
             }
             ordered_admission = std::move(admitted.value());
@@ -560,12 +593,6 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
 
         auto finish_ordered_error = [&](Error error)
             -> result<Response> {
-            /**
-             * 首发结果与 Complete 缓存的终态须使用同一安全错误；
-             * 不能只规范化缓存，让非 HTTP 首发路径泄露非法 details。
-             */
-            if (auto valid = ValidateErrorAtBoundary(error); !valid)
-                error = std::move(valid.error());
             if (!ordered_admission)
                 return finish_error(std::move(error));
             OrderedTerminalReply terminal;
@@ -673,7 +700,7 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
             slot->diag_token = relation;
 #endif
             auto enq = mb->TryEnqueue(
-                [ctx, invoke = std::move(invoke), instance, slot, waiter,
+                [ctx, methods, method, instance, slot, waiter,
                  lease_acquire, lease_release, totals = m_totals,
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
                  service_name = request.Service(), service_gen = target.service_generation,
@@ -733,12 +760,18 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
 #else
                     RequestScope scope(ctx);
 #endif
-                    slot->r = [&] {
+                    slot->r = [&]() -> result<std::vector<std::uint8_t>> {
                         ExecGuard executing(*totals, *service);
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
                         slot->StartDiagnosticExecution(enqueued_ns);
 #endif
-                        return invoke(*instance, payload);
+                        if (method->component_type != nullptr) {
+                            auto comp = instance->_GetComponentLookup(*method->component_type, method->role);
+                            if (!comp)
+                                return result<std::vector<std::uint8_t>>::err(std::move(comp.error()));
+                            return method->invoke_component(*comp.value(), payload);
+                        }
+                        return method->invoke(*instance, payload);
                     }();
                     notify();
                 });
@@ -816,34 +849,7 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
         begin_relation(RelationPhase::Active, {});
 #endif
         auto* instance = target.instance;
-        if (!instance)
-            return finish_error(MakeError(
-                ErrorCode::RuntimeUnavailable,
-                "service instance not bound"));
-
-        /**
-         * Concurrent：远端在入站工作协程执行，本地在独立受管协程执行以保持预算与租约一致。
-         * 先在取租约前复制释放回调，确保取到执行租约后只做 noexcept 移动转交，
-         * 不会因 std::function 复制抛出导致 ReleaseDispatchLease 泄漏。
-         */
-        static_assert(std::is_nothrow_move_constructible_v<std::function<void()>>);
-        static_assert(std::is_nothrow_move_assignable_v<std::function<void()>>);
-        std::function<void()> release_lease_fn = target.lease_release;
-        if (target.lease_acquire && !target.lease_acquire()) {
-            count(&RequestCounters::rejected_closed_total);
-            return finish_error(MakeError(
-                ErrorCode::Closed,
-                "inbound dispatch: service '" + request.Service() +
-                    "' is closing"));
-        }
-        struct LeaseGuard {
-            std::function<void()> release;
-            void Release() noexcept { release = nullptr; }
-            ~LeaseGuard() noexcept {
-                if (release)
-                    release();
-            }
-        } lease_guard{std::move(release_lease_fn)};
+        auto& lease_guard = concurrent_lease;
 
         if (IsRpcCoroutineCancelled())
             return finish_error(MakeError(ErrorCode::Cancelled, "inbound request cancelled before handler entry"));
@@ -966,14 +972,10 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
             };
 
             auto slot = std::make_shared<LocalSlot>();
-
-            /* 调度闭包只带弱引用，任务未运行时由派发协程释放组件租约。 */
-            std::shared_ptr<RpcMethod::Invoker> pending;
             std::shared_ptr<LocalTaskOwnership> ownership;
             std::function<void()> release_inflight;
             std::function<void()> task_fn;
             try {
-                pending = std::make_shared<RpcMethod::Invoker>(std::move(invoke));
                 slot->waiter = bbt::co::sync::CoWaiter::Create();
                 ownership = std::make_shared<LocalTaskOwnership>(slot);
                 release_inflight = [service = svc]() noexcept {
@@ -984,7 +986,7 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                 const auto service_name = request.Service();
                 const auto service_gen = target.service_generation;
 #endif
-                task_fn = [ctx, instance, slot, weak_handler = std::weak_ptr{pending},
+                task_fn = [ctx, methods, method, bound_component = concurrent_component, instance, slot,
                            ownership = std::move(ownership), totals = m_totals,
                            service = svc,
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
@@ -994,19 +996,12 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                     auto release_resources = boost::scope::make_scope_exit([&]() noexcept {
                         slot->ReleaseResources();
                     });
-                    auto held = weak_handler.lock();
-                    if (!held)
-                        return;
-
-                    /* 只有任务协程访问调用器；异常展开也在协程栈上归还租约。 */
-                    auto handler = std::move(*held);
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
                     auto complete = boost::scope::make_scope_exit([&]() noexcept {
                         slot->CompleteDiagnostic();
                     });
 #endif
                     const auto finish_task = [&](result<std::vector<std::uint8_t>> outcome) noexcept {
-                        handler = nullptr;
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
                         slot->CompleteDiagnostic();
                         complete.set_active(false);
@@ -1075,7 +1070,9 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
                         slot->StartDiagnosticExecution();
 #endif
-                        return handler(*instance, payload);
+                        return method->component_type != nullptr
+                                   ? method->invoke_component(*bound_component, payload)
+                                   : method->invoke(*instance, payload);
                     }();
                     finish_task(std::move(outcome));
                 };
@@ -1163,11 +1160,8 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                 std::lock_guard<std::mutex> lock(slot->mtx);
                 outcome = std::move(slot->r);
             }
-            if (!outcome) {
-                if (auto valid = ValidateErrorAtBoundary(outcome.error()); !valid)
-                    return finish_error(std::move(valid.error()));
+            if (!outcome)
                 return finish_error(std::move(outcome.error()));
-            }
             reply_payload = std::move(outcome.value());
         } else {
             std::optional<detail::Registry::InboundExecutionGuard> inbound_guard;
@@ -1195,13 +1189,12 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                 if (relation.valid())
                     diag::RecordRelationUpdate(relation, RelationPhase::Executing, dispatch_co_id, 0, 0, false);
 #endif
-                return invoke(*instance, request.Payload());
+                return method->component_type != nullptr
+                           ? method->invoke_component(*concurrent_component, request.Payload())
+                           : method->invoke(*instance, request.Payload());
             }();
-            if (!r) {
-                if (auto valid = ValidateErrorAtBoundary(r.error()); !valid)
-                    return finish_error(std::move(valid.error()));
+            if (!r)
                 return finish_error(std::move(r.error()));
-            }
             reply_payload = std::move(r.value());
         }
     }

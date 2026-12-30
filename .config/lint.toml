@@ -21,6 +21,7 @@ symbols = [
     "RpcRoute", "RouteTraits", "CreateOptions", "MonitorWriter", "OnMonitorCollect",
     "NotifyReloaded", "CoBindRoleById", "CoUninstallById", "CoBindComponent",
     "CoUnbindComponent", "CoUninstallComponent", "CoUninstallService",
+    "ResolveBoundComponentForDispatch",
 ]
 
 [layout]

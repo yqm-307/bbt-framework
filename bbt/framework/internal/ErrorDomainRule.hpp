@@ -1,5 +1,5 @@
-#pragma once
 /**
+ * @file
  * framework.actor 域专属错误语义校验（机器面，internal/）。
  *
  * 分层约定（与 infra 侧分工）：
@@ -8,24 +8,19 @@
  * - 本头承载 framework.actor 域的保留键语义：`expected_sequence` 只允许
  * 出现在该域、值必须是无符号十进制字符串；其他域写入该键按未知保留键
  * 拒绝（语义与 infra 旧实现逐字对齐，不静默放宽）。
- * - 落实边界：本模块在 actor 错误的真实构造点（OrderedSession /
- * OrderedIngress::Admit 的 _GapError）、终态入缓存点
- * （OrderedIngress::Complete）、首发错误与终态重放出组件点
- * （InboundDispatcher 的 finish_ordered_error / Replay 分支）及
- * 框架回复出站边界（http_bridge::ToHttpResponse）校验；
- * EnvelopeFromResponse 只做既有 wire 字段
- * （code/domain/domain_code/message）的信封还原——
- * Error.details 当前不上 HTTP wire，还原侧因此也
- * 不重放域规则。
+ * - 落实边界：本模块在终态入缓存点（OrderedIngress::Complete）、
+ * 入站分发出口（InboundDispatcher::Dispatch）、RPC 回复出站边界
+ * （InfraHttpHost::_RunRpc）与 RPC 出站错误返回（RpcEgress::Call）校验。
  *
- * 不引入动态 validator 注册平台或全局回调：规则是编译期固定的静态表驱动。
+ * 规则为编译期直接校验，不引入动态注册或多余表结构。
  */
+
+#pragma once
 
 #include <bbt/framework/Result.hpp>
 #include <bbt/infra/common/Result.hpp>
 
 #include <string_view>
-#include <vector>
 
 namespace bbt::framework {
 
@@ -50,21 +45,6 @@ inline bool IsUnsignedDecimal(std::string_view s) noexcept {
     return true;
 }
 
-/**
- * 域保留键表：{键, 所属域, 值校验}。新增上层域保留键在此追加一行，
- * 校验语义集中可读；不开放运行时注册。
- */
-struct ReservedKeyRule {
-    std::string_view key;
-    std::string_view domain;
-    bool (*value_ok)(std::string_view) noexcept;
-};
-
-inline constexpr ReservedKeyRule kReservedKeyRules[] = {
-    {kErrorDetailExpectedSequence, kErrorDomainFrameworkActor,
-     &IsUnsignedDecimal},
-};
-
 } // namespace detail
 
 /**
@@ -74,16 +54,14 @@ inline constexpr ReservedKeyRule kReservedKeyRules[] = {
  */
 inline result<void> ValidateErrorDomainRules(const Error& error) {
     for (const auto& [key, val] : error.details) {
-        for (const auto& rule : detail::kReservedKeyRules) {
-            if (key != rule.key)
-                continue;
-            if (error.domain != rule.domain)
-                return result<void>::err(MakeError(ErrorCode::ProtocolError,
-                                                   "reserved key outside its owning domain"));
-            if (!rule.value_ok(val))
-                return result<void>::err(MakeError(ErrorCode::ProtocolError,
-                                                   "reserved key value has invalid format"));
-        }
+        if (key != kErrorDetailExpectedSequence)
+            continue;
+        if (error.domain != kErrorDomainFrameworkActor)
+            return result<void>::err(MakeError(ErrorCode::ProtocolError,
+                                               "reserved key outside its owning domain"));
+        if (!detail::IsUnsignedDecimal(val))
+            return result<void>::err(MakeError(ErrorCode::ProtocolError,
+                                               "reserved key value has invalid format"));
     }
     return result<void>::ok();
 }

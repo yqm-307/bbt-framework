@@ -405,38 +405,35 @@ private:
     std::shared_ptr<const detail::RegisteredType> _FindRegisteredType(const std::type_info& type) const;
 
     /**
-     * Service/Component 共用执行体，仅在 App.cc 实例化；hook 成员指针保留类型。
+     * Service/Component 共用执行体，均以 ObjectBase 成员指针驱动。
      * 调度器执行的 hook 由任务持有 owner，调用方用 CoWaiter 挂起等待。
      */
-    template <class T, class... Args>
+    template <class... Args>
     bbt_co_async result<void> _RunHookCo(
-        const ObjectId& id, result<void> (T::*hook)(Args...),
+        const ObjectId& id, result<void> (ObjectBase::*hook)(Args...),
         const char* phase, bbt::co::Deadline deadline);
 
     struct HookCompletion;
-    template <class T, class... Args>
-    result<bool> _SubmitHookCo(const ObjectId& id, result<void> (T::*hook)(Args...),
+    template <class... Args>
+    result<bool> _SubmitHookCo(const ObjectId& id, result<void> (ObjectBase::*hook)(Args...),
                                const char* phase, bbt::co::Deadline deadline,
                                const std::shared_ptr<HookCompletion>& slot);
     /**
      * 安装/卸载 hook 在已通过门禁的调用协程内、Registry 锁外执行。
      */
-    template <class T>
     result<void> _RunHook(
-        const ObjectId& id, result<void> (T::*hook)(),
+        const ObjectId& id, result<void> (ObjectBase::*hook)(),
         const char* phase);
-    template <class T>
     void _RunVoidHook(
-        const ObjectId& id, void (T::*hook)(),
+        const ObjectId& id, void (ObjectBase::*hook)(),
         const char* phase) noexcept;
 
     /**
      * OnStop 执行 + 前序 hook 在途检查。成功 ok；失败/前序未达真实终态时
      * 经 _AbortDestroy 记录并完成收口失败收尾。
      */
-    template <class T>
     bbt_co_async result<void> _EnsureHookSettled(
-        const ObjectId& id, result<void> (T::*hook)(bbt::co::Deadline),
+        const ObjectId& id, result<void> (ObjectBase::*hook)(bbt::co::Deadline),
         const char* op_name, bbt::co::Deadline deadline,
         ObjectState incomplete_state);
 
@@ -584,6 +581,8 @@ private:
                                     ObjectState incomplete_state) noexcept;
 
     result<void> _RegisterAppObject();
+    void _SetAppStateLocked(AppState state) noexcept;
+    void _SetAppState(AppState state) noexcept;
 
     /**
      * owner 校验：句柄必须属于本 Registry；Service scope 的 owner 必须是
@@ -608,7 +607,6 @@ private:
     std::unique_ptr<NetworkState> m_net;
     std::atomic_bool m_lifecycle_active{false};
     ObjectHandle m_self;
-    bool m_app_entry_registered = false;
 
     /**
      * 请求只置持久 flag 并通知单一 Co waiter，不执行 Stop。

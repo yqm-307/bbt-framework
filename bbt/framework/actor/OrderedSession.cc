@@ -11,7 +11,6 @@
 #include <vector>
 
 #include <bbt/framework/internal/CoAppSeam.hpp>
-#include <bbt/framework/internal/ErrorDomainRule.hpp>
 
 namespace bbt::framework {
 
@@ -26,7 +25,7 @@ struct OrderedSessionState {
     /* 进程内会话实例序号，用于构造 request_id。 */
     const std::uint64_t instance_id;
 
-    /* 需要同时取锁时，先锁会话状态，再锁票据。 */
+    /* 保护序号、水位及本会话签发的所有 OrderedStamp 绑定状态。 */
     std::mutex mutex;
     std::uint64_t next_sequence;
     bool exhausted{false};
@@ -45,10 +44,7 @@ std::mutex g_registry_mutex;
 std::vector<std::weak_ptr<detail::OrderedSessionState>> g_sessions;
 
 /**
- * 六个错误统一 RemoteError + domain="framework.actor"。
- * 本函数是 actor 域错误的真实构造边界，经
- * ValidateErrorAtBoundary 落实域保留键归属/格式校验后才返回；
- * 校验失败整体降级为 ProtocolError，不放行非法 actor 错误。
+ * 有序域错误统一 RemoteError + domain="framework.actor"。
  */
 Error OrderedDomainError(const char* domain_code, std::string message) {
     Error e = MakeError(ErrorCode::RemoteError, std::move(message));
@@ -57,61 +53,9 @@ Error OrderedDomainError(const char* domain_code, std::string message) {
     return e;
 }
 
-/**
- * 带 details 的 actor 域错误：构造后即过边界校验，非法形态不进入调用方。
- */
-Error OrderedDomainErrorWithDetails(const char* domain_code,
-                                    std::string message, ErrorDetails details) {
-    Error e = OrderedDomainError(domain_code, std::move(message));
-    e.details = std::move(details);
-    auto v = ValidateErrorAtBoundary(e);
-    if (!v)
-        return v.error();
-    return e;
-}
-
 /* 会话实例序号：request_id 唯一性分量之一，不依赖墙钟。 */
 std::atomic<std::uint64_t> g_session_instance{0};
 
-}
-
-struct OrderedTicket::State {
-    std::mutex mutex;
-    BoundContent content;
-    bool bound{false};
-};
-
-OrderedTicket::OrderedTicket(std::uint64_t sequence, std::string request_id)
-    : sequence_(sequence), request_id_(std::move(request_id)), state_(std::make_unique<State>()) {}
-
-OrderedTicket::~OrderedTicket() = default;
-
-bool OrderedTicket::IsSent() const {
-    std::lock_guard<std::mutex> lk(state_->mutex);
-    return state_->bound;
-}
-
-bool OrderedTicket::BindOrCheck(const BoundContent& content) {
-    std::lock_guard<std::mutex> lk(state_->mutex);
-    auto& bound_content = state_->content;
-    if (!state_->bound) {
-        bound_content = content;
-        state_->bound = true;
-        return true;
-    }
-    return bound_content.service == content.service &&
-           bound_content.method == content.method &&
-           bound_content.actor_key == content.actor_key &&
-           bound_content.custom == content.custom &&
-           bound_content.request_bytes == content.request_bytes;
-}
-
-bool OrderedTicket::BoundContentOf(BoundContent& out) const {
-    std::lock_guard<std::mutex> lk(state_->mutex);
-    if (!state_->bound)
-        return false;
-    out = state_->content;
-    return true;
 }
 
 OrderedSession::OrderedSession(std::shared_ptr<detail::OrderedSessionState> state) noexcept
@@ -223,13 +167,18 @@ result<void> OrderedSession::BindForSend(
             ErrorCode::InvalidArgument,
             "ordered stamp not issued by this session"));
     }
-    auto& ticket = stamp.state_->ticket;
+    auto& ticket = *stamp.state_;
     std::lock_guard<std::mutex> lk(state_->mutex);
-    if (ticket.IsSent()) {
+    if (ticket.bound) {
         /**
          * 复用票据只能重发同一请求；内容不一致本地拒绝，不发出。
          */
-        if (ticket.BindOrCheck(content))
+        const auto& bound_content = ticket.content;
+        if (bound_content.service == content.service &&
+            bound_content.method == content.method &&
+            bound_content.actor_key == content.actor_key &&
+            bound_content.custom == content.custom &&
+            bound_content.request_bytes == content.request_bytes)
             return result<void>::ok();
         return result<void>::err(OrderedDomainError(
             ordered_domain_code::kSequenceConflict,
@@ -239,18 +188,17 @@ result<void> OrderedSession::BindForSend(
     /**
      * 水位记录缺号，即使缺号所对应的票据已被丢弃。
      */
-    if (ticket.sequence() != state_->bind_watermark + 1) {
-        return result<void>::err(OrderedDomainErrorWithDetails(
+    if (ticket.sequence != state_->bind_watermark + 1) {
+        Error e = OrderedDomainError(
             ordered_domain_code::kSequenceGap,
-            "first send would skip an unsent ticket",
-            {{std::string(kErrorDetailExpectedSequence),
-              std::to_string(state_->bind_watermark + 1)}}));
+            "first send would skip an unsent ticket");
+        e.details.emplace_back("expected_sequence",
+                               std::to_string(state_->bind_watermark + 1));
+        return result<void>::err(std::move(e));
     }
 
-    /**
-     * 未绑定，必然成功
-     */
-    ticket.BindOrCheck(content);
+    ticket.content = content;
+    ticket.bound = true;
     ++state_->bind_watermark;
     return result<void>::ok();
 }
@@ -259,7 +207,7 @@ bool OrderedSession::IsTicketSent(const OrderedStamp& stamp) const {
     if (!stamp.state_ || stamp.state_->session.lock().get() != state_.get())
         return false;
     std::lock_guard<std::mutex> lk(state_->mutex);
-    return stamp.state_->ticket.IsSent();
+    return stamp.state_->bound;
 }
 
 }

@@ -17,12 +17,14 @@
 
 #include <bbt/coroutine/object/interface/ICoObject.hpp>
 #include <bbt/coroutine/object/CoRuntimeOnly.hpp>
+#include <bbt/coroutine/syntax/Async.hpp>
 #include <bbt/framework/Object.hpp>
 
 namespace bbt::framework {
 
 class CoApp;
 class CoComponent;
+class InboundDispatcher;
 
 namespace detail {
 
@@ -99,6 +101,39 @@ protected:
     void _BindApp(std::weak_ptr<CoApp> app) noexcept { m_app = std::move(app); }
     std::shared_ptr<CoApp> _LockApp() const noexcept { return m_app.lock(); }
 
+    /**
+     * @brief 安装钩子，在对象登记为 Installing 之后、Installed 之前同步执行，不得做 I/O。
+     */
+    virtual result<void> OnInstall() { return result<void>::ok(); }
+
+    /**
+     * @brief 启动钩子，在受管协程中执行；失败时对象进入 Failed 并记录 LifecycleFailures。
+     */
+    bbt_co_async virtual result<void> OnStart() { return result<void>::ok(); }
+
+    /**
+     * @brief 新接纳已关，协作确认对象到达暂停安全点。失败不进入 Paused。
+     */
+    bbt_co_async virtual result<void> OnPause() { return result<void>::ok(); }
+
+    /**
+     * @brief 恢复对象；返回成功后重开接纳。
+     */
+    bbt_co_async virtual result<void> OnResume() { return result<void>::ok(); }
+
+    /**
+     * @brief 停止应用或卸载对象时，在受管协程中停止该对象。
+     */
+    bbt_co_async virtual result<void> OnStop(bbt::co::Deadline deadline) {
+        (void)deadline;
+        return result<void>::ok();
+    }
+
+    /**
+     * @brief OnStop 之后、移除登记之前同步执行。抛出的异常记入 LifecycleFailures。
+     */
+    virtual void OnUninstall() {}
+
     static result<void> _CheckGetComponentContext();
     result<CoComponent*> _GetComponentLookup(
         const std::type_info& type, std::string_view role) const;
@@ -110,6 +145,7 @@ private:
     std::shared_ptr<const detail::BoundComponentTable> m_bound_components;
 
     friend class ::bbt::framework::CoApp;
+    friend class InboundDispatcher;
     friend class detail::Registry;
 };
 
