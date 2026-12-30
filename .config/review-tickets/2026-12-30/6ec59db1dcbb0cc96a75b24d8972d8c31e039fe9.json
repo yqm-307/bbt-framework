@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-30",
+  "commit": "6ec59db1dcbb0cc96a75b24d8972d8c31e039fe9",
+  "base": "571af643c142e5b8c413f4f4745582b2bc49cda7",
+  "result": "pass",
+  "reviewer": "acpx reviewer (Hermes read-only independent review, 6-round closure)",
+  "summary": "PASS。去热换绑与资源轻量重载重构及后续 mwc-deslop 清理经 6 轮独立只读审查闭环（Round 1–4 收口 008adfd 为 PASS WITH MINOR，Round 5 审查 f04f7bb 指出 1 P1 + 1 P2，Round 6 复核 f04f7bb..6ec59db 全部关闭并获 PASS）。最终候选 6ec59db 净删减约 220 行冗余防御/死代码/过时测试注释，同时保留提交前期限仲裁（TimedOut 优先于 Closed）、异常路径候选回收守卫及声明式角色冻结回归断言。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "PASS。Round 5（9c93571..f04f7bb）与 Round 6（f04f7bb..6ec59db）独立只读复核闭环：P1 重载期限仲裁与异常回收守卫、P2 声明式角色冻结回归全部通过，0 P0 / 0 P1 / 0 P2。",
+      "evidence": {
+        "reviewer": "acpx reviewer (Hermes read-only independent review, 6-round closure)",
+        "scope": "累计范围 571af643c142e5b8c413f4f4745582b2bc49cda7..6ec59db1dcbb0cc96a75b24d8972d8c31e039fe9（代码提交：242127f, 7bb9d58, 4167b4b, 779539e, 7254bd6, 008adfd, f04f7bb, 6ec59db）。前 4 轮覆盖重构主体至 008adfd（PASS WITH MINOR）；Round 5 核验 deslop 提交 f04f7bb；Round 6 只读核验 f04f7bb..6ec59db 三文件增量（+45/-21）获 PASS。6ec59db 验证结果：build-diag-on/off 双模式全量编译 exit=0；build-diag-off smoke 21/21（full 39/39 已于 f04f7bb 通过）；build-diag-on smoke 21/21 与 full 39/39；tests/test_redis_component.py --live build-diag-on 1/1（Redis 8.0.5 已回收）；Mongo/Combined live 已在 4167b4b 通过且容器已清理；format-cpp.py --check 通过；check_co_safety.sh --build-dir build-diag-on --verify-negatives：tus=26/26 findings=0 total_gaps=4473 input_or_header_gaps=0 A07=4359 D06=114，3/3 负例自检通过（exit=2 仅源于上游 A07/D06 缺口）。"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": [
+      {
+        "rule_id": "R4-P3-01",
+        "priority": "P3",
+        "path": "examples/component_services/component_services_main.cc",
+        "line": 97,
+        "summary": "使用 std::make_shared 但未直接 #include <memory>（当前经传递包含通过编译），建议后续补齐。"
+      },
+      {
+        "rule_id": "R4-P3-02",
+        "priority": "P3",
+        "path": "tests/Test_framework_resource_lifecycle.cc",
+        "line": 231,
+        "summary": "使用 std::uintptr_t 但未直接 #include <cstdint>（当前经传递包含通过编译），建议后续补齐。"
+      }
+    ]
+  }
+}
