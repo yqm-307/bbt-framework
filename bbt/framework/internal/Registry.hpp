@@ -343,10 +343,10 @@ public:
     bool IsAcceptingReload(const ObjectHandle& handle) const noexcept;
 
     /**
-     * 在锁内校验 Running && !gate_closed 后执行 commit_swap 并记录 Reloaded 事件，
+     * 在锁内校验 Running && !gate_closed 与 deadline 后执行 commit_swap 并记录 Reloaded 事件，
      * 解锁后执行 after_swap_unlocked，再向订阅者派发事件。
      */
-    bbt_co_async bool CoCommitReload(
+    bbt_co_async result<void> CoCommitReload(
         const ObjectHandle& handle,
         std::function<void()> commit_swap,
         std::function<void()> after_swap_unlocked,

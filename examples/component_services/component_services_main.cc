@@ -90,9 +90,30 @@ bbt_co_async void RunShared(const std::string& cart_target) {
     auto shared = Require(bbt_co_await app->CoCreateComponent(prices, "warehouse-primary", shop::PriceBook::Options{1, 1000, 20}));
     Check(StateOf(shared) == fw::ObjectState::Installed && StateOf(cart) == fw::ObjectState::Installed, "hot_install_not_started");
 
+    std::mutex observed_mtx;
     std::vector<fw::ObjectStateEvent> observed;
+    auto WaitObserved = [&](auto pred, fw::ObjectStateEvent* out = nullptr) {
+        const auto until = std::chrono::steady_clock::now() + 2s;
+        while (std::chrono::steady_clock::now() < until) {
+            {
+                std::lock_guard lock(observed_mtx);
+                for (auto it = observed.rbegin(); it != observed.rend(); ++it) {
+                    if (pred(*it)) {
+                        if (out)
+                            *out = *it;
+                        return true;
+                    }
+                }
+            }
+            bbtco_sleep(1);
+        }
+        return false;
+    };
     auto observer = Require(bbt_co_await app->CoObserve(app->Handle(), shared,
-        [&observed](const fw::ObjectStateEvent& event) { observed.push_back(event); }));
+        [&observed, &observed_mtx](const fw::ObjectStateEvent& event) {
+            std::lock_guard lock(observed_mtx);
+            observed.push_back(event);
+        }));
     const auto placement = fw::ComponentOptions{}.SetScope(fw::ComponentScope::Service).SetOwner(cart).SetCascadeLifecycle(true);
     auto cart_private = Require(bbt_co_await app->CoCreateComponent(prices, "cart-private", shop::PriceBook::Options{2, 1500}, placement));
     auto alternate = Require(bbt_co_await app->CoCreateComponent("shop.price_book", "warehouse-alternate", shop::PriceBook::Options{3, 1800}));
@@ -120,14 +141,28 @@ bbt_co_async void RunShared(const std::string& cart_target) {
           "running_topology_frozen");
 
     auto shared_book = Require(app->GetComponent<shop::PriceBook>(shared));
-    const auto rev_before = observed.back().revision;
+    fw::ObjectStateEvent running_ev{};
+    Check(WaitObserved([](const fw::ObjectStateEvent& ev) { return ev.state == fw::ObjectState::Running; }, &running_ev),
+          "observer_saw_running");
+    const auto rev_before = running_ev.revision;
     const auto bad_reload = bbt_co_await shared_book->CoReload(-1);
-    const bool bad_ok = !bad_reload && shared_book->UnitPriceCents() == 1000 && observed.back().revision == rev_before;
+    bbtco_sleep(5);
+    std::uint64_t rev_after_bad = 0;
+    {
+        std::lock_guard lock(observed_mtx);
+        rev_after_bad = observed.back().revision;
+    }
+    const bool bad_ok = !bad_reload && shared_book->UnitPriceCents() == 1000 && rev_after_bad == rev_before;
     Require(bbt_co_await shared_book->CoReload(1200));
-    Check(bad_ok && shared_book->UnitPriceCents() == 1200 &&
-              observed.back().kind == fw::ObjectEventKind::Reloaded &&
-              observed.back().state == fw::ObjectState::Running &&
-              observed.back().revision > rev_before,
+    fw::ObjectStateEvent reload_ev{};
+    const bool saw_reload = WaitObserved([rev_before](const fw::ObjectStateEvent& ev) {
+        return ev.kind == fw::ObjectEventKind::Reloaded && ev.revision > rev_before;
+    },
+                                         &reload_ev);
+    Check(bad_ok && shared_book->UnitPriceCents() == 1200 && saw_reload &&
+              reload_ev.kind == fw::ObjectEventKind::Reloaded &&
+              reload_ev.state == fw::ObjectState::Running &&
+              reload_ev.revision > rev_before,
           "price_reload_observed");
 
     Require(bbt_co_await app->CoStopObject(cart, Deadline()));
@@ -147,16 +182,22 @@ bbt_co_async void RunShared(const std::string& cart_target) {
           "start_failure_isolated_and_recorded");
     Require(bbt_co_await app->CoUninstall(bad, Deadline()));
     Require(bbt_co_await app->CoStop(Deadline()));
-    Check(std::any_of(observed.begin(), observed.end(), [](const fw::ObjectStateEvent& ev) {
-              return ev.state == fw::ObjectState::Running;
-          }) &&
-              std::any_of(observed.begin(), observed.end(), [](const fw::ObjectStateEvent& ev) {
-                  return ev.state == fw::ObjectState::Destroyed;
-              }),
-          "observer_saw_running_and_destroyed");
-    observer.Revoke();
+    const bool saw_running = WaitObserved([](const fw::ObjectStateEvent& ev) {
+        return ev.state == fw::ObjectState::Running;
+    });
+    const bool saw_destroyed = WaitObserved([](const fw::ObjectStateEvent& ev) {
+        return ev.state == fw::ObjectState::Destroyed;
+    });
+    Check(saw_running && saw_destroyed, "observer_saw_running_and_destroyed");
+    Require(bbt_co_await observer.CoRevoke(std::chrono::steady_clock::now() + 2s));
+    const auto stopped_reload = bbt_co_await shared_book->CoReload(1500);
+    const bool stopped_reload_rejected = !stopped_reload &&
+                                         stopped_reload.error().code == fw::ErrorCode::Closed &&
+                                         shared_book->UnitPriceCents() == 1200;
     shared_book.reset();
-    Check(app->State() == fw::AppState::Stopped && app->PendingCleanup().empty() && shop::PriceBook::s_live == 0, "clean_stop");
+    Check(stopped_reload_rejected && app->State() == fw::AppState::Stopped &&
+              app->PendingCleanup().empty() && shop::PriceBook::s_live == 0,
+          "clean_stop");
 }
 
 bbt_co_async void RunNode(int price) {

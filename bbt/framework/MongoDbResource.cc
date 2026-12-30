@@ -1,6 +1,7 @@
 #include <bbt/framework/MongoDbResource.hpp>
 
 #include <chrono>
+#include <list>
 #include <mutex>
 #include <vector>
 
@@ -23,7 +24,7 @@ struct MongoDbResource::ReloadGate {
     bool reloading = false;
     bool stopping = false;
     std::shared_ptr<bbt::co::sync::CoWaiter> stop_waiter;
-    std::vector<std::shared_ptr<mongo::MongoClient>> retired_clients;
+    std::list<std::shared_ptr<mongo::MongoClient>> retired_clients;
 };
 
 namespace {
@@ -82,63 +83,49 @@ void DrainRetiredClients(Gate& gate, bbt::co::Deadline deadline,
                          std::shared_ptr<mongo::MongoClient> extra,
                          std::optional<Error>* first_error,
                          const char* extra_timeout_prefix = nullptr) {
-    std::vector<std::shared_ptr<mongo::MongoClient>> to_drain;
-    std::vector<std::shared_ptr<mongo::MongoClient>> remaining;
-    std::size_t max_count = extra ? 1 : 0;
+    std::list<std::shared_ptr<mongo::MongoClient>> to_drain;
+    std::list<std::shared_ptr<mongo::MongoClient>> remaining;
+    const bool has_extra = static_cast<bool>(extra);
+    if (extra)
+        to_drain.emplace_front(std::move(extra));
     {
         std::lock_guard<std::mutex> lk(gate.mutex);
-        max_count += gate.retired_clients.size();
-        remaining.reserve(max_count);
-        to_drain.swap(gate.retired_clients);
+        to_drain.splice(to_drain.end(), gate.retired_clients);
     }
-    std::size_t next_idx = 0;
-    bool extra_done = !extra;
+
+    bool is_extra = has_extra && extra_timeout_prefix != nullptr;
+    auto it = to_drain.begin();
     try {
-        if (extra) {
-            if (auto shut = extra->Shutdown(deadline); !shut) {
+        while (it != to_drain.end()) {
+            auto cur = it++;
+            if (!*cur) {
+                to_drain.erase(cur);
+                is_extra = false;
+                continue;
+            }
+            if (auto shut = (*cur)->Shutdown(deadline); !shut) {
                 if (first_error && !*first_error) {
-                    if (extra_timeout_prefix)
+                    if (is_extra && extra_timeout_prefix)
                         *first_error = MakeError(shut.error().code,
                                                  std::string(extra_timeout_prefix) + shut.error().message);
                     else
                         *first_error = shut.error();
                 }
-                remaining.push_back(extra);
+                remaining.splice(remaining.end(), to_drain, cur);
+            } else {
+                to_drain.erase(cur);
             }
-            extra_done = true;
-        }
-        for (; next_idx < to_drain.size(); ++next_idx) {
-            const auto retired = to_drain[next_idx];
-            if (!retired)
-                continue;
-            if (auto shut = retired->Shutdown(deadline); !shut) {
-                if (first_error && !*first_error)
-                    *first_error = shut.error();
-                remaining.push_back(retired);
-            }
-        }
-        if (!remaining.empty()) {
-            std::lock_guard<std::mutex> lk(gate.mutex);
-            for (auto& client : remaining)
-                gate.retired_clients.push_back(std::move(client));
+            is_extra = false;
         }
     } catch (...) {
         std::lock_guard<std::mutex> lk(gate.mutex);
-        try {
-            if (!extra_done && extra)
-                gate.retired_clients.push_back(extra);
-            for (std::size_t i = next_idx; i < to_drain.size(); ++i) {
-                if (to_drain[i])
-                    gate.retired_clients.push_back(to_drain[i]);
-            }
-            for (auto& client : remaining) {
-                if (client)
-                    gate.retired_clients.push_back(client);
-            }
-        } catch (...) {
-            (void)0;
-        }
+        gate.retired_clients.splice(gate.retired_clients.end(), remaining);
+        gate.retired_clients.splice(gate.retired_clients.end(), to_drain);
         throw;
+    }
+    if (!remaining.empty()) {
+        std::lock_guard<std::mutex> lk(gate.mutex);
+        gate.retired_clients.splice(gate.retired_clients.end(), remaining);
     }
 }
 
@@ -157,7 +144,7 @@ MongoDbResource::~MongoDbResource() noexcept {
     }
     if (m_closing_client)
         (void)m_closing_client->Close();
-    std::vector<std::shared_ptr<mongo::MongoClient>> retired;
+    std::list<std::shared_ptr<mongo::MongoClient>> retired;
     {
         std::lock_guard<std::mutex> lk(m_reload_gate->mutex);
         retired.swap(m_reload_gate->retired_clients);
@@ -304,7 +291,7 @@ bbt_co_async result<void> MongoDbResource::CoReload(Options options, bbt::co::De
     }
 
     std::shared_ptr<Handles> old_handles;
-    const bool committed = bbt_co_await CoCommitReload(
+    auto committed = bbt_co_await CoCommitReload(
         [&] {
             old_handles = std::atomic_exchange(&m_handles, candidate);
         },
@@ -315,13 +302,13 @@ bbt_co_async result<void> MongoDbResource::CoReload(Options options, bbt::co::De
                 (void)old_handles->client->Close();
             }
         },
-        deadline);
+        effective_deadline);
     if (!committed) {
         if (candidate->coll)
             candidate->coll->Close();
         (void)candidate->client->Close();
         DrainRetiredClients(*m_reload_gate, effective_deadline, candidate->client, nullptr);
-        return result<void>::err(MakeError(ErrorCode::Closed, "Mongo component stopped during reload"));
+        return committed;
     }
 
     std::optional<Error> first_error;

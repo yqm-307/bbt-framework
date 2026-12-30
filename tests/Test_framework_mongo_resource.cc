@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdio>
 #include <memory>
+#include <mutex>
 #include <netinet/in.h>
 #include <stdexcept>
 #include <string>
@@ -83,9 +84,40 @@ std::uint16_t Listen(const Socket& listener) {
 std::atomic<int> g_creates{0};
 std::atomic<int> g_shutdowns{0};
 std::weak_ptr<mongo::MongoClient> g_original;
+std::mutex g_clients_mtx;
+std::vector<std::weak_ptr<mongo::MongoClient>> g_created_clients;
 std::atomic<bool> g_identity_matches{true};
 std::atomic<bool> g_driver_timeout{false};
 std::atomic<bool> g_driver_reclaimed{false};
+
+void ResetClientTracking() {
+    g_creates.store(0);
+    g_shutdowns.store(0);
+    g_original.reset();
+    g_identity_matches.store(true);
+    std::lock_guard<std::mutex> lk(g_clients_mtx);
+    g_created_clients.clear();
+}
+
+template <class Pred>
+bool WaitObservedEvent(std::mutex& mtx, std::vector<fw::ObjectStateEvent>& events,
+                       Pred pred, fw::ObjectStateEvent* out = nullptr) {
+    const auto until = Clock::now() + 2s;
+    while (Clock::now() < until) {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            for (auto it = events.rbegin(); it != events.rend(); ++it) {
+                if (pred(*it)) {
+                    if (out)
+                        *out = *it;
+                    return true;
+                }
+            }
+        }
+        bbtco_sleep(1);
+    }
+    return false;
+}
 
 struct Operation {
     std::atomic<bool> done{false};
@@ -109,6 +141,7 @@ std::shared_ptr<Operation> Submit(Fn fn) {
 }
 
 bbt_co_async int VerifySlowStop() {
+    ResetClientTracking();
     Socket listener(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
     const auto port = Listen(listener);
     auto app = fw::CoApp::Create(fw::AppOptions{}.SetAppLimits({64, 64, 64, 64}).SetLifecycleBudget(3s).SetShutdownBudget(5s),
@@ -152,9 +185,11 @@ bbt_co_async int VerifySlowStop() {
      * AC4.1: 非法配置重载失败不破坏旧快照且不派发 Reloaded 事件
      */
     {
+        std::mutex events_mtx;
         std::vector<fw::ObjectStateEvent> events;
         auto docs_h = Take(app->FindComponent<fw::MongoDbResource>("docs"), "find docs");
         auto tok = Take(bbt_co_await app->CoObserve(app->Handle(), docs_h, [&](const fw::ObjectStateEvent& ev) {
+                            std::lock_guard<std::mutex> lk(events_mtx);
                             events.push_back(ev);
                         }),
                         "observe docs");
@@ -171,7 +206,11 @@ bbt_co_async int VerifySlowStop() {
               "expired Mongo CoReload must return TimedOut");
         auto after_coll = Take(resource->DefaultCollection(), "after invalid reload");
         Check(before_coll.get() == after_coll.get(), "failed Mongo CoReload must keep live handles");
-        Check(events.empty(), "failed Mongo CoReload must not emit Reloaded");
+        bbtco_sleep(5);
+        {
+            std::lock_guard<std::mutex> lk(events_mtx);
+            Check(events.empty(), "failed Mongo CoReload must not emit Reloaded");
+        }
         (void)bbt_co_await tok.CoRevoke(Clock::now() + 500ms);
     }
 
@@ -285,6 +324,10 @@ bbt_co_async int VerifySlowStop() {
 extern "C" fw::result<std::shared_ptr<mongo::MongoClient>> REAL(MONGO_CREATE)(mongo::MongoClientOptions);
 extern "C" fw::result<std::shared_ptr<mongo::MongoClient>> WRAP(MONGO_CREATE)(mongo::MongoClientOptions options) {
     auto client = REAL(MONGO_CREATE)(std::move(options));
+    if (client) {
+        std::lock_guard<std::mutex> lk(g_clients_mtx);
+        g_created_clients.push_back(client.value());
+    }
     if (g_creates.fetch_add(1) == 0 && client)
         g_original = client.value();
     return client;
@@ -306,10 +349,7 @@ extern "C" fw::result<void> WRAP(MONGO_SHUTDOWN)(mongo::MongoClient* self, bbt::
 }
 
 bbt_co_async int VerifyFailedStartBlocksRetryUntilReclaimed() {
-    g_creates.store(0);
-    g_shutdowns.store(0);
-    g_original.reset();
-    g_identity_matches.store(true);
+    ResetClientTracking();
 
     auto app = fw::CoApp::Create(fw::AppOptions{}.SetAppLimits({64, 64, 64, 64}).SetLifecycleBudget(3s).SetShutdownBudget(5s),
                                  "mongo-failed-start-retry");
@@ -351,10 +391,7 @@ bbt_co_async int VerifyFailedStartBlocksRetryUntilReclaimed() {
 }
 
 bbt_co_async int VerifyReloadSwapsAndReclaimsRetired() {
-    g_creates.store(0);
-    g_shutdowns.store(0);
-    g_original.reset();
-    g_identity_matches.store(true);
+    ResetClientTracking();
 
     Socket listener(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
     const auto port = Listen(listener);
@@ -373,13 +410,17 @@ bbt_co_async int VerifyReloadSwapsAndReclaimsRetired() {
                   "docs", fw::MongoDbResource::Options{}.SetConfig(config).SetDatabase("qa").SetCollection("v1")),
               "install Mongo for reload");
     const auto docs_h = Take(app->FindComponent<fw::MongoDbResource>("docs"), "find docs");
+    std::mutex events_mtx;
     std::vector<fw::ObjectStateEvent> events;
     auto tok = Take(bbt_co_await app->CoObserve(app->Handle(), docs_h, [&](const fw::ObjectStateEvent& ev) {
+                        std::lock_guard<std::mutex> lk(events_mtx);
                         events.push_back(ev);
                     }),
                     "observe docs reload");
     RequireOk(bbt_co_await app->CoStart(), "start reload app");
-    const auto running_rev = events.back().revision;
+    fw::ObjectStateEvent running_ev{};
+    Check(WaitObservedEvent(events_mtx, events, [](const fw::ObjectStateEvent& ev) { return ev.state == fw::ObjectState::Running; }, &running_ev), "expected Running event before reload");
+    const auto running_rev = running_ev.revision;
     auto resource = Take(app->GetComponent<fw::MongoDbResource>("docs"), "get docs");
     auto coll1 = Take(resource->DefaultCollection(), "coll1");
     RequireOk(bbt_co_await resource->CoReload(
@@ -389,9 +430,9 @@ bbt_co_async int VerifyReloadSwapsAndReclaimsRetired() {
     auto coll2 = Take(resource->DefaultCollection(), "coll2");
     Check(coll1.get() != coll2.get(), "Mongo CoReload must swap collection snapshot");
     coll1.reset();
-    Check(!events.empty() && events.back().kind == fw::ObjectEventKind::Reloaded &&
-              events.back().state == fw::ObjectState::Running && events.back().revision > running_rev,
-          "Mongo CoReload must emit Reloaded with monotonic revision");
+    fw::ObjectStateEvent reloaded_ev{};
+    Check(WaitObservedEvent(events_mtx, events, [running_rev](const fw::ObjectStateEvent& ev) { return ev.kind == fw::ObjectEventKind::Reloaded && ev.state == fw::ObjectState::Running &&
+                                                                                                       ev.revision > running_rev; }, &reloaded_ev), "Mongo CoReload must emit Reloaded with monotonic revision");
     Check(g_creates.load() == 2 && g_original.expired(), "old Mongo client must be reclaimed after reload");
 
     /* AC4.2 / retired_clients 恢复路径：旧集合挂起握手后短期限 CoReload 返回 TimedOut 且新快照生效；关对端后 CoStop 回收。 */
@@ -418,6 +459,12 @@ bbt_co_async int VerifyReloadSwapsAndReclaimsRetired() {
           "short-deadline Mongo CoReload must return TimedOut when old client is busy");
     auto coll3 = Take(resource->DefaultCollection(), "coll3");
     Check(coll3.get() != coll2.get(), "timed-out Mongo CoReload must still publish new snapshot");
+    Check(g_creates.load() == 3, "expected 3 Mongo clients created across reload test");
+    {
+        std::lock_guard<std::mutex> lk(g_clients_mtx);
+        Check(g_created_clients.size() == 3, "expected 3 tracked Mongo clients");
+        Check(!g_created_clients[1].expired(), "gen-2 client must stay retained in retired_clients");
+    }
     Check(!resource->IsReclaimed(), "Mongo with retired client must not report reclaimed");
     const auto wait_settled = Clock::now() + 200ms;
     while (!in_flight->done && Clock::now() < wait_settled)
@@ -431,6 +478,11 @@ bbt_co_async int VerifyReloadSwapsAndReclaimsRetired() {
     (void)bbt_co_await tok.CoRevoke(Clock::now() + 500ms);
     RequireOk(bbt_co_await app->CoStop(fw::LifecycleOptions{}.SetDeadline(Clock::now() + 5s)), "stop reload app");
     Check(app->State() == fw::AppState::Stopped && resource->IsReclaimed(), "reload app must stop and reclaim");
+    {
+        std::lock_guard<std::mutex> lk(g_clients_mtx);
+        Check(g_created_clients[0].expired() && g_created_clients[1].expired() && g_created_clients[2].expired(),
+              "all Mongo clients including gen-2 retired client must be reclaimed after CoStop");
+    }
     RequireClosed(resource->DefaultCollection(), "stopped Mongo DefaultCollection must return Closed");
     RequireClosed(resource->CoReload(
                       fw::MongoDbResource::Options{}.SetConfig(config).SetDatabase("qa").SetCollection("v4"),

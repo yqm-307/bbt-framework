@@ -138,7 +138,7 @@ bbt_co_async result<void> RedisNetResource::CoReload(Options options, ReloadOpti
     }
 
     std::shared_ptr<bbt::infra::redis::CoRedisCli> old_client;
-    const bool committed = bbt_co_await CoCommitReload(
+    auto committed = bbt_co_await CoCommitReload(
         [&] {
             old_client = std::atomic_exchange(&m_client, candidate);
         },
@@ -146,10 +146,10 @@ bbt_co_async result<void> RedisNetResource::CoReload(Options options, ReloadOpti
             if (old_client)
                 (void)old_client->Close();
         },
-        reload.Deadline());
+        effective_deadline);
     if (!committed) {
         (void)candidate->Close();
-        return result<void>::err(MakeError(ErrorCode::Closed, "Redis component stopped during reload"));
+        return committed;
     }
     return result<void>::ok();
 }

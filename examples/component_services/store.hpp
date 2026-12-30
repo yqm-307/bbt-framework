@@ -6,7 +6,7 @@
  * 启动前静态绑定决定两个服务共享或各自使用哪个 "pricing" 实例，运行中通过
  * PriceBook::CoReload 原地更新单价并经 CoObserve 派发 Reloaded 通知。
  *
- * 本头只演示公开受管面：CoComponent/CoService、启动前绑定、无锁
+ * 本头只演示公开受管面：CoComponent/CoService、启动前绑定、不获取 Registry 全局锁的
  * GetComponent<C>(role)、生命周期 hook 与 NotifyReloaded。同一份头被主例程
  * 与独立 node 进程各自装配——进程内共享的是组件实例，跨进程只共享代码，不共享对象。
  */
@@ -123,8 +123,9 @@ public:
     void AddCatalogItem(const std::string& sku, int price_cents) {
         LockedVoid([&] { m_catalog[sku] = price_cents; });
     }
+
     /**
-     * @brief 追加购物车行（同 sku 数量累加）；由 CartService 在绑定变化时调用。
+     * @brief 追加购物车行（同 sku 数量累加）；由 CartService 在启动时调用。
      */
     void AddCartLine(const std::string& sku, int qty, int unit_price_cents) {
         LockedVoid([&] {
@@ -155,15 +156,18 @@ public:
                 ErrorCode::InvalidArgument,
                 "PriceBook::CoReload: invalid unit price"));
         int reload_version = 0;
-        LockedVoid([&] {
-            m_unit_price = new_unit_price_cents;
-            reload_version = ++m_reload_version;
-        });
-        Emit("event=price_reload instance_seq=" + std::to_string(m_instance_seq) +
-             " unit_price=" + std::to_string(new_unit_price_cents) +
-             " reload_version=" + std::to_string(reload_version));
-        bbt_co_await NotifyReloaded();
-        return result<void>::ok();
+        return bbt_co_await CoCommitReload(
+            [&] {
+                LockedVoid([&] {
+                    m_unit_price = new_unit_price_cents;
+                    reload_version = ++m_reload_version;
+                });
+            },
+            [&] {
+                Emit("event=price_reload instance_seq=" + std::to_string(m_instance_seq) +
+                     " unit_price=" + std::to_string(new_unit_price_cents) +
+                     " reload_version=" + std::to_string(reload_version));
+            });
     }
 
     /**
@@ -280,7 +284,7 @@ protected:
     bbt_co_async result<void> OnStart() override {
         Emit("event=service_hook service=catalog phase=start");
 
-        /* 启动期拓扑已冻结，GetComponent 直接从本服务只读绑定表无锁返回 PriceBook*。 */
+        /* 启动期拓扑已冻结，GetComponent 直接从本服务只读绑定表不获取 Registry 全局锁返回 PriceBook*。 */
         auto book_r = GetComponent<PriceBook>(kPricingSlot);
         if (!book_r)
             return result<void>::err(std::move(book_r.error()));

@@ -879,7 +879,7 @@ static_assert(EchoService::kAllowsComponent<CounterComponent>);
 namespace {
 
 struct Ac13Trace {
-    std::mutex mtx;
+    mutable std::mutex mtx;
     std::vector<std::string> events;
     std::atomic<bool> task_entered{false};
     std::atomic<bool> task_seen_valid{true};
@@ -888,11 +888,15 @@ struct Ac13Trace {
         std::lock_guard<std::mutex> lk(mtx);
         events.push_back(e);
     }
-    std::size_t IndexOf(const std::string& e) {
+    std::size_t IndexOf(const std::string& e) const {
         std::lock_guard<std::mutex> lk(mtx);
         for (std::size_t i = 0; i < events.size(); ++i)
             if (events[i] == e)
                 return i;
+        return events.size();
+    }
+    std::size_t Size() const {
+        std::lock_guard<std::mutex> lk(mtx);
         return events.size();
     }
 };
@@ -994,6 +998,7 @@ CO_TEST_CASE(stop_and_uninstall_preserve_component_pointer_until_drain) {
         }
         BOOST_CHECK(trace->task_seen_valid.load());
         BOOST_CHECK_EQUAL(trace->component_tag.load(), 42);
+        const auto total = trace->Size();
         const auto t_exit = trace->IndexOf("task_exit");
         const auto s_stop = trace->IndexOf("svc_stop");
         const auto c_stop = trace->IndexOf("comp_stop");
@@ -1001,6 +1006,7 @@ CO_TEST_CASE(stop_and_uninstall_preserve_component_pointer_until_drain) {
         BOOST_CHECK_LT(t_exit, s_stop);
         BOOST_CHECK_LT(s_stop, c_stop);
         BOOST_CHECK_LT(c_stop, c_destroy);
+        BOOST_CHECK_LT(c_destroy, total);
     }
 }
 
@@ -1222,8 +1228,27 @@ CO_TEST_CASE(notify_reloaded_emits_event_only_when_running) {
     auto comp = app->GetComponent<ReloadableProbeComponent>(h.value());
     BOOST_REQUIRE(comp);
 
+    std::mutex events_mtx;
     std::vector<fw::ObjectStateEvent> events;
+    auto wait_event = [&](auto pred, fw::ObjectStateEvent* out = nullptr) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < until) {
+            {
+                std::lock_guard<std::mutex> lk(events_mtx);
+                for (auto it = events.rbegin(); it != events.rend(); ++it) {
+                    if (pred(*it)) {
+                        if (out)
+                            *out = *it;
+                        return true;
+                    }
+                }
+            }
+            bbtco_sleep(1);
+        }
+        return false;
+    };
     auto token = bbt_co_await app->CoObserve(app->Handle(), h.value(), [&](const fw::ObjectStateEvent& ev) {
+        std::lock_guard<std::mutex> lk(events_mtx);
         events.push_back(ev);
     });
     BOOST_REQUIRE(token);
@@ -1232,16 +1257,26 @@ CO_TEST_CASE(notify_reloaded_emits_event_only_when_running) {
      * Installed 态不派发 Reloaded
      */
     bbt_co_await comp.value()->TriggerReload();
-    BOOST_CHECK(events.empty());
+    bbtco_sleep(5);
+    {
+        std::lock_guard<std::mutex> lk(events_mtx);
+        BOOST_CHECK(events.empty());
+    }
 
     BOOST_REQUIRE(bbt_co_await app->CoStart());
-    const auto running_rev = events.back().revision;
+    fw::ObjectStateEvent running_ev{};
+    BOOST_REQUIRE(wait_event([](const fw::ObjectStateEvent& ev) { return ev.state == fw::ObjectState::Running; }, &running_ev));
+    const auto running_rev = running_ev.revision;
     bbt_co_await comp.value()->TriggerReload();
-    BOOST_REQUIRE(!events.empty());
-    const auto& ev = events.back();
+    fw::ObjectStateEvent ev{};
+    BOOST_REQUIRE(wait_event([running_rev](const fw::ObjectStateEvent& item) {
+        return item.kind == fw::ObjectEventKind::Reloaded && item.revision > running_rev;
+    },
+                             &ev));
     BOOST_CHECK(ev.kind == fw::ObjectEventKind::Reloaded);
     BOOST_CHECK(ev.state == fw::ObjectState::Running);
     BOOST_CHECK_GT(ev.revision, running_rev);
+    (void)bbt_co_await token.value().CoRevoke(std::chrono::steady_clock::now() + std::chrono::seconds(1));
     BOOST_REQUIRE(bbt_co_await app->CoStop());
 }
 

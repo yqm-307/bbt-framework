@@ -49,9 +49,9 @@ protected:
     bbt_co_domain_only ~CoComponent() noexcept override = default;
 
     /**
-     * @brief 无锁取本组件冻结绑定表中的依赖组件指针。
+     * @brief 不获取 Registry 全局锁读取冻结绑定快照中的依赖组件指针。
      *
-     * 成功命中路径不加 Registry 全局锁、不做堆分配；返回的非拥有指针仅在本组件
+     * 成功命中路径不获取 Registry 全局锁、不做堆分配；返回的非拥有指针仅在本组件
      * 处于受保护的生命周期 hook、RPC 或受管任务执行期间有效。控制面应使用
      * CoApp::GetComponent<C>。
      *
@@ -69,14 +69,14 @@ protected:
     bool IsAcceptingReload() const noexcept;
 
     /**
-     * @brief 在 Registry 锁内原子校验生命周期门禁、提交快照切换，锁外执行收尾并派发 Reloaded 事件。
+     * @brief 在 Registry 锁内原子校验生命周期门禁与截止期限、提交快照切换，锁外执行收尾并派发 Reloaded 事件。
      *
      * @param commit_swap 锁内执行原子快照替换（不得阻塞或再次获取 Registry 锁）。
      * @param after_swap_unlocked 锁外执行的轻量收尾（例如逻辑 Close 旧客户端），早于 Reloaded 派发。
-     * @param deadline 本轮重载事件快速派发等待期限。
-     * @return 校验通过并完成提交返回 true；对象未运行或已封门返回 false（commit_swap 未调用）。
+     * @param deadline 本轮提交与事件快速派发等待期限。
+     * @return 成功返回 ok；未运行或已封门返回 Closed；锁内复查已超期返回 TimedOut（commit_swap 未调用）。
      */
-    bbt_co_async bool CoCommitReload(
+    bbt_co_async result<void> CoCommitReload(
         std::function<void()> commit_swap,
         std::function<void()> after_swap_unlocked = {},
         bbt::co::Deadline deadline = bbt::co::Deadline::max());

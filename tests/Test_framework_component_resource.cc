@@ -231,6 +231,23 @@ static void redis_reload_semantics_and_exclusion_body(const framework_test::Test
 
     std::mutex events_mtx;
     std::vector<fw::ObjectStateEvent> events;
+    auto wait_event = [&](auto pred, fw::ObjectStateEvent* out = nullptr) {
+        const auto until = Clock::now() + 2s;
+        while (Clock::now() < until) {
+            {
+                std::lock_guard<std::mutex> lk(events_mtx);
+                for (auto it = events.rbegin(); it != events.rend(); ++it) {
+                    if (pred(*it)) {
+                        if (out)
+                            *out = *it;
+                        return true;
+                    }
+                }
+            }
+            bbtco_sleep(1);
+        }
+        return false;
+    };
     auto last_event = [&]() -> fw::ObjectStateEvent {
         std::lock_guard<std::mutex> lk(events_mtx);
         BOOST_REQUIRE(!events.empty());
@@ -243,7 +260,9 @@ static void redis_reload_semantics_and_exclusion_body(const framework_test::Test
     BOOST_REQUIRE(token);
 
     BOOST_REQUIRE(bbt_co_await app->CoStart());
-    const auto running_rev = last_event().revision;
+    fw::ObjectStateEvent running_ev{};
+    BOOST_REQUIRE(wait_event([](const fw::ObjectStateEvent& ev) { return ev.state == fw::ObjectState::Running; }, &running_ev));
+    const auto running_rev = running_ev.revision;
     auto owner = app->GetComponent<fw::RedisNetResource>("cache");
     BOOST_REQUIRE(owner);
     auto snap1 = owner.value()->Client();
@@ -297,7 +316,11 @@ static void redis_reload_semantics_and_exclusion_body(const framework_test::Test
         BOOST_REQUIRE(snap2 && snap2.value());
         BOOST_CHECK(snap2.value().get() != snap1.value().get());
         BOOST_CHECK(snap1.value()->Stats().closed);
-        const auto ev = last_event();
+        fw::ObjectStateEvent ev{};
+        BOOST_REQUIRE(wait_event([running_rev](const fw::ObjectStateEvent& item) {
+            return item.kind == fw::ObjectEventKind::Reloaded && item.revision > running_rev;
+        },
+                                 &ev));
         BOOST_CHECK(ev.kind == fw::ObjectEventKind::Reloaded);
         BOOST_CHECK(ev.state == fw::ObjectState::Running);
         BOOST_CHECK_GT(ev.revision, running_rev);
@@ -307,20 +330,28 @@ static void redis_reload_semantics_and_exclusion_body(const framework_test::Test
      * AC4.3: 慢重载进行中并发 CoReload 返回 Overloaded；CoStop 短期限返回 StopIncomplete，完成后可正常收口
      */
     {
-        std::atomic<bool> reload_done{false};
-        fw::result<void> reload_outcome = fw::result<void>::ok();
+        struct ConcurrentState {
+            std::atomic<bool> done{false};
+            fw::result<void> outcome = fw::result<void>::ok();
+        };
+        auto state = std::make_shared<ConcurrentState>();
         bbt::infra::redis::RedisHandshake resp3_hs;
         resp3_hs.protocol = bbt::infra::redis::RedisProtocol::Resp3;
         bool submitted = false;
-        g_scheduler->RegistCoroutineTask([&, res = owner.value()] {
-            reload_outcome = bbt_co_await res->CoReload(
+        g_scheduler->RegistCoroutineTask([state, res = owner.value(), slow_addr, resp3_hs] {
+            state->outcome = bbt_co_await res->CoReload(
                 fw::RedisNetResource::Options{}.SetAddress(slow_addr).SetHandshake(resp3_hs),
-                fw::RedisNetResource::ReloadOptions{}.SetVerifyConnect(true).SetDeadline(Clock::now() + 300ms));
-            reload_done.store(true, std::memory_order_release);
+                fw::RedisNetResource::ReloadOptions{}.SetVerifyConnect(true).SetDeadline(Clock::now() + 400ms));
+            state->done.store(true, std::memory_order_release);
         },
                                          submitted);
         BOOST_REQUIRE(submitted);
-        bbtco_sleep(30);
+
+        /**
+         * 用真实 TCP 握手到达作为同步屏障，确保慢重载已进入建连阶段。
+         */
+        bbtco_wait_for(slow_listener.Get(), bbtco_emev_readable, 2000);
+        Socket peer(::accept4(slow_listener.Get(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC));
         auto concurrent = bbt_co_await owner.value()->CoReload(
             fw::RedisNetResource::Options{}.SetAddress(addr_a),
             fw::RedisNetResource::ReloadOptions{}.SetVerifyConnect(false));
@@ -336,13 +367,15 @@ static void redis_reload_semantics_and_exclusion_body(const framework_test::Test
         auto closed_cli = owner.value()->Client();
         BOOST_CHECK(!closed_cli && closed_cli.error().code == ErrorCode::Closed);
 
+        peer.Close();
         const auto until = Clock::now() + 2s;
-        while (!reload_done.load(std::memory_order_acquire) && Clock::now() < until)
+        while (!state->done.load(std::memory_order_acquire) && Clock::now() < until)
             bbtco_sleep(5);
-        BOOST_REQUIRE(reload_done.load(std::memory_order_acquire));
-        BOOST_CHECK(!reload_outcome);
+        BOOST_REQUIRE(state->done.load(std::memory_order_acquire));
+        BOOST_CHECK(!state->outcome);
     }
 
+    (void)bbt_co_await token.value().CoRevoke(Clock::now() + 1s);
     BOOST_REQUIRE(bbt_co_await app->CoStop(fw::LifecycleOptions{}.SetDeadline(Clock::now() + 2s)));
     BOOST_CHECK(app->State() == fw::AppState::Stopped);
 }

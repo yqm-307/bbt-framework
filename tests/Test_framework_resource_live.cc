@@ -2,7 +2,7 @@
  * 资源生命周期 live 验收：真实 Redis/MongoDB 后端经
  * CoInstallComponent<R>(name, Options) 装配进 CoApp（受管组件），
  * service handler 在受管请求上下文（协程 + InboundDispatcher 注入的
- * RequestScope）内经 GetComponent<R>(name)->Borrow() 消费真实命令
+ * RequestScope）内经 GetComponent<R>(name) 消费真实命令
  * 往返；RequestShutdown 后 CoStop 对资源同步收口到 Closed 终态。
  *
  * 环境变量驱动（与 infra live 同一约定）：
@@ -21,15 +21,14 @@
  * RequestShutdown 唤醒等待。
  *
  * 「资源同步 Close 到终态」的断言映射（新模型如实落地，非削弱）：
- * 受管组件被借出期间 CoStop 如实落 StopIncomplete——borrow 排空是
+ * 存在在途 handler 期间 CoStop 如实落 StopIncomplete——执行租约排空是
  * 收口前提，owner 与资源版本保留（IsClosed 仍为 false、真实命令仍
- * 可完成），该窗口本身是「不提前收口」的正面证据；借用归还后再次
+ * 可完成），该窗口本身是「不提前收口」的正面证据；handler 排空后再次
  * CoStop 推进至 Stopped，组件销毁意味着其同步 OnStop 已落定
  * （Redis 只封口自己的 client；Mongo 按本轮停止期限等待物理回收）。IsClosed/IsReclaimed 只读
  * 观测口在对象销毁后不可读——旧「shutdown 后 IsClosed」断言映射为
- * 「owner 保留窗口 IsClosed==false + 真实命令仍通 + 销毁完成
- * （FindComponent→NotFound）+ Mongo 兄弟句柄在 owner Close 后命令
- * 如实失败（只接受 Closed）」。
+ * 「控制面强引用观测窗口 + 销毁完成（FindComponent→NotFound）+
+ * Mongo 兄弟句柄在 owner Close 后命令如实失败（只接受 Closed）」。
  */
 #define BOOST_TEST_MAIN
 #include <boost/test/included/unit_test.hpp>
@@ -334,8 +333,9 @@ fw::result<std::tuple<std::int32_t, std::string>> DecodeStrReply(
 }
 
 #ifdef BBT_LIVE_HAS_REDIS
+
 /**
- * 资源消费服务：handler 在受管上下文内经声明式绑定 + Borrow 拿到
+ * 资源消费服务：handler 在受管上下文内经声明式绑定 + GetComponent 拿到
  * RedisNetResource 做 Set/Get/Ping；结果打包 (status, value) 回复。
  */
 class RedisSvc final : public fw::CoService<fw::RedisNetResource> {
@@ -442,8 +442,9 @@ private:
 #endif
 
 #ifdef BBT_LIVE_HAS_MONGO
+
 /**
- * 资源消费服务：handler 在受管上下文内经声明式绑定 + Borrow 拿到
+ * 资源消费服务：handler 在受管上下文内经声明式绑定 + GetComponent 拿到
  * MongoDbResource 做 InsertOne/FindOne；结果打包 (status, value) 回复。
  */
 class DocSvc final : public fw::CoService<fw::MongoDbResource> {
@@ -707,7 +708,7 @@ inline bool RunRedisCleanup(inf::redis::CoRedisCli& cli,
  * L-R1：redis 组件装配 → 测试侧借用服务 Connect（新入口显式 Connect 在
  * 协程上下文）→ service handler 内经组件借用做真实 Set/Get/Ping 往返 →
  * RequestShutdown 后 CoStop 收口；borrow 持有期间 CoStop 如实落
- * StopIncomplete（owner/资源版本保留、IsClosed 仍为 false、真实命令
+ * StopIncomplete（等待在途 handler 排空，IsClosed 仍为 false、真实命令
  * 仍通）→ 归还借用再次 CoStop 推进至 Stopped、组件销毁。
  * 入站经 DispatchInboundForTest（InboundDispatcher+RequestScope 真实
  * 链路），不绕过 Dispatcher 直接调 handler。
@@ -873,7 +874,7 @@ inline bool RunMongoCleanup(
 /**
  * L-M1：mongo owner/句柄组件装配 → handler 内经组件借用做真实
  * InsertOne/FindOne → 多文档面（InsertMany/Find/UpdateMany/DeleteMany/
- * CountDocuments）真实往返 → 借用持有时 CoStop 如实落 StopIncomplete
+ * CountDocuments）真实往返 → 存在在途请求时 CoStop 如实落 StopIncomplete
  * （owner/资源版本保留）→ 归还后再次 CoStop 至 Stopped；同 owner
  * 兄弟句柄在组件销毁（owner 限时等待回收）后命令如实失败（只接受
  * Closed，不放宽为任意错误）。

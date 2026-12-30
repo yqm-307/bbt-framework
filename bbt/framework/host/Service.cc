@@ -60,16 +60,16 @@ bool CoComponent::IsAcceptingReload() const noexcept {
     return false;
 }
 
-bbt_co_async bool CoComponent::CoCommitReload(
+bbt_co_async result<void> CoComponent::CoCommitReload(
     std::function<void()> commit_swap,
     std::function<void()> after_swap_unlocked,
     bbt::co::Deadline deadline) {
     if (!bbt::co::IsInCoroutineContext())
-        return false;
+        return result<void>::err(MakeError(ErrorCode::InvalidContext, "CoCommitReload requires coroutine context"));
     if (auto reg = detail::Registry::FromObjectHandle(_ObjectHandle()))
         return bbt_co_await reg->CoCommitReload(
             _ObjectHandle(), std::move(commit_swap), std::move(after_swap_unlocked), deadline);
-    return false;
+    return result<void>::err(MakeError(ErrorCode::Closed, "CoCommitReload: registry closed"));
 }
 
 bbt_co_async void CoComponent::NotifyReloaded(bbt::co::Deadline deadline) {

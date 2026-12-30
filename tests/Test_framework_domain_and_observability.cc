@@ -72,6 +72,7 @@ public:
     };
 
     Cache(fw::detail::ConstructKey key, Options options) : CoComponent(key), m_options(std::move(options)) {}
+    auto LookupExtra() const { return GetComponent<Cache>("extra"); }
 
     bbt_co_async fw::CoRpcResp Read(const fw::CoRpcReq& request) {
         if (Value(request.Parse<std::string>()) == "synthetic-request-body-stage6") {
@@ -95,6 +96,7 @@ public:
     static constexpr std::string_view kServiceName = "stage6-service";
     explicit Service(fw::detail::ConstructKey key) : CoService(key) {}
     auto CacheHandle() const { return Value(GetComponent<Cache>("cache")); }
+    auto LookupCache() const { return GetComponent<Cache>("cache"); }
     auto Caller() const { return CreateServiceCaller(); }
     using CoService::SpawnTask;
 
@@ -215,10 +217,14 @@ bbt_co_async void VerifyDomain() {
     Signal native_done;
     std::promise<void> allow_shutdown;
     auto shutdown_allowed = allow_shutdown.get_future();
+    auto* svc_ptr = &Instance<Service>(*f.app, f.service);
+    auto* cache_ptr = &Instance<Cache>(*f.app, f.old);
     std::thread native([&] {
         CHECK(!co::IsInCoroutineContext());
         CheckError(f.app->GetComponent<Cache>("old"), Code::InvalidContext);
         CheckError(f.app->GetComponent<Cache>(f.old), Code::InvalidContext);
+        CheckError(svc_ptr->LookupCache(), Code::InvalidContext);
+        CheckError(cache_ptr->LookupExtra(), Code::InvalidContext);
         CheckError(session->prepare(), Code::InvalidContext);
         CheckError(session->BindForSend(first, rejected), Code::InvalidContext);
         CheckError(f.app->PublishComponentMethod<&Cache::Read>(f.service, "cache", "illegal"), Code::InvalidContext);
@@ -429,6 +435,8 @@ bbt_co_async void VerifyBlockers() {
         CHECK(event.error && event.error->code == Code::TimedOut && event.error->message.empty());
         ++incomplete_events;
     }));
+    CheckError(bbt_co_await f.app->CoPauseObject(f.old, Deadline()), Code::Overloaded);
+    CheckError(bbt_co_await f.app->CoStopObject(f.old, Deadline()), Code::Overloaded);
     CheckError(bbt_co_await f.app->CoStopObject(f.service, Deadline(35ms)), Code::TimedOut);
     CHECK(incomplete_events == 1);
     const auto snapshot = f.app->InspectApp();

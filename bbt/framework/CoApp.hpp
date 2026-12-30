@@ -643,14 +643,16 @@ private:
     bbt_co_async void _StopAll(bbt::co::Deadline deadline);
     bbt_co_async result<void> _DestroyService(const ObjectId& id,
                                               bbt::co::Deadline deadline,
-                                              bool uninstall = false, bool retain = false);
+                                              bool uninstall = false, bool retain = false,
+                                              bool record_pending_on_busy = false);
     bbt_co_async result<void> _FinishService(const ObjectId& id, bbt::co::Deadline deadline,
                                              const char* operation, ObjectState incomplete_state);
     class ComponentClosePass;
 
     bbt_co_async result<void> _DestroyComponent(const ObjectId& id,
                                                 bbt::co::Deadline deadline, bool uninstall = false, bool retain = false,
-                                                const ObjectId* cascade_owner_id = nullptr);
+                                                const ObjectId* cascade_owner_id = nullptr,
+                                                bool record_pending_on_busy = false);
     bbt_co_async result<void> _DrainObject(const ObjectId& id, bbt::co::Deadline deadline,
                                            const char* operation, ObjectState incomplete);
     bbt_co_async void _FinishStop(const ObjectId& id, bbt::co::Deadline deadline);

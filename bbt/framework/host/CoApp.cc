@@ -1309,14 +1309,15 @@ public:
     bbt_co_async std::optional<Error> Run(CoApp& app, const std::vector<ObjectId>& order,
                                           bbt::co::Deadline deadline, bool retain = false,
                                           const std::vector<const ObjectId*>* ready = nullptr,
-                                          const ObjectId* cascade_owner_id = nullptr) {
+                                          const ObjectId* cascade_owner_id = nullptr,
+                                          bool record_pending_on_busy = false) {
         std::optional<Error> first_error;
         for (const auto& id : order) {
             if (m_kept.count(id))
                 continue;
             auto r = ready && !ServiceOwnerReady(*app.m_registry, id, *ready)
                          ? result<void>::err(MakeError(ErrorCode::Overloaded, "component cleanup: service owner not settled"))
-                         : bbt_co_await app._DestroyComponent(id, deadline, false, retain, cascade_owner_id);
+                         : bbt_co_await app._DestroyComponent(id, deadline, false, retain, cascade_owner_id, record_pending_on_busy);
             if (!r) {
                 KeepDependencies(id);
                 if (!first_error)
@@ -1459,17 +1460,17 @@ bbt_co_async void CoApp::_StopAll(bbt::co::Deadline deadline) {
                 ReleaseInterruptedClose(*m_registry, *id, ObjectState::StopIncomplete);
     });
     for (const auto& id : svcs) {
-        if (bbt_co_await _DestroyService(id, deadline))
+        if (bbt_co_await _DestroyService(id, deadline, false, false, true))
             services_to_finish.push_back(&id);
     }
     ComponentClosePass pass(deps);
-    (void)bbt_co_await pass.Run(*this, scoped, deadline, false, &services_to_finish);
+    (void)bbt_co_await pass.Run(*this, scoped, deadline, false, &services_to_finish, nullptr, true);
     for (auto*& id : services_to_finish) {
         (void)bbt_co_await _FinishService(*id, deadline, "stop", ObjectState::StopIncomplete);
         id = nullptr;
     }
     release.set_active(false);
-    (void)bbt_co_await pass.Run(*this, app_scope, deadline);
+    (void)bbt_co_await pass.Run(*this, app_scope, deadline, false, nullptr, nullptr, true);
 }
 
 /**
@@ -1585,7 +1586,8 @@ bbt_co_async void CoApp::_FinishStop(const ObjectId& id, bbt::co::Deadline deadl
 
 bbt_co_async result<void> CoApp::_DestroyService(const ObjectId& id,
                                                  bbt::co::Deadline deadline,
-                                                 bool uninstall, bool retain) {
+                                                 bool uninstall, bool retain,
+                                                 bool record_pending_on_busy) {
     const char* operation = uninstall ? "uninstall" : "stop";
     const auto incomplete = uninstall ? ObjectState::UninstallIncomplete : ObjectState::StopIncomplete;
     bool acquired = false;
@@ -1599,7 +1601,7 @@ bbt_co_async result<void> CoApp::_DestroyService(const ObjectId& id,
         std::unique_lock<std::mutex> lk(m_registry->Mutex());
         auto r = m_registry->BeginDestroyLocked(id, retain);
         if (!r) {
-            if (!uninstall) {
+            if (!uninstall && record_pending_on_busy) {
                 if (auto* e = m_registry->FindEntryLocked(id); e && e->op_in_progress && e->destroy_phase.empty())
                     e->destroy_phase = operation;
             }
@@ -1665,7 +1667,8 @@ bbt_co_async result<void> CoApp::_FinishService(const ObjectId& id, bbt::co::Dea
 
 bbt_co_async result<void> CoApp::_DestroyComponent(const ObjectId& id,
                                                    bbt::co::Deadline deadline, bool uninstall, bool retain,
-                                                   const ObjectId* cascade_owner_id) {
+                                                   const ObjectId* cascade_owner_id,
+                                                   bool record_pending_on_busy) {
     const char* operation = uninstall ? "uninstall" : "stop";
     const auto incomplete = uninstall ? ObjectState::UninstallIncomplete : ObjectState::StopIncomplete;
     bool acquired = false;
@@ -1682,7 +1685,7 @@ bbt_co_async result<void> CoApp::_DestroyComponent(const ObjectId& id,
             return result<void>::ok();
         auto r = m_registry->BeginDestroyLocked(id, retain, cascade_owner_id);
         if (!r) {
-            if (!uninstall && e && e->op_in_progress && e->destroy_phase.empty())
+            if (!uninstall && record_pending_on_busy && e && e->op_in_progress && e->destroy_phase.empty())
                 e->destroy_phase = operation;
             return result<void>::err(std::move(r.error()));
         }

@@ -462,27 +462,32 @@ ObserverEvents Registry::RecordReloadedLocked(RegistryEntry& e) {
 
 bool Registry::IsAcceptingReload(const ObjectHandle& handle) const noexcept {
     std::lock_guard<std::mutex> lk(m_mtx);
-    const auto* e = FindEntryLocked(handle.Id());
-    return e && e->generation == handle.Generation() &&
-           e->state == ObjectState::Running && !e->gate_closed;
+    const auto it = m_index.find(handle.Id());
+    if (it == m_index.end())
+        return false;
+    const auto& e = m_entries[it->second];
+    return e.generation == handle.Generation() &&
+           e.state == ObjectState::Running && !e.gate_closed;
 }
 
-bbt_co_async bool Registry::CoCommitReload(
+bbt_co_async result<void> Registry::CoCommitReload(
     const ObjectHandle& handle,
     std::function<void()> commit_swap,
     std::function<void()> after_swap_unlocked,
     bbt::co::Deadline deadline) {
     if (!bbt::co::IsInCoroutineContext())
-        return false;
+        return result<void>::err(MakeError(ErrorCode::InvalidContext, "CoCommitReload requires coroutine context"));
     ObserverEvents events;
     {
         std::lock_guard<std::mutex> lk(m_mtx);
         auto resolved = ResolveHandleLocked(handle);
         if (!resolved)
-            return false;
+            return result<void>::err(MakeError(ErrorCode::Closed, "CoCommitReload: component handle is no longer valid"));
         auto* e = resolved.value();
         if (e->state != ObjectState::Running || e->gate_closed)
-            return false;
+            return result<void>::err(MakeError(ErrorCode::Closed, "CoCommitReload: component is not running or gate closed"));
+        if (deadline != bbt::co::Deadline::max() && std::chrono::steady_clock::now() >= deadline)
+            return result<void>::err(MakeError(ErrorCode::TimedOut, "CoCommitReload: deadline expired before commit"));
         if (commit_swap)
             commit_swap();
         events = RecordReloadedLocked(*e);
@@ -495,7 +500,7 @@ bbt_co_async bool Registry::CoCommitReload(
                                     : std::optional<bbt::co::Deadline>{deadline};
         bbt_co_await CoDispatchEvents(std::move(events), wait_limit);
     }
-    return true;
+    return result<void>::ok();
 }
 
 bbt_co_async void Registry::CoNotifyReloaded(const ObjectHandle& handle, bbt::co::Deadline deadline) {
@@ -1043,11 +1048,12 @@ bbt_co_domain_only bool Registry::UnbindLocked(RegistryEntry& target,
     });
     if (it == bindings.end())
         return false;
-#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-    EndBindingRelation(*it);
-#endif
-    bindings.erase(it);
-    if (auto* base = EntryObjectBase(subject)) {
+
+    /* 先完整构造新的不可变快照，全部可能抛出的操作成功后再结束诊断关系、删边并原子发布。 */
+    ObjectBase* base = EntryObjectBase(subject);
+    std::shared_ptr<const detail::BoundComponentTable> next_table;
+    bool replace_table = false;
+    if (base) {
         auto prev = std::atomic_load(&base->m_bound_components);
         if (prev) {
             auto next = std::make_shared<detail::BoundComponentTable>();
@@ -1056,13 +1062,17 @@ bbt_co_domain_only bool Registry::UnbindLocked(RegistryEntry& target,
                 if (s.role != slot)
                     next->slots.push_back(s);
             }
-            if (next->slots.empty())
-                std::atomic_store(&base->m_bound_components, std::shared_ptr<const detail::BoundComponentTable>{});
-            else
-                std::atomic_store(&base->m_bound_components,
-                                  std::const_pointer_cast<const detail::BoundComponentTable>(std::move(next)));
+            if (!next->slots.empty())
+                next_table = std::const_pointer_cast<const detail::BoundComponentTable>(std::move(next));
+            replace_table = true;
         }
     }
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
+    EndBindingRelation(*it);
+#endif
+    bindings.erase(it);
+    if (replace_table)
+        std::atomic_store(&base->m_bound_components, std::move(next_table));
     return true;
 }
 

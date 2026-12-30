@@ -30,7 +30,7 @@
  *   观察），连接保持健康。
  * C3 关闭中在途请求：真实 V2 handler 停在宿主注入的闸门上 →
  *   RequestShutdown → CoStop 预算耗尽 → StopIncomplete + 排空失败记录、
- *   资源尚未收口（borrow 仍活、真实命令仍通）→ 放行后 handler 在
+ *   资源尚未收口：存在在途 handler 排空未完成）→ 放行后 handler 在
  *   StopIncomplete 期间经组件借用取 Redis/Mongo 执行真实操作成功 →
  *   同步等客户端明确结果 → 再次 CoStop 推进完整收口 → Stopped；
  *   最终对象销毁后 Service 句柄失效。客户端结果按 InfraHttpHost.hpp
@@ -248,29 +248,6 @@ CliResult RunRedisCli(const std::vector<std::string>& args) {
     res.rc = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
     return res;
 }
-
-/**
- * ── 测试侧借用服务：声明集合含两类资源但不声明 BindComponent——
- * 用例在运行期经 CoBindComponent 生成 binding（同 subject 同组件的
- * 声明式绑定被 duplicate binding 拒绝，KvSvc 的声明式绑定已占边，
- * 故测试借用必须走独立 subject）。借出的 ComponentBorrow 持有对象
- * 版本 lease：跨 CoStop 持有即「资源未收口」的正面证据（borrow 排空
- * 先于 OnStop，owner 保留落 StopIncomplete），同时保活对象本体供
- * IsClosed 观测口读取。──
- */
-class CombinedPeek final : public fw::CoService<fw::RedisNetResource,
-                                                fw::MongoDbResource> {
-public:
-    static constexpr std::string_view kServiceName = "peek";
-    explicit CombinedPeek(fw::detail::ConstructKey k)
-        : fw::CoService<fw::RedisNetResource, fw::MongoDbResource>(k) {}
-
-protected:
-    ~CombinedPeek() noexcept override = default;
-
-private:
-    friend class fw::detail::Registry;
-};
 
 fw::ServiceOptions ConcurrentOpts() {
     return fw::ServiceOptions{}
@@ -856,7 +833,7 @@ BOOST_AUTO_TEST_CASE(combined_finite_deadline_propagation) {
 /**
  * C3：关闭中在途请求——真实 V2 handler 未排空 → CoStop 预算耗尽
  * （shutdown_budget 消费）→ StopIncomplete + 排空失败记录（资源尚未
- * 收口：borrow 仍活、真实命令仍通）→ 放行后 handler 在 StopIncomplete
+ * 收口：在途 handler 尚未排空）→ 放行后 handler 在 StopIncomplete
  * 期间经组件借用取 Redis/Mongo 执行真实操作成功（Service owner 仍
  * 活跃）→ 同步等客户端明确回包 → 归还借用再次 CoStop 推进收口至
  * Stopped；最终对象销毁后 Service 句柄失效。观察者由外部状态独立

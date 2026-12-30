@@ -45,7 +45,7 @@ protected:
     ~CoService() noexcept override = default;
 
     /**
-     * @brief 无锁取本服务冻结绑定表中的组件指针。
+     * @brief 不获取 Registry 全局锁读取冻结绑定快照中的组件指针。
      *
      * 编译期要求 C 已在 Components... 中声明；成功命中路径不加 Registry 全局锁、
      * 不做堆分配（错误路径会构造诊断消息）。返回的非拥有指针在受保护的生命周期
