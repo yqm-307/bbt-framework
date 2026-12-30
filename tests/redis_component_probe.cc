@@ -58,60 +58,44 @@ bbt_co_async void ExpectCommand(char expected) {
     Check(::read(STDIN_FILENO, &command, 1) == 1 && command == expected, "missing RPC confirmation");
 }
 
-bbt_co_async void Exercise(fw::CoApp& app) {
-    auto writer = Value(app.FindService(RedisConsumer<1>::kServiceName), "find Redis writer");
-    auto reader = Value(app.FindService(RedisConsumer<2>::kServiceName), "find Redis reader");
-    auto a = Value(bbt_co_await app.CoBindComponent<fw::RedisNetResource>(writer, "cache"), "bind writer");
-    auto b = Value(bbt_co_await app.CoBindComponent<fw::RedisNetResource>(reader, "cache"), "bind reader");
-    auto first = Value(a.Borrow(), "borrow writer");
-    auto second = Value(b.Borrow(), "borrow reader");
-    auto owner = a.lock();
-    Check(owner && first.TryGet() == owner.get() && second.TryGet() == owner.get(), "both borrowers must share one Redis component");
+bbt_co_async void Exercise(fw::CoApp& app, fw::ObjectHandle writer, fw::ObjectHandle reader) {
+    auto owner = Value(app.GetComponent<fw::RedisNetResource>("cache"), "get Redis owner");
+    Check(owner != nullptr, "owner must be non-null");
 
     std::printf("ready=%s\n", app.BoundEndpoint().c_str());
     std::fflush(stdout);
     bbt_co_await ExpectCommand('r');
 
     const inf::CallOptions call{Clock::now() + 3s};
-    Value(bbt_co_await first.Get().WithClient([&](auto& client) {
-        Value(bbt_co_await client.Connect(call), "Connect");
-        Value(bbt_co_await client.Set("counter", "41", call), "Set");
-        Check(Value(bbt_co_await client.HSet("hash", "field", "from-writer", call), "HSet"), "HSet must add field");
-        Check(Value(bbt_co_await client.Get("counter", call), "writer Get") == "41", "writer must read back its value");
-    }), "writer WithClient");
+    auto client = Value(owner->Client(), "get Redis client");
+    Value(bbt_co_await client->Connect(call), "Connect");
+    Value(bbt_co_await client->Set("counter", "41", call), "Set");
+    Check(Value(bbt_co_await client->HSet("hash", "field", "from-writer", call), "HSet"), "HSet must add field");
+    Check(Value(bbt_co_await client->Get("counter", call), "writer Get") == "41", "writer must read back its value");
 
-    first.Release();
-    Check(!first.Valid() && first.TryGet() == nullptr, "released borrow still exposes component");
-    bool released = false;
-    try {
-        (void)first.Get();
-    } catch (const std::logic_error&) {
-        released = true;
-    }
-    Check(released, "Get must reject released borrow");
+    auto same_client = Value(owner->Client(), "get Redis client again");
+    Check(same_client.get() == client.get(), "both calls must share one Redis client");
+    Check(Value(bbt_co_await same_client->Get("counter", call), "Get") == "41", "reader must see writer value");
+    Check(Value(bbt_co_await same_client->HGet("hash", "field", call), "HGet") == "from-writer", "reader must see writer field");
+    Check(Value(bbt_co_await same_client->Incr("counter", call), "Incr") == 42, "Incr value");
+    Check(Value(bbt_co_await same_client->Expire("counter", 60s, call), "Expire"), "Expire must change counter");
+    const auto ttl = Value(bbt_co_await same_client->Ttl("counter", call), "Ttl");
+    Check(ttl.state == inf::redis::TtlResult::State::Expires && ttl.remaining > 0ms && ttl.remaining <= 60s, "Ttl range");
+    Check(Value(bbt_co_await same_client->Delete({"counter"}, call), "Delete") == 1, "Delete count");
+    Check(!Value(bbt_co_await same_client->Get("counter", call), "Get deleted counter"), "counter must be absent");
+    const auto stats = same_client->Stats();
+    Check(stats.connected && stats.connects_total == 1 && stats.commands_total == 10 && stats.commands_failed_total == 0,
+          "shared client must show both callers' commands and only one connection");
+    std::printf("redis commands=%llu connections=%llu shared-client=yes\n",
+                static_cast<unsigned long long>(stats.commands_total), static_cast<unsigned long long>(stats.connects_total));
 
-    Value(bbt_co_await second.Get().WithClient([&](auto& client) {
-        Check(Value(bbt_co_await client.Get("counter", call), "Get") == "41", "reader must see writer value");
-        Check(Value(bbt_co_await client.HGet("hash", "field", call), "HGet") == "from-writer", "reader must see writer field");
-        Check(Value(bbt_co_await client.Incr("counter", call), "Incr") == 42, "Incr value");
-        Check(Value(bbt_co_await client.Expire("counter", 60s, call), "Expire"), "Expire must change counter");
-        const auto ttl = Value(bbt_co_await client.Ttl("counter", call), "Ttl");
-        Check(ttl.state == inf::redis::TtlResult::State::Expires && ttl.remaining > 0ms && ttl.remaining <= 60s, "Ttl range");
-        Check(Value(bbt_co_await client.Delete({"counter"}, call), "Delete") == 1, "Delete count");
-        Check(!Value(bbt_co_await client.Get("counter", call), "Get deleted counter"), "counter must be absent");
-        const auto stats = client.Stats();
-        Check(stats.connected && stats.connects_total == 1 && stats.commands_total == 10 && stats.commands_failed_total == 0,
-              "shared client must show both borrowers' commands and only one connection");
-        std::printf("redis commands=%llu connections=%llu released-borrow=rejected\n",
-                    static_cast<unsigned long long>(stats.commands_total), static_cast<unsigned long long>(stats.connects_total));
-    }), "reader WithClient");
-    second.Release();
-
+    Value(bbt_co_await app.CoStopObject(writer, fw::LifecycleOptions{}.SetDeadline(Clock::now() + 2s)), "stop writer");
+    Value(bbt_co_await app.CoStopObject(reader, fw::LifecycleOptions{}.SetDeadline(Clock::now() + 2s)), "stop reader");
     Value(bbt_co_await app.CoUnbindComponent<fw::RedisNetResource>(writer, "cache"), "unbind writer");
     Value(bbt_co_await app.CoUnbindComponent<fw::RedisNetResource>(reader, "cache"), "unbind reader");
     Value(bbt_co_await app.CoUninstallComponent<fw::RedisNetResource>("cache"), "uninstall Redis");
     Check(owner->IsClosed(), "Redis must be closed after uninstall");
-    const auto late = bbt_co_await owner->WithClient([](auto&) { throw std::runtime_error("closed client callback ran"); });
+    const auto late = owner->Client();
     Check(!late && late.error().code == fw::ErrorCode::Closed, "old owner must return Closed");
 
     std::puts("redis-uninstalled=Closed");
@@ -147,8 +131,12 @@ bbt_co_async int bbtco_main(int argc, char** argv) {
         Value(bbt_co_await app->CoInstallService<RedisConsumer<1>>(service), "install Redis writer");
         Value(bbt_co_await app->CoInstallService<RedisConsumer<2>>(service), "install Redis reader");
         Value(bbt_co_await app->CoInstallService<PingService>(service), "install RPC service");
+        auto writer = Value(app->FindService(RedisConsumer<1>::kServiceName), "find Redis writer");
+        auto reader = Value(app->FindService(RedisConsumer<2>::kServiceName), "find Redis reader");
+        Value(bbt_co_await app->CoBindComponent<fw::RedisNetResource>(writer, "cache"), "bind writer");
+        Value(bbt_co_await app->CoBindComponent<fw::RedisNetResource>(reader, "cache"), "bind reader");
         Value(bbt_co_await app->CoStart(), "start app");
-        bbt_co_await Exercise(*app);
+        bbt_co_await Exercise(*app, writer, reader);
         Value(bbt_co_await app->CoStop(), "stop app");
         Check(app->State() == fw::AppState::Stopped, "CoStop did not reach Stopped");
         return 0;

@@ -5,15 +5,15 @@
  *
  * 本头与其实现 framework_resource_service.cc 构成独立编译单元，用于提供
  * 「干净消费者 Service 只 include framework/infra 公共头即可经声明式绑定
- * + Borrow 使用资源」的真实编译证据：实现 .cc 只 include 公开头 + stdlib，
+ * + GetComponent/Client 使用资源」的真实编译证据：实现 .cc 只 include 公开头 + stdlib，
  * 编译产生的 include 闭包中不得出现框架内部头或任何第三方
  * driver（hiredis/mongocxx/bsoncxx）。测试宿主（真实 HTTP 装配、线桥编码）
  * 在 Test_framework_resource_combined.cc 中另持 internal；二者分属不同 TU，
  * 不得以「同一 TU 先 include 公共头」替代隔离证据。
  *
- * 业务实现只经 GetComponent<R>(name)->Borrow() 取用命名资源（服务以
- * ServiceOptions::BindComponent 声明 "cache"/"docs" 绑定，由宿主安装时
- * 展开）与 CurrentRequestContext() 读请求上下文；不接触连接/线程/连接池，
+ * 业务实现只经 GetComponent<R>(name)（冻结绑定表只读指针）与 RedisNetResource::Client()
+ * 取用命名资源（服务以 ServiceOptions::BindComponent 声明 "cache"/"docs" 绑定，
+ * 由宿主安装时展开）与 CurrentRequestContext() 读请求上下文；不接触连接/线程/连接池，
  * 也不持有全局测试状态。
  */
 #include <atomic>
@@ -68,14 +68,12 @@ public:
         : fw::CoService<fw::RedisNetResource, fw::MongoDbResource>(k) {}
 
     /**
-     * 资源缝观察口（宿主断言共享/隔离与 IsClosed 终态用）：返回受管
-     * borrow，宿主在协程域内经 Get() 取资源本体读 IsClosed/engine_stopped
-     * 等观测口。borrow 用后即弃，不存出。
+     * 资源缝观察口：返回冻结绑定表上的非拥有组件指针。
      */
-    fw::result<fw::ComponentBorrow<fw::RedisNetResource>> Cache() {
+    fw::result<fw::RedisNetResource*> Cache() {
         return Res<fw::RedisNetResource>("cache");
     }
-    fw::result<fw::ComponentBorrow<fw::MongoDbResource>> Docs() {
+    fw::result<fw::MongoDbResource*> Docs() {
         return Res<fw::MongoDbResource>("docs");
     }
 
@@ -132,12 +130,8 @@ public:
         fw::Method<&KvSvc::Hold>("hold"));
 
     template <class R>
-    fw::result<fw::ComponentBorrow<R>> Res(std::string_view name) {
-        auto h = GetComponent<R>(name);
-        if (!h)
-            return fw::result<fw::ComponentBorrow<R>>::err(
-                std::move(h.error()));
-        return h.value().Borrow();
+    fw::result<R*> Res(std::string_view name) {
+        return GetComponent<R>(name);
     }
 
     static fw::result<co::Deadline> CtxDeadline();

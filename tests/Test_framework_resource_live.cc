@@ -358,9 +358,10 @@ public:
             return fw::CoRpcResp::Error(ctx.error());
         inf::CallOptions o;
         o.deadline = ctx.value()->deadline;
-        auto r = bbt_co_await cli_r.value().Get().WithClient([&](auto& client) {
-            return bbt_co_await client.Set(std::get<0>(args.value()), std::get<1>(args.value()), o);
-        });
+        auto client_r = cli_r.value()->Client();
+        if (!client_r)
+            return fw::CoRpcResp::Error(client_r.error());
+        auto r = bbt_co_await client_r.value()->Set(std::get<0>(args.value()), std::get<1>(args.value()), o);
         if (!r)
             return fw::CoRpcResp::Error(r.error());
         return fw::CoRpcResp::From(std::tuple{0, std::string{"OK"}});
@@ -379,7 +380,10 @@ public:
             return fw::CoRpcResp::Error(ctx.error());
         inf::CallOptions o;
         o.deadline = ctx.value()->deadline;
-        auto r = bbt_co_await cli_r.value().Get().WithClient([&](auto& client) { return bbt_co_await client.Get(args.value(), o); });
+        auto client_r = cli_r.value()->Client();
+        if (!client_r)
+            return fw::CoRpcResp::Error(client_r.error());
+        auto r = bbt_co_await client_r.value()->Get(args.value(), o);
         if (!r)
             return fw::CoRpcResp::Error(r.error());
         return fw::CoRpcResp::From(std::tuple{
@@ -404,7 +408,10 @@ public:
             return fw::CoRpcResp::Error(ctx.error());
         inf::CallOptions o;
         o.deadline = ctx.value()->deadline;
-        auto r = bbt_co_await cli_r.value().Get().WithClient([&](auto& client) { return bbt_co_await client.Ping(o); });
+        auto client_r = cli_r.value()->Client();
+        if (!client_r)
+            return fw::CoRpcResp::Error(client_r.error());
+        auto r = bbt_co_await client_r.value()->Ping(o);
         if (!r)
             return fw::CoRpcResp::Error(r.error());
         return fw::CoRpcResp::From(std::tuple{0, std::string{"PONG"}});
@@ -427,51 +434,11 @@ protected:
     ~RedisSvc() noexcept override = default;
 
 private:
-    fw::result<fw::ComponentBorrow<fw::RedisNetResource>> Res() {
-        auto h = GetComponent<fw::RedisNetResource>("cache");
-        if (!h)
-            return fw::result<fw::ComponentBorrow<fw::RedisNetResource>>::err(
-                std::move(h.error()));
-        return h.value().Borrow();
+    fw::result<fw::RedisNetResource*> Res() {
+        return GetComponent<fw::RedisNetResource>("cache");
     }
     friend class fw::detail::Registry;
 };
-
-/**
- * 测试侧借用服务：类型声明集合含 RedisNetResource，但不声明
- * BindComponent——由用例在运行期经 CoBindComponent 生成第二条 binding
- * （同名同 subject 的声明式绑定被 duplicate binding 拒绝，故必须走
- * 独立 subject）。借出的 ComponentBorrow 持有对象版本 lease：跨 CoStop
- * 持有即「资源未收口」的正面证据（borrow 排空先于 OnStop，owner 保留
- * 落 StopIncomplete），同时保活对象本体供 IsClosed
- * 观测口读取。
- */
-class RedisPeek final : public fw::CoService<fw::RedisNetResource> {
-public:
-    static constexpr std::string_view kServiceName = "peek";
-    explicit RedisPeek(fw::detail::ConstructKey k)
-        : fw::CoService<fw::RedisNetResource>(k) {}
-
-protected:
-    ~RedisPeek() noexcept override = default;
-
-private:
-    friend class fw::detail::Registry;
-};
-
-/**
- * 经 CoBindComponent 给 PeekSvc 生成 binding 并发放 handle。
- * 须在受管协程内调用。
- */
-fw::result<fw::ComponentHandle<fw::RedisNetResource>> BindRedisPeek(
-    fw::CoApp& app) {
-    auto svc = app.FindService("peek");
-    if (!svc)
-        return fw::result<fw::ComponentHandle<fw::RedisNetResource>>::err(
-            std::move(svc.error()));
-    return bbt_co_await app.CoBindComponent<fw::RedisNetResource>(
-        svc.value(), "cache");
-}
 #endif
 
 #ifdef BBT_LIVE_HAS_MONGO
@@ -506,7 +473,7 @@ public:
         const std::int32_t v = static_cast<std::int32_t>(
             std::stoi(sval));
         auto doc = DocIdVal(id, v);
-        auto coll = cli_r.value().Get().DefaultCollection();
+        auto coll = cli_r.value()->DefaultCollection();
         if (!coll)
             return fw::CoRpcResp::Error(coll.error());
         auto r = bbt_co_await coll.value()->InsertOne(doc, o);
@@ -530,7 +497,7 @@ public:
             return fw::CoRpcResp::Error(ctx.error());
         inf::CallOptions o;
         o.deadline = ctx.value()->deadline;
-        auto coll = cli_r.value().Get().DefaultCollection();
+        auto coll = cli_r.value()->DefaultCollection();
         if (!coll)
             return fw::CoRpcResp::Error(coll.error());
         auto r = bbt_co_await coll.value()->FindOne(DocId(args.value()), o);
@@ -549,47 +516,11 @@ protected:
     ~DocSvc() noexcept override = default;
 
 private:
-    fw::result<fw::ComponentBorrow<fw::MongoDbResource>> Res() {
-        auto h = GetComponent<fw::MongoDbResource>("docs");
-        if (!h)
-            return fw::result<fw::ComponentBorrow<fw::MongoDbResource>>::err(
-                std::move(h.error()));
-        return h.value().Borrow();
+    fw::result<fw::MongoDbResource*> Res() {
+        return GetComponent<fw::MongoDbResource>("docs");
     }
     friend class fw::detail::Registry;
 };
-
-/**
- * 测试侧借用服务（同 RedisPeek 的设计动机：同 subject 同组件的第二条
- * binding 只有独立 subject 才能建立；借出的 borrow 跨 CoStop 持有即
- * owner 保留窗口的观测与保活句柄）。
- */
-class MongoPeek final : public fw::CoService<fw::MongoDbResource> {
-public:
-    static constexpr std::string_view kServiceName = "peek";
-    explicit MongoPeek(fw::detail::ConstructKey k)
-        : fw::CoService<fw::MongoDbResource>(k) {}
-
-protected:
-    ~MongoPeek() noexcept override = default;
-
-private:
-    friend class fw::detail::Registry;
-};
-
-/**
- * 经 CoBindComponent 给 PeekSvc 生成 binding 并发放 handle。
- * 须在受管协程内调用。
- */
-fw::result<fw::ComponentHandle<fw::MongoDbResource>> BindMongoPeek(
-    fw::CoApp& app) {
-    auto svc = app.FindService("peek");
-    if (!svc)
-        return fw::result<fw::ComponentHandle<fw::MongoDbResource>>::err(
-            std::move(svc.error()));
-    return bbt_co_await app.CoBindComponent<fw::MongoDbResource>(
-        svc.value(), "docs");
-}
 #endif
 
 fw::ServiceOptions ConcurrentOpts() {
@@ -789,8 +720,7 @@ BOOST_AUTO_TEST_CASE(live_redis_resource_lifecycle) {
     framework_test::TestEngineFixture engine;
     auto host = engine.MakeHost(AppOpts().NetworkLimits(), {}, "resource-live-test");
     std::shared_ptr<fw::CoApp> app;
-    std::optional<fw::ComponentBorrow<fw::RedisNetResource>> cli;
-    std::optional<fw::ComponentHandle<fw::RedisNetResource>> peek_h;
+    std::shared_ptr<fw::RedisNetResource> cli;
     BOOST_REQUIRE(RunInManagedCoroutine([&] {
         BOOST_REQUIRE(host->Create());
         app = fw::MakeCoAppForTest(AppOpts(), fw::CoAppSeam{host, {}, host->Dialer()});
@@ -806,21 +736,18 @@ BOOST_AUTO_TEST_CASE(live_redis_resource_lifecycle) {
             "cache", fw::RedisNetResource::Options{}.SetAddress(address)));
         BOOST_REQUIRE(bbt_co_await app->CoInstallService<RedisSvc>(
             RedisSvcOpts()));
-        BOOST_REQUIRE(bbt_co_await app->CoInstallService<RedisPeek>(
-            ConcurrentOpts()));
         BOOST_REQUIRE(bbt_co_await app->CoStart());
-        auto bh = BindRedisPeek(*app);
-        BOOST_REQUIRE(bh);
-        peek_h.emplace(std::move(bh).value());
-        auto br = peek_h->Borrow();
-        BOOST_REQUIRE(br);
-        cli.emplace(std::move(br).value());
+        auto cr = app->GetComponent<fw::RedisNetResource>("cache");
+        BOOST_REQUIRE(cr);
+        cli = std::move(cr).value();
         /**
          * 只有 Connected 实例才允许后续命令面（ready 先于入站接纳）；
          * deadline 有界、无自动重试、无固定 sleep。
          */
         inf::CallOptions connect_options{Clock::now() + kWait};
-        auto connected = bbt_co_await cli->Get().WithClient([&](auto& client) { return bbt_co_await client.Connect(connect_options); });
+        auto client_r = cli->Client();
+        BOOST_REQUIRE(client_r);
+        auto connected = bbt_co_await client_r.value()->Connect(connect_options);
         /**
          * BOOST_REQUIRE_MESSAGE 的消息在断言通过时同样求值，ok result 读
          * error() 会抛 logic_error；失败细节只在失败分支取出。
@@ -890,19 +817,16 @@ BOOST_AUTO_TEST_CASE(live_redis_resource_lifecycle) {
     {
         inf::CallOptions o{Clock::now() + kWait};
         auto done = DispatchRpc(*app, [&](fw::CoApp&) {
-            auto cleaned = bbt_co_await cli->Get().WithClient([&](auto& client) { return RunRedisCleanup(client, test_key, o); });
-            return cleaned && cleaned.value();
+            auto client_r = cli->Client();
+            return client_r && RunRedisCleanup(*client_r.value(), test_key, o);
         });
         BOOST_REQUIRE_MESSAGE(done.has_value() && done.value(),
                               "live.redis: 唯一键清理/读回失败");
     }
 
     /**
-     * 关闭收尾：借用未归还时 CoStop 落 StopIncomplete（borrow 排空是
-     * 收口前提），owner/资源版本保留——IsClosed 仍为 false、同一
-     * borrow 上的真实命令仍通（不提前收口的正面证据，即旧「资源仍
-     * 活跃」断言）。归还后再次 CoStop 推进至 Stopped，组件销毁意味着
-     * 同步 OnStop 已落定。
+     * 关闭收尾：强引用不阻塞 CoStop；CoStop 推进至 Stopped，组件销毁意味着
+     * 同步 OnStop 已落定，旧 shared_ptr 观察到 IsClosed==true 且 Client() 返回 Closed。
      */
     std::thread req([&app] { app->RequestShutdown(); });
     req.join();
@@ -912,29 +836,13 @@ BOOST_AUTO_TEST_CASE(live_redis_resource_lifecycle) {
         BOOST_REQUIRE(bbt_co_await app->CoWaitShutdownRequest(wait));
         BOOST_REQUIRE(bbt_co_await app->CoStop(
             fw::LifecycleOptions{}.SetDeadline(
-                Clock::now() + std::chrono::seconds(2))));
-        BOOST_CHECK(!cli->Get().IsClosed());
-    }));
-    BOOST_CHECK(app->State() == fw::AppState::StopIncomplete);
-    /**
-     * owner 保留窗口的真实命令仍通（资源未收口的正面证据）。
-     */
-    {
-        inf::CallOptions o{Clock::now() + kWait};
-        auto alive = DispatchRpc(*app, [&](fw::CoApp&) {
-            return bbt_co_await cli->Get().WithClient([&](auto& client) { return bbt_co_await client.Ping(o); });
-        });
-        BOOST_REQUIRE_MESSAGE(alive.has_value() && alive.value(),
-                              "StopIncomplete 期间真实 Ping 应成功（owner 保留）");
-    }
-    BOOST_REQUIRE(RunInManagedCoroutine([&] {
-        cli.reset();
-        peek_h.reset();
-        BOOST_REQUIRE(bbt_co_await app->CoStop(
-            fw::LifecycleOptions{}.SetDeadline(
                 Clock::now() + std::chrono::seconds(5))));
     }));
     BOOST_CHECK(app->State() == fw::AppState::Stopped);
+    BOOST_CHECK(cli->IsClosed());
+    auto late_cli = cli->Client();
+    BOOST_CHECK(!late_cli && late_cli.error().code == fw::ErrorCode::Closed);
+    cli.reset();
 
     /* 组件销毁后 FindComponent 不再查到登记项；Engine 的回收由测试宿主负责。 */
     auto gone = app->FindComponent<fw::RedisNetResource>("cache");
@@ -979,10 +887,8 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
      */
     auto host = std::make_shared<NullNetHost>();
     std::shared_ptr<fw::CoApp> app;
-    std::optional<fw::ComponentBorrow<fw::MongoDbResource>> res;
-    std::optional<fw::ComponentHandle<fw::MongoDbResource>> peek_h;
-    /** 跨关闭保活的普通强引用：有效期内持有、关闭后仍可直调组件公开 API */
     std::shared_ptr<fw::MongoDbResource> strong;
+    std::shared_ptr<fw::MongoDbResource> w0_res;
 
     /**
      * 独占命名空间：库名按 pid 区分、集合名按时间戳区分；不触碰共享
@@ -1025,22 +931,14 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
                            .SetDatabase(db_name)
                            .SetCollection(coll_name)));
         BOOST_REQUIRE(bbt_co_await app->CoInstallService<DocSvc>(DocSvcOpts()));
-        BOOST_REQUIRE(bbt_co_await app->CoInstallService<MongoPeek>(
-            ConcurrentOpts()));
         BOOST_REQUIRE(bbt_co_await app->CoStart());
-        auto bh = BindMongoPeek(*app);
-        BOOST_REQUIRE(bh);
-        peek_h.emplace(std::move(bh).value());
-        auto br = peek_h->Borrow();
-        BOOST_REQUIRE(br);
-        res.emplace(std::move(br).value());
-        /**
-         * 有效期内经 peek_h->lock() 持有普通强引用，并显式断言非空；
-         * 该引用保活组件本体，供归还 Borrow 与两阶段 CoStop 之后
-         * 直调组件公开 API。
-         */
-        strong = peek_h->lock();
-        BOOST_REQUIRE(static_cast<bool>(strong));
+        auto dr = app->GetComponent<fw::MongoDbResource>("docs");
+        BOOST_REQUIRE(dr);
+        strong = std::move(dr).value();
+        auto wr = app->GetComponent<fw::MongoDbResource>("docs_w0");
+        BOOST_REQUIRE(wr);
+        w0_res = std::move(wr).value();
+        BOOST_REQUIRE(static_cast<bool>(strong) && static_cast<bool>(w0_res));
     }));
     BOOST_REQUIRE(host->start_seen.WaitFor(kWait));
 
@@ -1079,7 +977,7 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
 
     std::optional<fw::result<std::shared_ptr<inf::mongo::Collection>>> confirmed_opt;
     BOOST_REQUIRE(RunInManagedCoroutine([&] {
-        confirmed_opt.emplace(res->Get().DefaultCollection());
+        confirmed_opt.emplace(strong->DefaultCollection());
     }));
     BOOST_REQUIRE(confirmed_opt.has_value());
     auto confirmed = std::move(*confirmed_opt);
@@ -1148,13 +1046,7 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
     }
 
     BOOST_REQUIRE(RunInManagedCoroutine([&] {
-        auto peek = app->FindService("peek");
-        BOOST_REQUIRE(peek);
-        auto handle = bbt_co_await app->CoBindComponent<fw::MongoDbResource>(peek.value(), "docs_w0");
-        BOOST_REQUIRE(handle);
-        auto borrowed = handle.value().Borrow();
-        BOOST_REQUIRE(borrowed);
-        auto unconfirmed = borrowed.value().Get().DefaultCollection();
+        auto unconfirmed = w0_res->DefaultCollection();
         BOOST_REQUIRE(unconfirmed);
         const inf::CallOptions o{Clock::now() + kWait};
         const auto absent = DocId(coll_name + "-absent");
@@ -1215,16 +1107,14 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
      */
     std::shared_ptr<inf::mongo::Collection> coll;
     BOOST_REQUIRE(RunInManagedCoroutine([&] {
-        auto sib = res->Get().Collection(db_name, "docs_sibling_probe");
+        auto sib = strong->Collection(db_name, "docs_sibling_probe");
         BOOST_REQUIRE(sib);
         coll = std::move(sib).value();
     }));
 
     /**
-     * 关闭收尾：借用未归还时 CoStop 落 StopIncomplete（owner/资源版本
-     * 保留，不提前收口），归还后再次 CoStop 推进至 Stopped；同 owner
-     * 兄弟句柄在 owner 限时等待回收（OnStop 的 owner Shutdown）后命令
-     * 如实失败——不放宽为任意错误：只接受 Closed。
+     * 关闭收尾：CoApp::GetComponent 返回的强引用不阻塞 CoStop；CoStop 推进至
+     * Stopped 后同 owner 兄弟句柄命令如实失败（Closed）。
      */
     std::thread req([&app] { app->RequestShutdown(); });
     req.join();
@@ -1232,16 +1122,6 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
         bbt::co::WaitOptions wait;
         wait.deadline = Clock::now() + std::chrono::seconds(10);
         BOOST_REQUIRE(bbt_co_await app->CoWaitShutdownRequest(wait));
-        BOOST_REQUIRE(bbt_co_await app->CoStop(
-            fw::LifecycleOptions{}.SetDeadline(
-                Clock::now() + std::chrono::seconds(2))));
-        BOOST_CHECK(!res->Get().IsClosed());
-        BOOST_CHECK(!res->Get().IsReclaimed());
-    }));
-    BOOST_CHECK(app->State() == fw::AppState::StopIncomplete);
-    BOOST_REQUIRE(RunInManagedCoroutine([&] {
-        res.reset();
-        peek_h.reset();
         BOOST_REQUIRE(bbt_co_await app->CoStop(
             fw::LifecycleOptions{}.SetDeadline(
                 Clock::now() + std::chrono::seconds(5))));

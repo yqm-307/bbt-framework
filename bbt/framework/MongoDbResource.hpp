@@ -86,12 +86,22 @@ public:
     result<bbt::infra::mongo::MongoStats> Stats() const;
 
     /**
+     * @brief 在受管协程中热重载 Mongo 客户端配置与默认库集合。
+     *
+     * 执行顺序：参数校验 → 预建并启动候选客户端 → 原子切换生效快照 → 触发 Reloaded
+     * 观察事件 → 关闭并 Shutdown 旧客户端。并发重载返回 Overloaded，非协程返回
+     * InvalidContext，未开启或停止中返回 Closed；旧客户端回收超时将留存至后续
+     * CoReload/OnStop 继续推进并如实返回错误。
+     */
+    bbt_co_async result<void> CoReload(Options options, bbt::co::Deadline deadline = bbt::co::Deadline::max());
+
+    /**
      * @brief 尚未开放或已开始拒绝新调用时为 true，不代表物理回收完成。
      */
     bool IsClosed() const noexcept;
 
     /**
-     * @brief 仅在 Shutdown 确认客户端物理回收后为 true。
+     * @brief 仅在 Shutdown 确认当前与全部退役客户端物理回收后为 true。
      */
     bool IsReclaimed() const noexcept;
 
@@ -102,6 +112,7 @@ protected:
 
 private:
     struct Handles;
+    struct ReloadGate;
     enum class Closure {
         Open,
         Closing,
@@ -109,6 +120,7 @@ private:
     };
 
     const Options m_options;
+    std::shared_ptr<ReloadGate> m_reload_gate;
     std::shared_ptr<Handles> m_handles;
 
     /* hook 不重入；封口时摘除发布快照，超时只保留原客户端供下次 OnStop 续等。 */
@@ -117,4 +129,5 @@ private:
 
     friend class detail::Registry;
 };
+
 }
