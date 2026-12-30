@@ -297,10 +297,11 @@ bbt_co_async void VerifyDrain(bool uninstall) {
     bbtco [&]() {
         CHECK(std::this_thread::get_id() == worker);
         CHECK(Value(f.app->InspectObject(f.service.Id())).gate_closed);
+        CHECK(!close_returned && f.app->GetRegistryStats().observer_callbacks_inflight == 1);
         observer.release.Notify();
         bbt_co_await Wait(event_done);
         CHECK(bbt_co_await token.CoRevoke(Clock::now() + 2s));
-        CHECK(!close_returned && f.app->GetRegistryStats().observer_callbacks_inflight == 0);
+        CHECK(f.app->GetRegistryStats().observer_callbacks_inflight == 0);
         released.Notify();
     };
     if (uninstall)
