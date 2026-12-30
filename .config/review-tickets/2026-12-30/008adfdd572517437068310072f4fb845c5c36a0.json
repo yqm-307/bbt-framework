@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-30",
+  "commit": "008adfdd572517437068310072f4fb845c5c36a0",
+  "base": "571af643c142e5b8c413f4f4745582b2bc49cda7",
+  "result": "pass",
+  "reviewer": "acpx reviewer (Hermes read-only independent review, 4-round closure)",
+  "summary": "PASS WITH MINOR。去热换绑与资源轻量重载重构经多轮独立审查（Round 1 Slice A/B、Round 2 增量与 Slice C、Round 3 确认、Round 4 终签），最终候选 008adfd 闭环全部 P0/P1/P2 意见：冻结启动期静态拓扑、移除按次借用租约与 Redis WithClient、新增 CoCommitReload / RedisNetResource::CoReload / MongoDbResource::CoReload、修复解绑 COW 分配顺序、预分配 Mongo 退役节点实现零分配 noexcept 转移、收紧观察者共享寿命与撤销返回值校验、补齐 AC4.3 独立端口与 HELLO 3 握手屏障、消除 PriceBook 提交业务锁与资源测试悬垂指针读取。6/6 终签核验全部通过，无新增阻断项，仅保留 2 条非阻断 P3 标准头直接包含建议。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "PASS WITH MINOR。去热换绑与资源轻量重载重构经多轮独立审查（Round 1 Slice A/B、Round 2 增量与 Slice C、Round 3 确认、Round 4 终签），最终候选 008adfd 闭环全部 P0/P1/P2 意见：6/6 终签项全部通过，未发现新增 P0/P1/P2 问题，仅保留 2 条非阻断 P3 标准头直接包含建议。",
+      "evidence": {
+        "reviewer": "acpx reviewer (Hermes read-only independent review, 4-round closure)",
+        "scope": "累计范围 571af643c142e5b8c413f4f4745582b2bc49cda7..008adfdd572517437068310072f4fb845c5c36a0（6 个提交：242127f, 7bb9d58, 4167b4b, 779539e, 7254bd6, 008adfd）。终签只读核验 7254bd6..008adfd 九个文件增量。已跑验证：build-diag-on/off 双模式全量编译 exit=0（含全部 header selfcheck、测试与示例）；build-diag-off smoke 21/21 与 full 39/39；build-diag-on smoke 21/21 与 full 39/39（此前两次并发/高负载运行中未改动的 framework.domain_drain_stop 与 framework.egress_request_phase 各偶发一次，各自 repeat 5/5 及重跑 full 均全过）；tests/test_redis_component.py --live build-diag-on 1/1 通过（Redis 8.0.5 已回收）；Mongo/Combined live 已在 4167b4b 实测通过且容器已清理；format-cpp.py --check、check_docs.py、check_lint.py（词法报告 exit=0，partial=43/146，不声明完整语义覆盖）通过；check_co_safety.sh --build-dir build-diag-on --verify-negatives：tus=26/26 findings=0 total_gaps=4509 input_or_header_gaps=0 A07=4395 D06=114，3/3 负例自检通过（exit=2 仅源于上游 A07/D06 缺口）。"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": [
+      {
+        "rule_id": "R4-P3-01",
+        "priority": "P3",
+        "path": "examples/component_services/component_services_main.cc",
+        "line": 97,
+        "summary": "使用 std::make_shared 但未直接 #include <memory>（当前经传递包含通过编译），建议后续补齐。"
+      },
+      {
+        "rule_id": "R4-P3-02",
+        "priority": "P3",
+        "path": "tests/Test_framework_resource_lifecycle.cc",
+        "line": 231,
+        "summary": "使用 std::uintptr_t 但未直接 #include <cstdint>（当前经传递包含通过编译），建议后续补齐。"
+      }
+    ]
+  }
+}
