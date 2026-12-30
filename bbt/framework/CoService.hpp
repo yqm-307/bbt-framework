@@ -22,7 +22,7 @@ class MonitorWriter;
 /**
  * @brief 声明服务可以使用哪些组件。
  *
- * 模板参数不会创建或绑定组件；绑定后才能按名称查找和借用。
+ * 模板参数不会创建或绑定组件；绑定在启动前冻结，运行期无锁查找。
  * 通过 CoApp::CoInstallService 安装。派生类用 detail::ConstructKey 构造，析构函数不对外开放。
  *
  * @tparam Components 服务允许绑定的组件类型。
@@ -45,25 +45,18 @@ protected:
     ~CoService() noexcept override = default;
 
     /**
-     * @brief 取本服务中已绑定组件的类型化句柄。
+     * @brief 无锁取本服务冻结绑定表中的组件指针。
      *
-     * 先检查协程上下文和组件类型许可，再按 name 查找本服务的绑定表。
-     * 绑定在 OnBindingChanged 通知前生效。
+     * 编译期要求 C 已在 Components... 中声明；运行期仅校验协程上下文后扫描本对象只读表，
+     * 不加 Registry 全局锁、不做堆分配。指针在服务激活期间受逆拓扑停服保护。
      *
      * @tparam C 组件类型，必须在 Components... 中声明。
-     * @param name 绑定槽位名。
-     * @return 成功时返回指向当前实例的弱句柄；
-     *         非协程返回 InvalidContext，C 未声明返回 InvalidArgument，
-     *         name 未绑定返回 NotFound。lock() 只保活对象。
+     * @param name 绑定角色名。
+     * @return 成功返回非空组件指针；非协程返回 InvalidContext，
+     *         name 未绑定返回 NotFound，类型不匹配返回 InvalidArgument。
      */
     template <class C>
-    result<ComponentHandle<C>> GetComponent(std::string_view name) const;
-
-    /**
-     * @brief 按绑定名借用组件。查找或借用失败时返回对应错误；返回的借用对象析构时归还组件。
-     */
-    template <class C>
-    result<ComponentBorrow<C>> BorrowComponent(std::string_view name) const;
+    result<C*> GetComponent(std::string_view name) const;
 
 private:
     bool _AllowsComponent(const std::type_info& t) const noexcept override;

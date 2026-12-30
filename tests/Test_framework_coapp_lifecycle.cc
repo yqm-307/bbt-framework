@@ -801,26 +801,16 @@ CO_TEST_CASE(install_registers_and_rejects_duplicate) {
     BOOST_REQUIRE(svc != nullptr);
     auto got = svc->GetComponent<DummyComponent>("res-default");
     BOOST_REQUIRE(got);
-    {
-        auto borrow = got.value().Borrow();
-        BOOST_REQUIRE(borrow);
-        BOOST_CHECK(borrow.value().Get().Shared() == res);
-        BOOST_CHECK(borrow.value().Get().Shared()->n == 7);
-    }
+    BOOST_CHECK(got.value()->Shared() == res);
+    BOOST_CHECK(got.value()->Shared()->n == 7);
     auto got_primary = svc->GetComponent<DummyComponent>("primary");
     auto got_replica = svc->GetComponent<DummyComponent>("replica");
     BOOST_REQUIRE(got_primary);
     BOOST_REQUIRE(got_replica);
-    {
-        auto b1 = got_primary.value().Borrow();
-        auto b2 = got_replica.value().Borrow();
-        BOOST_REQUIRE(b1);
-        BOOST_REQUIRE(b2);
-        BOOST_CHECK(b1.value().Get().Shared() == primary);
-        BOOST_CHECK(b2.value().Get().Shared() == replica);
-        BOOST_CHECK(b1.value().Get().Shared()->n == 11);
-        BOOST_CHECK(b2.value().Get().Shared()->n == 22);
-    }
+    BOOST_CHECK(got_primary.value()->Shared() == primary);
+    BOOST_CHECK(got_replica.value()->Shared() == replica);
+    BOOST_CHECK(got_primary.value()->Shared()->n == 11);
+    BOOST_CHECK(got_replica.value()->Shared()->n == 22);
     /**
      * 未绑定名 → NotFound（新模型为显式绑定表，未绑名没有隐式槽位）。
      */

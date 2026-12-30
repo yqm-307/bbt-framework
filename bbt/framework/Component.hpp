@@ -1,5 +1,5 @@
 /**
- * @brief 业务组件的基类。CoApp 管理组件的生命周期，服务和其他组件通过借用使用它。
+ * @brief 业务组件的基类。CoApp 管理组件的生命周期，服务和其他组件在冻结绑定后无锁访问。
  */
 #pragma once
 
@@ -24,7 +24,7 @@ class MonitorWriter;
 /**
  * @brief 可由 CoApp 安装、启动和停止的组件。
  *
- * Handle() 不延长组件寿命；访问组件时须保留 Borrow() 返回的借用对象。
+ * Handle() 不延长组件寿命；组件在被引用期间受逆拓扑停服保护。
  * 通过 CoApp::CoInstallComponent 安装。派生类用 detail::ConstructKey 构造，析构函数不对外开放。
  */
 class CoComponent : public ObjectBase {
@@ -48,23 +48,23 @@ protected:
     bbt_co_domain_only ~CoComponent() noexcept override = default;
 
     /**
-     * @brief 取本组件已绑定依赖的类型化句柄。
-     *
-     * 借用 Installed 依赖仅用于 OnInstall 装配窗口内的纯内存装配。
+     * @brief 无锁取本组件冻结绑定表中的依赖组件指针。
      *
      * @tparam C 依赖组件类型。
-     * @param name 绑定槽位名。
-     * @return 成功时返回指向当前实例的弱句柄；
-     *         非协程返回 InvalidContext，name 未绑定返回 NotFound。lock() 只保活对象。
+     * @param name 绑定角色名。
+     * @return 成功返回非空组件指针；非协程返回 InvalidContext，
+     *         name 未绑定返回 NotFound，类型不匹配返回 InvalidArgument。
      */
     template <class C>
-    result<ComponentHandle<C>> GetComponent(std::string_view name) const;
+    result<C*> GetComponent(std::string_view name) const;
 
     /**
-     * @brief 按绑定名借用组件。查找或借用失败时返回对应错误；返回的借用对象析构时归还组件。
+     * @brief 在组件处于 Running 时向 CoObserve 订阅者派发轻量重载通知。
+     *
+     * 状态保持 Running 不变，revision 单调递增；回调在 Registry 锁外执行。
+     * 非协程上下文、未运行或已封门时静默忽略。
      */
-    template <class C>
-    result<ComponentBorrow<C>> BorrowComponent(std::string_view name) const;
+    bbt_co_async void NotifyReloaded(bbt::co::Deadline deadline = bbt::co::Deadline::max());
 
     /**
      * @brief 在 OnStart 的受管协程内借用所属 App 的出站拨号源，不取得网络关闭权。
@@ -127,13 +127,6 @@ protected:
      * @brief 预留的监控回调；框架目前不会自动调用。
      */
     virtual void OnMonitorCollect(MonitorWriter&) {}
-    /**
-     * @brief 绑定生效后通知 bound=true；解绑要等所有借用归还后才通知 bound=false。
-     * 回调在注册表锁外同步执行，框架保证当前对象活到回调结束。异常记入 LifecycleFailures，不撤销绑定或解绑。
-     *
-     * @param event 本次绑定变化的快照。
-     */
-    virtual void OnBindingChanged(const BindingEvent&) {}
 
 private:
     friend class detail::Registry;

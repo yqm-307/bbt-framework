@@ -107,7 +107,6 @@ struct CorrelatedAttempt {
     std::vector<bbt::co::diagnostics::SuspectedWaitCycle> suspected_cycles;
     std::vector<bbt::co::diagnostics::LockHotspotRecord> related_locks;
     std::vector<bbt::infra::diagnostics::RelationRecord> downstream_infra;
-    std::vector<bbt::framework::diagnostics::RelationRecord> component_borrows;
 };
 
 /**

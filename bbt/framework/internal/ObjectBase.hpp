@@ -13,6 +13,7 @@
 #include <string_view>
 #include <typeinfo>
 #include <utility>
+#include <vector>
 
 #include <bbt/coroutine/object/interface/ICoObject.hpp>
 #include <bbt/coroutine/object/CoRuntimeOnly.hpp>
@@ -21,16 +22,30 @@
 namespace bbt::framework {
 
 class CoApp;
+class CoComponent;
+
+namespace detail {
+
+/**
+ * @brief 对象自身的冻结绑定表项；仅在 subject 非激活态受 Registry 锁保护写入。
+ */
+struct BoundComponentSlot {
+    std::string role;
+    const std::type_info* type = nullptr;
+    CoComponent* component = nullptr;
+};
+
+}
 
 /**
  * @brief 受管对象的身份与簿记基类。
  *
  * @par 职责
- * 保存 Registry 在安装时回填的非拥有 ObjectHandle，并为派生类的 Handle()/Info()
- * 提供共同实现，并查找该对象当前的组件绑定。
+ * 保存 Registry 在安装时回填的非拥有 ObjectHandle 以及冻结绑定表，
+ * 为派生类的 Handle()/Info()/GetComponent() 提供共同实现。
  *
  * @par 不负责
- * 不拥有对象本体，不提供 borrow，也不推进生命周期。
+ * 不拥有对象本体，也不推进生命周期。
  *
  * @par 约束
  * 不可复制、不可移动。析构为 protected 且 noexcept，对象只能经 Registry 的
@@ -82,13 +97,14 @@ protected:
     std::shared_ptr<CoApp> _LockApp() const noexcept { return m_app.lock(); }
 
     static result<void> _CheckGetComponentContext();
-    result<detail::ComponentBindingSnapshot> _GetComponentLookup(
-        const std::type_info& type, std::string_view name) const;
+    result<CoComponent*> _GetComponentLookup(
+        const std::type_info& type, std::string_view role) const;
 
 private:
     bbt::co::CoObjectInfo m_object_info;
     ObjectHandle m_handle;
     std::weak_ptr<CoApp> m_app;
+    std::vector<detail::BoundComponentSlot> m_bound_components;
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
     [[maybe_unused]] std::uint8_t m_diag_flag : 1;
 #endif

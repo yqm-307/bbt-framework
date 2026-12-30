@@ -415,42 +415,25 @@ CO_TEST_CASE(factory_resources_start_and_close_in_order) {
     BOOST_TEST(session_s->start_calls.load() == 1);
 
     /**
-     * 两个服务借同名资源得到同一托管实例；不同名隔离。
-     * （旧 context().resource<R>(name) 的对应物：声明绑定 + Borrow，
-     * borrow 用后即弃、不存出。）
+     * 两个服务绑定同名资源得到同一托管实例；不同名隔离。
      */
     {
         auto svc1 = app->FindService("cache-svc");
         auto svc2 = app->FindService("second-svc");
         BOOST_REQUIRE(svc1 && svc2);
-        auto cache1 = bbt_co_await app->CoBindComponent<StubResource>(svc1.value(), "cache");
-        auto cache2 = bbt_co_await app->CoBindComponent<StubResource>(svc2.value(), "cache");
-        auto sess1 = bbt_co_await app->CoBindComponent<StubResource>(svc1.value(), "session");
+        auto cache1 = app->GetComponent<StubResource>("cache");
+        auto cache2 = app->GetComponent<StubResource>("cache");
+        auto sess1 = app->GetComponent<StubResource>("session");
         BOOST_REQUIRE(cache1 && cache2 && sess1);
-        auto b1 = cache1.value().Borrow();
-        auto b2 = cache2.value().Borrow();
-        auto bs = sess1.value().Borrow();
-        BOOST_REQUIRE(b1 && b2 && bs);
-        /**
-         * 同名共享同一实例
-         */
-        BOOST_CHECK(&b1.value().Get() == &b2.value().Get());
-        /**
-         * 不同名隔离
-         */
-        BOOST_CHECK(&b1.value().Get() != &bs.value().Get());
+        BOOST_CHECK(cache1.value().get() == cache2.value().get());
+        BOOST_CHECK(cache1.value().get() != sess1.value().get());
 
-        auto missing = bbt_co_await app->CoBindComponent<StubResource>(svc1.value(), "missing");
+        auto missing = app->GetComponent<StubResource>("missing");
         BOOST_CHECK(!missing && missing.error().code == ErrorCode::NotFound);
 
-        /**
-         * 预创建资源同视图可见。
-         */
-        auto plain_h = bbt_co_await app->CoBindComponent<PlainResource>(svc1.value(), "plain");
+        auto plain_h = app->GetComponent<PlainResource>("plain");
         BOOST_REQUIRE(plain_h);
-        auto bp = plain_h.value().Borrow();
-        BOOST_REQUIRE(bp);
-        BOOST_TEST(bp.value().Get().Value() == 42);
+        BOOST_TEST(plain_h.value()->Value() == 42);
     }
 
     /**

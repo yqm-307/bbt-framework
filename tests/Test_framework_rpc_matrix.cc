@@ -776,10 +776,7 @@ public:
     }
 
     bbt_co_async fw::result<MatrixReply> SendThroughComponent(fw::CallTarget target) {
-        auto handle = GetComponent<BoundaryComponent>("caller-component");
-        if (!handle)
-            return fw::result<MatrixReply>::err(handle.error());
-        auto component = handle.value().Borrow();
+        auto component = GetComponent<BoundaryComponent>("caller-component");
         if (!component)
             return fw::result<MatrixReply>::err(component.error());
         MatrixRequest req;
@@ -787,7 +784,7 @@ public:
         fw::CallOptions opts;
         opts.target = std::move(target);
         opts.deadline = Clock::now() + std::chrono::seconds(2);
-        return bbt_co_await component.value().Get().Fetch(CreateServiceCaller(), req, opts);
+        return bbt_co_await component.value()->Fetch(CreateServiceCaller(), req, opts);
     }
 
 protected:

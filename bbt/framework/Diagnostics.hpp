@@ -55,7 +55,6 @@ enum class RelationKind : std::uint8_t {
     Unknown,
     EntityLifecycle,
     ComponentBinding,
-    ComponentBorrow,
     MailboxTask,
     InboundDispatch,
     RequestScopeBinding,

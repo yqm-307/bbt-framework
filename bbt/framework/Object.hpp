@@ -1,9 +1,10 @@
-#pragma once
-#include <bbt/coroutine/object/CoRuntimeOnly.hpp>
 /**
- * @brief 受管对象的标识、状态、句柄和组件借用。
+ * @brief 受管对象的标识、状态、句柄和组件绑定。
  * 对象由 CoApp 的注册表持有；复制句柄不会延长对象寿命。
  */
+#pragma once
+
+#include <bbt/coroutine/object/CoRuntimeOnly.hpp>
 
 #include <any>
 #include <atomic>
@@ -100,8 +101,9 @@ enum class ObjectState {
      * OnStart 进行中。
      */
     Starting,
+
     /**
-     * 已启动，可派发/借用。
+     * 已启动，可派发与访问绑定组件。
      */
     Running,
 
@@ -129,16 +131,18 @@ enum class ObjectState {
      * OnStart/Pause/Resume 等运行期 hook 失败。
      */
     Failed,
+
     /**
-     * Stop 超时或有 pending borrow；允许再次 Stop 推进。
+     * Stop 超时或仍有收口责任；允许再次 Stop 推进。
      */
     StopIncomplete,
     /**
      * 卸载进行中。
      */
     Uninstalling,
+
     /**
-     * 卸载超时（borrow 未归零等）。
+     * 卸载超时或仍有未收口责任。
      */
     UninstallIncomplete,
     /**
@@ -316,15 +320,11 @@ struct ServiceTypeSpec : detail::ObjectTypeSpec<ServiceTypeSpec> {};
 class ObjectHandle;
 class ObjectInfo;
 class ObserverToken;
-
-template <class C> class ComponentBorrow;
-template <class C> class ComponentHandle;
 class ObjectBase;
 
 namespace detail {
 class Registry;
 struct RegistryEntry;
-struct BindingLease;
 
 /**
  * @brief 受控构造钥匙（passkey）。
@@ -342,55 +342,15 @@ private:
 };
 
 /**
- * @brief 组件借用租约的域受限基类；仅限受管协程域持有与释放。
- */
-struct CoLeaseBase : public bbt::co::CoRuntimeOnly {
-    bbt_co_domain_only virtual ~CoLeaseBase() noexcept = default;
-};
-
-/**
- * @brief ComponentHandle<C>::Borrow 的类型擦除半身（Registry.cc 实现）。
+ * @brief 在服务冻结绑定表中解析并校验目标组件（供入站派发使用）。
  *
- * 返回的对象地址是 `CoComponent*` 而非 `void*`：CoComponent 可能不是
- * 派生对象的首基类，经 CoComponent* 向 C* 的 static_cast 才由编译器完成
- * 正确的基类→派生指针调整（多继承安全）。
- *
- * @param object 组件对象句柄。
- * @param binding_generation 发放 handle 时记录的绑定代。
- * @return 成功返回 (binding lease, 对象地址)；lease 归还计数由 BindingLease 析构驱动。
+ * @param service 服务对象句柄。
+ * @param type 目标组件类型。
+ * @param role 角色名。
+ * @return 成功返回目标组件非拥有指针；服务或组件未运行或已封门返回 Closed。
  */
-bbt_co_domain_only result<std::pair<std::shared_ptr<CoLeaseBase>, CoComponent*>> BorrowImpl(
-    const ObjectHandle& object, std::uint64_t binding_generation);
-
-/**
- * 查找角色与取得当前绑定代的借用在同一临界区内完成。
- */
-bbt_co_domain_only result<std::pair<std::shared_ptr<CoLeaseBase>, CoComponent*>> BorrowBoundComponent(
-    const ObjectHandle& subject, const std::type_info& type, std::string_view role);
-
-/**
- * @brief ComponentHandle/ComponentBorrow 的类型化构造点。
- *
- * Registry/CoApp 经本函数供给（业务不经由此路径构造句柄）。
- * @tparam C 组件类型。
- * @param lease 域受限的 BindingLease。
- * @param obj 组件对象指针（非拥有）。
- * @return 成功返回 ComponentBorrow<C>；lease 或 obj 为空返回 InternalError。
- */
-template <class C>
-bbt_co_domain_only result<ComponentBorrow<C>> MakeComponentBorrow(std::shared_ptr<CoLeaseBase> lease,
-                                                                  C* obj);
-struct ComponentBindingSnapshot;
-/**
- * @brief 构造携带绑定代的类型化组件句柄（Registry/CoApp 专用）。
- * @tparam C 组件类型。
- * @param binding 在 Registry 锁内发放的实例及绑定快照。
- * @return ComponentHandle<C> 值。
- */
-template <class C>
-ComponentHandle<C> MakeComponentHandle(ComponentBindingSnapshot binding);
-bool IsComponentBound(const ObjectHandle& object,
-                      std::uint64_t binding_generation) noexcept;
+bbt_co_domain_only result<CoComponent*> ResolveBoundComponentForDispatch(
+    const ObjectHandle& service, const std::type_info& type, std::string_view role);
 }
 
 /**
@@ -457,7 +417,15 @@ struct ObjectInfo {
 };
 
 /**
- * @brief 对象状态事件（owning 值），Observe 回调的唯一载荷。
+ * @brief 观察事件类别：区分生命周期状态变更与组件轻量重载通知。
+ */
+enum class ObjectEventKind {
+    StateChanged,
+    Reloaded
+};
+
+/**
+ * @brief 对象状态与重载事件（owning 值），Observe 回调的唯一载荷。
  */
 struct ObjectStateEvent {
     /**
@@ -468,9 +436,8 @@ struct ObjectStateEvent {
      * 对象代。
      */
     std::uint64_t generation = 0;
-    /**
-     * 新状态。
-     */
+
+    /* 新状态（Reloaded 事件保持 Running）。 */
     ObjectState state = ObjectState::Unknown;
     /**
      * 每对象单调递增事件序号。
@@ -483,6 +450,9 @@ struct ObjectStateEvent {
 
     /* 错误码和相位，不包含自由文本。 */
     std::optional<ObjectError> error;
+
+    /* 事件类别。 */
+    ObjectEventKind kind = ObjectEventKind::StateChanged;
 };
 
 /**
@@ -499,8 +469,8 @@ using ObjectObserver = std::function<void(const ObjectStateEvent&)>;
  * @par 不负责
  * 不持有对象所有权；对象由 Registry 强持有并最终归 CoApp。
  * IsValid 只表示「对象仍登记且 generation 未变」，是观察值，不能据此随后
- * 解引用。Service 不提供解引用，Component 使用方必须经
- * ComponentHandle::lock() 保活对象，或以 Borrow() 获得资源使用租约。
+ * 解引用。控制面需通过 CoApp::GetComponent 取得强引用，服务/组件内部通过
+ * GetComponent 从冻结绑定表直接取得组件指针。
  */
 class ObjectHandle {
 public:
@@ -541,125 +511,6 @@ private:
 
     friend class detail::Registry;
     friend class ObjectBase;
-    friend class CoApp;
-    friend bool detail::IsComponentBound(const ObjectHandle&, std::uint64_t) noexcept;
-};
-
-namespace detail {
-struct ComponentBindingSnapshot : public bbt::co::CoRuntimeOnly {
-    ComponentBindingSnapshot() = default;
-    ComponentBindingSnapshot(ObjectHandle obj, std::weak_ptr<CoComponent> inst, std::uint64_t gen)
-        : object(std::move(obj)), instance(std::move(inst)), binding_generation(gen) {}
-
-    ObjectHandle object;
-    std::weak_ptr<CoComponent> instance;
-    std::uint64_t binding_generation = 0;
-};
-}
-
-/**
- * @brief 在借用期间访问组件。借用对象只能移动，析构时自动归还。
- * Get() 返回的引用不能留到归还后，也不能交给其他任务使用。
- * @tparam C 组件类型。
- */
-template <class C>
-class ComponentBorrow : public bbt::co::CoRuntimeOnly {
-public:
-    ComponentBorrow(ComponentBorrow&& o) noexcept;
-    ComponentBorrow& operator=(ComponentBorrow&& o) noexcept;
-    ~ComponentBorrow() noexcept;
-
-    ComponentBorrow(const ComponentBorrow&) = delete;
-    ComponentBorrow& operator=(const ComponentBorrow&) = delete;
-
-    /**
-     * @brief 立即归还借用；重复归还无效。
-     */
-    void Release() noexcept;
-
-    /**
-     * @brief 是否仍持有借用；归还或移出后为 false。
-     */
-    bool Valid() const noexcept { return m_obj != nullptr; }
-
-    /**
-     * @brief 借用失效或不在受管协程域时返回 nullptr；成功时指针只在借用有效期间可用。
-     */
-    C* TryGet() const noexcept {
-        if (!bbt::co::IsInCoroutineContext())
-            return nullptr;
-        return m_obj;
-    }
-
-    /**
-     * @brief 被借用的组件引用；不在受管协程域、已归还或已移出时抛出 std::logic_error。
-     */
-    C& Get() const;
-
-private:
-    ComponentBorrow(std::shared_ptr<detail::CoLeaseBase> binding_lease, C* obj);
-
-    /* binding lease 归还 Registry 的计数；组件对象由 Registry 持有。 */
-    std::shared_ptr<detail::CoLeaseBase> m_binding;
-    C* m_obj = nullptr;
-
-    template <class T>
-    friend result<ComponentBorrow<T>> detail::MakeComponentBorrow(
-        std::shared_ptr<detail::CoLeaseBase>, T*);
-};
-
-/**
- * @brief 类型化组件句柄。
- *
- * @par 职责
- * 记录发放时的组件实例和绑定代。
- *
- * @par 不负责
- * 不拥有 C；Borrow() 在 Registry 同一临界区内校验对象/绑定状态后才发 lease。
- * @tparam C 组件类型。
- */
-template <class C>
-class ComponentHandle : public bbt::co::CoRuntimeOnly {
-public:
-    ComponentHandle() = default;
-
-    /**
-     * @brief 组件对象的非拥有句柄。
-     */
-    ObjectHandle Object() const;
-    /**
-     * @brief 对象是否仍登记且 generation 未变。
-     */
-    bool IsValid() const noexcept;
-    /** @brief 发放本句柄的绑定代是否仍挂载。结果只代表查询时刻。 */
-    bool IsBound() const noexcept;
-
-    /**
-     * @brief 取得该实例的共享 owner，仅保证 C++ 对象寿命；域外返回 nullptr。
-     */
-    std::shared_ptr<C> lock() const noexcept;
-    /** @brief 发放本句柄的绑定代。 */
-    std::uint64_t BindingGeneration() const noexcept { return m_binding_gen; }
-
-    /**
-     * @brief 借用句柄指向的组件。
-     * @return 域外调用返回 InvalidContext；其余失败返回 Closed 或 Overloaded。
-     */
-    result<ComponentBorrow<C>> Borrow() const;
-
-private:
-    explicit ComponentHandle(detail::ComponentBindingSnapshot binding);
-
-    ObjectHandle m_object;
-    std::weak_ptr<CoComponent> m_instance;
-    std::uint64_t m_binding_gen = 0;
-
-    template <class T>
-    friend ComponentHandle<T> detail::MakeComponentHandle(
-        detail::ComponentBindingSnapshot);
-    /**
-     * 装配窗口借 Installed 依赖
-     */
     friend class CoApp;
 };
 
@@ -1022,13 +873,10 @@ struct CleanupInfo {
      */
     std::string phase;
 
-    /* 作为借用目标或发起方尚未归还的借用数，含退役绑定。 */
-    std::size_t pending_borrows = 0;
-
     /* 尚未退出的受管任务数。 */
     std::size_t pending_tasks = 0;
 
-    /* 尚未收口的 hook、绑定通知、入站执行和观察回调（含闭包析构）。 */
+    /* 尚未收口的 hook、入站执行和观察回调（含闭包析构）。 */
     std::size_t pending_callbacks = 0;
     /**
      * 稳定错误码。
@@ -1068,42 +916,6 @@ struct LifecycleFailure {
      * 本地脱敏说明。
      */
     std::string message;
-};
-
-/**
- * @brief 绑定/解绑事件值快照（OnBindingChanged 的载荷）。
- */
-struct BindingEvent {
-    /**
-     * 绑定发起方 id。
-     */
-    ObjectId subject_id;
-    /**
-     * 目标组件 id。
-     */
-    ObjectId target_id;
-    /**
-     * 目标对象代。
-     */
-    std::uint64_t generation = 0;
-    /**
-     * true=绑定发布，false=绑定已摘除。
-     */
-    bool bound = false;
-    /**
-     * 目标对象事件序号。
-     */
-    std::uint64_t revision = 0;
-    /**
-     * 事件时间。
-     */
-    std::chrono::system_clock::time_point observed_at;
-    /** 发起方对象代。 */
-    std::uint64_t subject_generation = 0;
-    /** 实际发生变更的绑定代。 */
-    std::uint64_t binding_generation = 0;
-    /** 业务查询使用的槽位名。 */
-    std::string slot;
 };
 
 }

@@ -256,16 +256,11 @@ public:
     fw::ServiceCaller Caller() const { return CreateServiceCaller(); }
 
     /**
-     * 旧 context().resource<R>(name) 的对应物：声明式组件绑定 + Borrow。
-     * 调用方必须在受管协程内（GetComponent/Borrow 的协程上下文要求）。
+     * 冻结绑定后直接返回组件指针（无锁、零堆分配）。
      */
     template <class R>
-    fw::result<fw::ComponentBorrow<R>> Bound(std::string_view name) {
-        auto h = GetComponent<R>(name);
-        if (!h)
-            return fw::result<fw::ComponentBorrow<R>>::err(
-                std::move(h.error()));
-        return h.value().Borrow();
+    fw::result<R*> Bound(std::string_view name) {
+        return GetComponent<R>(name);
     }
 
     static constexpr auto kRpcMethods = fw::RpcMethods(
@@ -441,9 +436,9 @@ bool RunInManagedCoroutine(F&& fn,
 BOOST_AUTO_TEST_SUITE(framework_f0)
 
 /**
- * Exercise the real local dispatcher before, during and after changing a role publication.
+ * Exercise the real local dispatcher with frozen role publication and verify runtime rebind rejection.
  */
-CO_TEST_CASE(component_role_publication_and_inflight_borrow) {
+CO_TEST_CASE(component_role_publication_and_inflight_dispatch) {
     using Clock = std::chrono::steady_clock;
     using Code = fw::ErrorCode;
     auto app = MakeLocalApp();
@@ -521,52 +516,38 @@ CO_TEST_CASE(component_role_publication_and_inflight_borrow) {
     BOOST_CHECK_EQUAL(static_cast<int>(proto.value().marker), 20);
     BOOST_REQUIRE(app->UnpublishMethod(target.value(), "query-proto"));
 
-    for (const bool rebind : {false, true}) {
-        struct HeldCall {
-            std::optional<fw::result<fw::CoRpcResp>> reply;
-            std::atomic<bool> done{false};
-        };
-        auto held = std::make_shared<HeldCall>();
-        old_gate->release.store(false);
-        old_gate->entered.store(false);
-        bool submitted = false;
-        g_scheduler->RegistCoroutineTask([held, call] {
-            held->reply = call("user-info", true);
-            held->done.store(true);
-        },
-                                         submitted);
-        BOOST_REQUIRE(submitted);
-        const auto until = Clock::now() + std::chrono::seconds(1);
-        while (!old_gate->entered.load() && !held->done.load() && Clock::now() < until)
-            bbtco_sleep(1);
-        BOOST_REQUIRE(old_gate->entered.load());
-        BOOST_CHECK(!held->done.load());
+    struct HeldCall {
+        std::optional<fw::result<fw::CoRpcResp>> reply;
+        std::atomic<bool> done{false};
+    };
+    auto held = std::make_shared<HeldCall>();
+    old_gate->release.store(false);
+    old_gate->entered.store(false);
+    bool submitted = false;
+    g_scheduler->RegistCoroutineTask([held, call] {
+        held->reply = call("user-info", true);
+        held->done.store(true);
+    },
+                                     submitted);
+    BOOST_REQUIRE(submitted);
+    const auto until = Clock::now() + std::chrono::seconds(1);
+    while (!old_gate->entered.load() && !held->done.load() && Clock::now() < until)
+        bbtco_sleep(1);
+    BOOST_REQUIRE(old_gate->entered.load());
+    BOOST_CHECK(!held->done.load());
 
-        if (rebind) {
-            BOOST_REQUIRE(bbt_co_await app->CoRebindRole(target.value(), "user_info", next.value()));
-            check_value(call("user-info"), 29);
-            const auto close = fw::LifecycleOptions{}.SetDeadline(Clock::now() + std::chrono::milliseconds(40));
-            reject(bbt_co_await app->CoUninstall(old.value(), close), Code::TimedOut);
-            BOOST_CHECK(!old_gate->destroyed.load());
-        } else {
-            BOOST_REQUIRE(app->UnpublishMethod(target.value(), "query-user-info"));
-            reject(call("user-info"), Code::NotFound);
-            const auto after = app->PublishedMethods(target.value());
-            BOOST_REQUIRE(after);
-            BOOST_CHECK(after.value().empty());
-            BOOST_CHECK_EQUAL(published.value().front().role, "user_info");
-        }
-        old_gate->release.store(true);
-        const auto done_by = Clock::now() + std::chrono::seconds(1);
-        while (!held->done.load() && Clock::now() < done_by)
-            bbtco_sleep(1);
-        BOOST_REQUIRE(held->done.load());
-        check_value(*held->reply, 17);
-        if (!rebind)
-            BOOST_REQUIRE(publish());
-    }
-    BOOST_REQUIRE(bbt_co_await app->CoUninstall(old.value()));
-    BOOST_CHECK(old_gate->destroyed.load());
+    reject(bbt_co_await app->CoStopObject(old.value()), Code::Overloaded);
+    reject(bbt_co_await app->CoUninstall(old.value()), Code::Overloaded);
+    BOOST_CHECK(!old_gate->destroyed.load());
+
+    BOOST_REQUIRE(app->UnpublishMethod(target.value(), "query-user-info"));
+    reject(call("user-info"), Code::NotFound);
+    old_gate->release.store(true);
+    const auto done_by = Clock::now() + std::chrono::seconds(1);
+    while (!held->done.load() && Clock::now() < done_by)
+        bbtco_sleep(1);
+    BOOST_REQUIRE(held->done.load());
+    check_value(*held->reply, 17);
     BOOST_REQUIRE(bbt_co_await app->CoStop());
 }
 
@@ -600,7 +581,6 @@ CO_TEST_CASE(unregistered_service_rejects_role_type_conflicts) {
         const auto after = app->InspectObject(service.value().Id());
         BOOST_REQUIRE(after && after.value().bindings.size() == 1);
         const auto& binding = after.value().bindings.front();
-        BOOST_CHECK(!binding.retiring);
         BOOST_CHECK_EQUAL(binding.target_id, a.value().Id());
         BOOST_CHECK_EQUAL(binding.binding_generation, before.value().bindings.front().binding_generation);
         const auto published = app->PublishedMethods(service.value());
@@ -608,9 +588,9 @@ CO_TEST_CASE(unregistered_service_rejects_role_type_conflicts) {
         BOOST_CHECK_EQUAL(published.value().front().method_name, method);
     };
 
-    const auto rebind = bbt_co_await app->CoRebindRole(service.value(), role, b.value());
-    BOOST_REQUIRE(!rebind);
-    BOOST_CHECK(rebind.error().code == Code::InvalidArgument);
+    const auto unbind = bbt_co_await app->CoUnbindRole(service.value(), role);
+    BOOST_REQUIRE(!unbind);
+    BOOST_CHECK(unbind.error().code == Code::InvalidArgument);
     check_preserved();
 
     /* 反向校验：角色已绑定 A 时，也不得发布 B 的方法。 */
@@ -683,23 +663,12 @@ CO_TEST_CASE(component_role_is_frozen_before_handler_entry) {
         BOOST_CHECK_EQUAL(decoded.value(), expected);
     };
 
-    std::optional<fw::result<void>> rebound;
-
-    /**
-     * 非本地 Concurrent 路径在进入 handler 前同步触发回调；
-     * 拒绝也会触发，所以先确认请求已接纳、未执行。
-     */
-    const auto first = bbt_co_await dispatcher.Dispatch(request("before-rebind"), [&] {
-        const auto stats = dispatcher.Stats();
-        if (stats.admitted_total == 1 && stats.started_total == 0 && stats.executing == 0)
-            rebound = bbt_co_await app->CoRebindRole(service.value(), "user_info", next.value());
-    });
-
-    BOOST_REQUIRE_MESSAGE(rebound.has_value(), (first ? std::string{"admission callback did not precede handler entry"}
-                                                      : first.error().message));
-    BOOST_REQUIRE_MESSAGE(static_cast<bool>(*rebound), (*rebound ? std::string{} : rebound->error().message));
+    const auto first = bbt_co_await dispatcher.Dispatch(request("frozen-role"));
     check_value(first, 17);
-    check_value(bbt_co_await dispatcher.Dispatch(request("after-rebind")), 29);
+    const auto rejected = bbt_co_await app->CoBindRole(service.value(), "user_info", next.value());
+    BOOST_REQUIRE(!rejected);
+    BOOST_CHECK(rejected.error().code == fw::ErrorCode::InvalidArgument);
+    check_value(bbt_co_await dispatcher.Dispatch(request("still-frozen")), 17);
     BOOST_REQUIRE(bbt_co_await app->CoStop());
 }
 
@@ -1007,24 +976,18 @@ CO_TEST_CASE(named_component_registration_and_lookup) {
     BOOST_REQUIRE(!duplicate);
     BOOST_CHECK(duplicate.error().code == fw::ErrorCode::InvalidArgument);
 
-    /**
-     * 启动后按名借到对应实例（同名共享、不同名隔离）；
-     * Borrow 要求组件 Running，故先 CoStart。
-     */
-    BOOST_REQUIRE(bbt_co_await app->CoStart());
+    /* 装配完成后按名取到对应实例（同名共享、不同名隔离）。 */
     auto svc_h = app->FindService("echo");
     BOOST_REQUIRE(svc_h);
-    auto primary = bbt_co_await app->CoBindComponent<DummyComponent>(
-        svc_h.value(), "primary");
-    auto replica = bbt_co_await app->CoBindComponent<DummyComponent>(
-        svc_h.value(), "replica");
-    BOOST_REQUIRE(primary && replica);
-    auto b1 = primary.value().Borrow();
-    auto b2 = replica.value().Borrow();
-    BOOST_REQUIRE(b1 && b2);
-    BOOST_TEST(b1.value().Get().Value() == 11);
-    BOOST_TEST(b2.value().Get().Value() == 22);
-    BOOST_CHECK(&b1.value().Get() != &b2.value().Get());
+    BOOST_REQUIRE(bbt_co_await app->CoBindComponent<DummyComponent>(svc_h.value(), "primary"));
+    BOOST_REQUIRE(bbt_co_await app->CoBindComponent<DummyComponent>(svc_h.value(), "replica"));
+    BOOST_REQUIRE(bbt_co_await app->CoStart());
+    auto p1 = app->GetComponent<DummyComponent>("primary");
+    auto p2 = app->GetComponent<DummyComponent>("replica");
+    BOOST_REQUIRE(p1 && p2);
+    BOOST_TEST(p1.value()->Value() == 11);
+    BOOST_TEST(p2.value()->Value() == 22);
+    BOOST_CHECK(p1.value().get() != p2.value().get());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

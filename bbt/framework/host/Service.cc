@@ -1,8 +1,6 @@
 /**
- * framework 受管对象基类实现：身份观察与当前绑定查询。
+ * framework 受管对象基类实现：身份观察、无锁绑定查找与轻量重载通知。
  */
-
-#include <mutex>
 
 #include <bbt/framework/CoApp.hpp>
 #include <bbt/framework/Component.hpp>
@@ -33,23 +31,31 @@ result<void> ObjectBase::_CheckGetComponentContext() {
     return result<void>::ok();
 }
 
-result<detail::ComponentBindingSnapshot>
-ObjectBase::_GetComponentLookup(const std::type_info& type,
-                                std::string_view name) const {
-    if (auto registry = m_handle.m_reg.lock()) {
-        std::lock_guard<std::mutex> lk(registry->Mutex());
-        auto [component, binding] = registry->FindBindingLocked(m_handle.Id(), &type, name);
-        if (component)
-            return result<detail::ComponentBindingSnapshot>::ok(
-                registry->SnapshotBindingLocked(*component, binding->generation));
+result<CoComponent*> ObjectBase::_GetComponentLookup(
+    const std::type_info& type, std::string_view role) const {
+    for (const auto& slot : m_bound_components) {
+        if (slot.role == role) {
+            if (!slot.type || *slot.type != type)
+                return result<CoComponent*>::err(MakeError(
+                    ErrorCode::InvalidArgument,
+                    "GetComponent: component bound to role '" + std::string(role) + "' has the wrong type"));
+            return result<CoComponent*>::ok(slot.component);
+        }
     }
-    return result<detail::ComponentBindingSnapshot>::err(MakeError(
+    return result<CoComponent*>::err(MakeError(
         ErrorCode::NotFound,
-        "GetComponent: component '" + std::string(name) + "' is not bound"));
+        "GetComponent: component '" + std::string(role) + "' is not bound"));
 }
 
 ObjectInfo CoComponent::Info() const {
     return _ObjectInfo();
+}
+
+bbt_co_async void CoComponent::NotifyReloaded(bbt::co::Deadline deadline) {
+    if (!bbt::co::IsInCoroutineContext())
+        return;
+    if (auto reg = detail::Registry::FromObjectHandle(_ObjectHandle()))
+        bbt_co_await reg->CoNotifyReloaded(_ObjectHandle(), deadline);
 }
 
 bbt_co_async result<std::shared_ptr<bbt::infra::net::ISource>> CoComponent::BorrowNetworkSource() const {

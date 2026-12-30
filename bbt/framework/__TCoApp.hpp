@@ -201,40 +201,42 @@ result<ObjectHandle> CoApp::FindComponent(
 }
 
 template <class C>
-bbt_co_async result<ComponentHandle<C>> CoApp::CoBindComponent(
+result<std::shared_ptr<C>> CoApp::GetComponent(
+    std::string_view name, const ComponentOptions& placement) const {
+    static_assert(std::is_base_of_v<CoComponent, C>,
+                  "GetComponent: C must derive from CoComponent");
+    auto r = _GetComponentByNameImpl(typeid(C), name, placement);
+    if (!r)
+        return result<std::shared_ptr<C>>::err(std::move(r.error()));
+    return result<std::shared_ptr<C>>::ok(std::static_pointer_cast<C>(std::move(r.value())));
+}
+
+template <class C>
+result<std::shared_ptr<C>> CoApp::GetComponent(const ObjectHandle& handle) const {
+    static_assert(std::is_base_of_v<CoComponent, C>,
+                  "GetComponent: C must derive from CoComponent");
+    auto r = _GetComponentByHandleImpl(typeid(C), handle);
+    if (!r)
+        return result<std::shared_ptr<C>>::err(std::move(r.error()));
+    return result<std::shared_ptr<C>>::ok(std::static_pointer_cast<C>(std::move(r.value())));
+}
+
+template <class C>
+bbt_co_async result<void> CoApp::CoBindComponent(
     const ObjectHandle& subject, std::string_view name,
     const ComponentOptions& placement) {
     return bbt_co_await CoBindComponent<C>(subject, name, name, placement);
 }
 
 template <class C>
-bbt_co_async result<ComponentHandle<C>> CoApp::CoBindComponent(
+bbt_co_async result<void> CoApp::CoBindComponent(
     const ObjectHandle& subject, std::string_view role, std::string_view target_name,
     const ComponentOptions& placement) {
     if (auto ctx = _CheckCoContext(); !ctx)
-        return result<ComponentHandle<C>>::err(std::move(ctx.error()));
+        return result<void>::err(std::move(ctx.error()));
     static_assert(std::is_base_of_v<CoComponent, C>,
                   "CoBindComponent: C must derive from CoComponent");
-    auto r = _BindNamedComponent(typeid(C), subject, role, target_name, placement, false);
-    if (!r)
-        return result<ComponentHandle<C>>::err(std::move(r.error()));
-    return result<ComponentHandle<C>>::ok(
-        detail::MakeComponentHandle<C>(std::move(r.value())));
-}
-
-template <class C>
-bbt_co_async result<ComponentHandle<C>> CoApp::CoRebindComponent(
-    const ObjectHandle& subject, std::string_view slot, std::string_view target_name,
-    const ComponentOptions& placement) {
-    if (auto ctx = _CheckCoContext(); !ctx)
-        return result<ComponentHandle<C>>::err(std::move(ctx.error()));
-    static_assert(std::is_base_of_v<CoComponent, C>,
-                  "CoRebindComponent: C must derive from CoComponent");
-    auto r = _BindNamedComponent(typeid(C), subject, slot, target_name, placement, true);
-    if (!r)
-        return result<ComponentHandle<C>>::err(std::move(r.error()));
-    return result<ComponentHandle<C>>::ok(
-        detail::MakeComponentHandle<C>(std::move(r.value())));
+    return _BindNamedComponent(typeid(C), subject, role, target_name, placement);
 }
 
 template <class C>
@@ -245,18 +247,7 @@ bbt_co_async result<void> CoApp::CoUnbindComponent(
         return result<void>::err(std::move(ctx.error()));
     static_assert(std::is_base_of_v<CoComponent, C>,
                   "CoUnbindComponent: C must derive from CoComponent");
-    return bbt_co_await _UnbindComponentImpl(&typeid(C), subject, slot, &placement, nullptr);
-}
-
-template <class C>
-bbt_co_async result<void> CoApp::CoUnbindComponent(
-    const ObjectHandle& subject, std::string_view name,
-    const ComponentOptions& placement, const LifecycleOptions& life) {
-    if (auto ctx = _CheckCoContext(); !ctx)
-        return result<void>::err(std::move(ctx.error()));
-    static_assert(std::is_base_of_v<CoComponent, C>,
-                  "CoUnbindComponent: C must derive from CoComponent");
-    return bbt_co_await _UnbindComponentImpl(&typeid(C), subject, name, &placement, &life);
+    return _UnbindComponentImpl(&typeid(C), subject, slot, &placement);
 }
 
 }

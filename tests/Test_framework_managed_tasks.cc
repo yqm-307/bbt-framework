@@ -144,15 +144,10 @@ protected:
                 trace->on_entered(token);
             if constexpr (std::is_same_v<Base, fw::CoComponent>) {
                 const auto sample = [this] {
-                    auto borrowed = this->template BorrowComponent<SharedValue>("value");
-                    return borrowed ? borrowed.value().Get().Value() : -1;
+                    auto comp = this->template GetComponent<SharedValue>("value");
+                    return comp ? comp.value()->Value() : -1;
                 };
                 trace->first_value = sample();
-                if (!trace->fail_first) {
-                    bbt_co_await WaitUntil([&] { return trace->resample || token.IsStopRequested(); });
-                    if (trace->resample)
-                        trace->rebound_value = sample();
-                }
             }
             const auto result = bbt_co_await token.CoWaitStop(std::chrono::steady_clock::now() + 6s);
             trace->stopped = result == co::WaitStatus::Completed && token.IsStopRequested();
@@ -214,10 +209,8 @@ bbt_co_async void VerifyPublicStartupTasks(bool fail_first) {
     }));
     REQUIRE_TASK(worker_trace->first_value == 17);
     if (!fail_first) {
-        REQUIRE_TASK(bbt_co_await app->CoRebindRole(worker.value(), "value", next.value()));
-        worker_trace->resample = true;
-        REQUIRE_TASK(bbt_co_await WaitUntil([&] { return worker_trace->rebound_value != 0; }));
-        REQUIRE_TASK(worker_trace->rebound_value == 29);
+        const auto rejected = bbt_co_await app->CoBindRole(worker.value(), "value", next.value());
+        REQUIRE_TASK(!rejected && rejected.error().code == fw::ErrorCode::InvalidArgument);
         REQUIRE_TASK(StateOf(old.value()) == fw::ObjectState::Running);
     }
     REQUIRE_TASK(bbt_co_await app->CoStop(Deadline(2s)));

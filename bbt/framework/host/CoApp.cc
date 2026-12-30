@@ -5,9 +5,6 @@
  * 使用；任何锁外 hook/事件派发/析构都只携带 ObjectId 与对象 owner（
  * shared_ptr<void> 的 callback lease），回到锁内再 FindEntry 重查——deque
  * erase 会使全部指针/引用失效。
- *
- * 锁外业务代码访问纪律：owner 保证 C++ 对象寿命；绑定通知还需在锁内
- * 取得回调资格，保证收口等通知的真实终态，不能只靠 shared_ptr。
  */
 
 #include <algorithm>
@@ -112,16 +109,6 @@ bool IsStopState(AppState state) {
 bool IsActiveOrPausingState(ObjectState state) noexcept {
     return state == ObjectState::Starting || state == ObjectState::Running ||
            state == ObjectState::Pausing || state == ObjectState::Paused;
-}
-
-ObjectBase* ToObjectBase(ObjectKind kind, void* raw) noexcept {
-    if (!raw)
-        return nullptr;
-    if (kind == ObjectKind::Service)
-        return static_cast<CoServiceBase*>(raw);
-    if (kind == ObjectKind::Component)
-        return static_cast<CoComponent*>(raw);
-    return nullptr;
 }
 
 /**
@@ -605,8 +592,7 @@ result<void> CoApp::_CheckCoContext() const {
     if (co == 0)
         return result<void>::err(MakeError(ErrorCode::InvalidContext,
                                            "lifecycle: Co* entry points require a managed coroutine context"));
-    if (m_hook_co->load(std::memory_order_acquire) == co ||
-        m_registry->InBindingCallback(co))
+    if (m_hook_co->load(std::memory_order_acquire) == co)
         return result<void>::err(MakeError(ErrorCode::InvalidContext,
                                            "lifecycle: a lifecycle entry point called by its own hook would wait on itself"));
     return result<void>::ok();
@@ -941,6 +927,8 @@ bbt_co_async result<ObjectKind> CoApp::_BeginObjectTransition(const ObjectHandle
                 *dependency_rejected = true;
             return result<ObjectKind>::err(std::move(valid.error()));
         }
+    } else if (kind == ObjectKind::Component && m_registry->HasUnpausedBindingUsersLocked(*entry)) {
+        return result<ObjectKind>::err(MakeError(ErrorCode::Overloaded, "PauseObject: active binding users remain"));
     }
     if (start || pause) {
         if (start && kind == ObjectKind::Service) {
@@ -1561,26 +1549,6 @@ bbt_co_async result<void> CoApp::_FinishObject(const ObjectId& id, bbt::co::Dead
     return result<void>::ok();
 }
 
-void CoApp::_NotifyBindingChanged(ObjectKind kind, ObjectBase* subj,
-                                  const BindingEvent& be, const char* op) {
-    try {
-        if (kind == ObjectKind::Service)
-            static_cast<CoServiceBase*>(subj)->OnBindingChanged(be);
-        else if (kind == ObjectKind::Component)
-            static_cast<CoComponent*>(subj)->OnBindingChanged(be);
-    } catch (...) {
-        LifecycleFailure f;
-        f.object_id = be.subject_id;
-        f.operation = op;
-        f.phase = "binding_changed_hook";
-        f.code = ErrorCode::InternalError;
-        f.at = std::chrono::system_clock::now();
-        f.message = "OnBindingChanged threw";
-        std::unique_lock<std::mutex> lk(m_registry->Mutex());
-        m_registry->RecordFailure(std::move(f));
-    }
-}
-
 bbt_co_async result<void> CoApp::_DrainObject(const ObjectId& id, bbt::co::Deadline deadline,
                                               const char* operation, ObjectState incomplete) {
     m_registry->RequestObjectTaskStop(id);
@@ -1596,14 +1564,6 @@ bbt_co_async result<void> CoApp::_DrainObject(const ObjectId& id, bbt::co::Deadl
         bbt_co_await _AbortDestroy(id, operation, "observer_drain", r.error(), incomplete);
         return r;
     }
-    if (auto r = bbt_co_await m_registry->WaitBorrowsDrained(id, deadline); !r) {
-        bbt_co_await _AbortDestroy(id, operation, "borrow_drain", r.error(), incomplete);
-        return r;
-    }
-    if (auto r = bbt_co_await m_registry->DrainSubjectBorrows(id, deadline); !r) {
-        bbt_co_await _AbortDestroy(id, operation, "borrow_drain", r.error(), incomplete);
-        return r;
-    }
     return result<void>::ok();
 }
 
@@ -1612,7 +1572,6 @@ bbt_co_async void CoApp::_FinishStop(const ObjectId& id, bbt::co::Deadline deadl
     {
         std::lock_guard lock(m_registry->Mutex());
         auto* entry = m_registry->FindEntryLocked(id);
-        m_registry->ReleaseCleanupDependenciesLocked(id);
         entry->destroy_phase.clear();
         m_registry->EndOpLocked(*entry);
         events = m_registry->SetStateLocked(*entry, ObjectState::Stopped);
@@ -1634,7 +1593,7 @@ bbt_co_async result<void> CoApp::_DestroyService(const ObjectId& id,
     {
         std::unique_lock publication_lock(m_net->publication_mutex);
         std::unique_lock<std::mutex> lk(m_registry->Mutex());
-        auto r = m_registry->BeginDestroyLocked(id);
+        auto r = m_registry->BeginDestroyLocked(id, retain);
         if (!r)
             return result<void>::err(std::move(r.error()));
         acquired = true;
@@ -1642,7 +1601,6 @@ bbt_co_async result<void> CoApp::_DestroyService(const ObjectId& id,
         const auto service_address = e->service_address;
         uninstall_hook_done = e->uninstall_hook_done;
         e->destroy_phase = operation;
-        m_registry->RetireSubjectBindingsLocked(id);
         m_registry->RevokeObserversOfLocked(id);
         auto ev = m_registry->SetStateLocked(*e, uninstall ? ObjectState::Uninstalling : ObjectState::Stopping);
         lk.unlock();
@@ -1667,7 +1625,7 @@ bbt_co_async result<void> CoApp::_DestroyService(const ObjectId& id,
     }
     if (!retain) {
         std::lock_guard lk(m_registry->Mutex());
-        m_registry->ReleaseCleanupDependenciesLocked(id);
+        m_registry->RemoveSubjectBindingsLocked(id);
     }
     return result<void>::ok();
 }
@@ -1712,7 +1670,7 @@ bbt_co_async result<void> CoApp::_DestroyComponent(const ObjectId& id,
             return result<void>::ok();
         if (e && retain && e->state == ObjectState::Stopped)
             return result<void>::ok();
-        auto r = m_registry->BeginDestroyLocked(id);
+        auto r = m_registry->BeginDestroyLocked(id, retain);
         if (!r) {
             if (!uninstall && e && e->op_in_progress && e->destroy_phase.empty())
                 e->destroy_phase = operation;
@@ -1720,7 +1678,6 @@ bbt_co_async result<void> CoApp::_DestroyComponent(const ObjectId& id,
         }
         acquired = true;
         e->destroy_phase = operation;
-        m_registry->RetireSubjectBindingsLocked(id);
         m_registry->RevokeObserversOfLocked(id);
         auto ev = m_registry->SetStateLocked(*e, uninstall ? ObjectState::Uninstalling : ObjectState::Stopping);
         lk.unlock();
@@ -1738,6 +1695,10 @@ bbt_co_async result<void> CoApp::_DestroyComponent(const ObjectId& id,
         bbt_co_await _FinishStop(id, deadline);
     } else {
         _RunVoidHook(id, &CoComponent::OnUninstall, "uninstall");
+        {
+            std::lock_guard lk(m_registry->Mutex());
+            m_registry->RemoveSubjectBindingsLocked(id);
+        }
         return bbt_co_await _FinishObject(id, deadline, operation, incomplete);
     }
     return result<void>::ok();
@@ -2231,7 +2192,7 @@ bbt_co_async result<ObjectHandle> CoApp::_InstallServiceImpl(
         bbt_co_await m_registry->CoDispatchEvents(std::move(ev));
     }
 
-    if (auto r = bbt_co_await _ApplyServiceBindings(svc_handle, service_options.ComponentBindings(), service_options.Life());
+    if (auto r = _ApplyServiceBindings(svc_handle, service_options.ComponentBindings());
         !r) {
         bbt_co_await m_registry->CoSetStateAndDispatch(
             id, ObjectState::InstallFailed,
@@ -2251,17 +2212,16 @@ bbt_co_async result<ObjectHandle> CoApp::_InstallServiceImpl(
     return Installed::ok(std::move(svc_handle));
 }
 
-bbt_co_async result<void> CoApp::_ApplyServiceBindings(
+result<void> CoApp::_ApplyServiceBindings(
     const ObjectHandle& svc_handle,
-    const std::vector<detail::ComponentBindingDecl>& decls,
-    const LifecycleOptions& life) {
+    const std::vector<detail::ComponentBindingDecl>& decls) {
     std::vector<const detail::ComponentBindingDecl*> done;
     const ComponentOptions shared;
     for (const auto& d : decls) {
-        auto r = _BindNamedComponent(*d.component_type, svc_handle, d.role, d.name, shared, false);
+        auto r = _BindNamedComponent(*d.component_type, svc_handle, d.role, d.name, shared);
         if (!r) {
             for (const auto* x : done)
-                (void)bbt_co_await _UnbindComponentImpl(x->component_type, svc_handle, x->role, &shared, &life);
+                (void)_UnbindComponentImpl(x->component_type, svc_handle, x->role, &shared);
             return result<void>::err(std::move(r.error()));
         }
         done.push_back(&d);
@@ -2335,39 +2295,55 @@ bbt_co_async result<void> CoApp::_CloseService(const ObjectId& id, bbt::co::Dead
     return finish_result;
 }
 
-namespace {
-BindingEvent MakeBindingEvent(const detail::RegistryEntry& subject,
-                              const detail::RegistryEntry& target,
-                              std::string_view slot, std::uint64_t binding_generation,
-                              bool bound) {
-    BindingEvent event;
-    event.subject_id = subject.id;
-    event.subject_generation = subject.generation;
-    event.target_id = target.id;
-    event.generation = target.generation;
-    event.binding_generation = binding_generation;
-    event.slot = slot;
-    event.bound = bound;
-    event.revision = target.revision;
-    event.observed_at = std::chrono::system_clock::now();
-    return event;
-}
+result<std::shared_ptr<CoComponent>> CoApp::_GetComponentByNameImpl(
+    const std::type_info& ctype, std::string_view name,
+    const ComponentOptions& placement) const {
+    using Result = result<std::shared_ptr<CoComponent>>;
+    if (!bbt::co::IsInCoroutineContext())
+        return Result::err(MakeError(ErrorCode::InvalidContext, "GetComponent requires coroutine context"));
+    std::lock_guard<std::mutex> lk(m_registry->Mutex());
+    ObjectId owner_id;
+    if (auto r = _ValidateOwnerLocked(placement, &owner_id); !r)
+        return Result::err(std::move(r.error()));
+    if (auto* entry = m_registry->FindComponentLocked(placement.Scope(), owner_id, ctype, name))
+        return Result::ok(std::static_pointer_cast<CoComponent>(entry->object));
+    auto any = m_registry->FindUntypedComponentLocked(placement.Scope(), owner_id, name);
+    if (any)
+        return Result::err(MakeError(ErrorCode::InvalidArgument,
+                                     "GetComponent: component '" + std::string(name) + "' has the wrong type"));
+    if (any.error().code == ErrorCode::InvalidArgument)
+        return Result::err(std::move(any.error()));
+    return Result::err(MakeError(ErrorCode::NotFound,
+                                 "GetComponent: component '" + std::string(name) + "' not found"));
 }
 
-result<detail::ComponentBindingSnapshot> CoApp::_BindNamedComponent(
+result<std::shared_ptr<CoComponent>> CoApp::_GetComponentByHandleImpl(
+    const std::type_info& ctype, const ObjectHandle& handle) const {
+    using Result = result<std::shared_ptr<CoComponent>>;
+    if (!bbt::co::IsInCoroutineContext())
+        return Result::err(MakeError(ErrorCode::InvalidContext, "GetComponent requires coroutine context"));
+    std::lock_guard<std::mutex> lk(m_registry->Mutex());
+    auto resolved = m_registry->ResolveHandleLocked(handle);
+    if (!resolved)
+        return Result::err(std::move(resolved.error()));
+    auto* entry = resolved.value();
+    if (entry->kind != ObjectKind::Component || !entry->object)
+        return Result::err(MakeError(ErrorCode::InvalidArgument, "GetComponent: handle is not a component"));
+    if (*entry->object_type != ctype)
+        return Result::err(MakeError(ErrorCode::InvalidArgument, "GetComponent: component handle has the wrong type"));
+    return Result::ok(std::static_pointer_cast<CoComponent>(entry->object));
+}
+
+result<void> CoApp::_BindNamedComponent(
     const std::type_info& ctype, const ObjectHandle& subject, std::string_view role,
-    std::string_view target_name,
-    const ComponentOptions& placement, bool replace) {
-    return _BindRoleImpl(subject, role, replace, nullptr, &ctype, target_name, &placement);
+    std::string_view target_name, const ComponentOptions& placement) {
+    return _BindRoleImpl(subject, role, nullptr, &ctype, target_name, &placement);
 }
 
 bbt_co_async result<void> CoApp::CoBindRole(const ObjectHandle& subject, std::string_view role, const ObjectHandle& target) {
     if (auto ctx = _CheckCoContext(); !ctx)
         return ctx;
-    auto bound = _BindRoleImpl(subject, role, false, &target);
-    if (!bound)
-        return result<void>::err(std::move(bound.error()));
-    return result<void>::ok();
+    return _BindRoleImpl(subject, role, &target);
 }
 
 bbt_co_async result<void> CoApp::CoBindRoleById(
@@ -2383,239 +2359,155 @@ bbt_co_async result<void> CoApp::CoBindRoleById(
     return bbt_co_await CoBindRole(subject.value(), role, target.value());
 }
 
-bbt_co_async result<void> CoApp::CoRebindRole(const ObjectHandle& subject, std::string_view role, const ObjectHandle& new_target) {
+bbt_co_async result<void> CoApp::CoUnbindRole(const ObjectHandle& subject, std::string_view role) {
     if (auto ctx = _CheckCoContext(); !ctx)
         return ctx;
-    auto bound = _BindRoleImpl(subject, role, true, &new_target);
+    return _UnbindComponentImpl(nullptr, subject, role, nullptr);
+}
+
+result<void> CoApp::_BindRoleImpl(
+    const ObjectHandle& subject, std::string_view role,
+    const ObjectHandle* target_handle, const std::type_info* named_type,
+    std::string_view target_name, const ComponentOptions* placement) {
+    std::lock_guard publication_lock(m_net->publication_mutex);
+    std::lock_guard<std::mutex> lk(m_registry->Mutex());
+    if (IsStopState(m_state.load()))
+        return result<void>::err(MakeError(ErrorCode::Closed, "BindComponent: app is stopping or stopped"));
+    if (role.empty())
+        return result<void>::err(MakeError(ErrorCode::InvalidArgument, "BindRole: empty role"));
+    auto resolved_subject = m_registry->ResolveHandleLocked(subject);
+    if (!resolved_subject)
+        return result<void>::err(std::move(resolved_subject.error()));
+    auto* subj = resolved_subject.value();
+    if (subj->kind == ObjectKind::App || !subj->object)
+        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
+                                           "BindComponent: subject must be an object instance"));
+    if (subj->state == ObjectState::Stopping || subj->state == ObjectState::Uninstalling ||
+        subj->state == ObjectState::StopIncomplete || subj->state == ObjectState::UninstallIncomplete ||
+        subj->state == ObjectState::Destroyed || subj->state == ObjectState::Invalidated ||
+        (subj->gate_closed && subj->state != ObjectState::Stopped))
+        return result<void>::err(MakeError(ErrorCode::Closed,
+                                           "BindComponent: subject is closing"));
+    if (IsActiveOrPausingState(subj->state))
+        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
+                                           "BindRole: topology is frozen while subject is active or paused"));
+    if (subj->op_in_progress && subj->state != ObjectState::Installing)
+        return result<void>::err(MakeError(ErrorCode::Overloaded,
+                                           "BindRole: subject operation in progress"));
+
+    const auto service_allows = [&](const std::type_info& type) {
+        return subj->kind != ObjectKind::Service ||
+               static_cast<CoServiceBase*>(subj->object.get())->_AllowsComponent(type);
+    };
+    const auto disallowed_type = [&] {
+        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
+                                           "BindRole: component type is not in the service's allowed set for role '" + std::string(role) + "'"));
+    };
+    detail::RegistryEntry* target;
+    if (target_handle) {
+        auto resolved_target = m_registry->ResolveHandleLocked(*target_handle);
+        if (!resolved_target)
+            return result<void>::err(std::move(resolved_target.error()));
+        target = resolved_target.value();
+    } else {
+        if (!service_allows(*named_type))
+            return disallowed_type();
+        ObjectId owner_id;
+        if (auto r = _ValidateOwnerLocked(*placement, &owner_id); !r)
+            return result<void>::err(std::move(r.error()));
+        target = m_registry->FindComponentLocked(placement->Scope(), owner_id, *named_type, target_name);
+        if (!target)
+            return result<void>::err(MakeError(ErrorCode::NotFound, "BindRole: component instance not found: '" + std::string(target_name) + "'"));
+    }
+    if (target->kind != ObjectKind::Component || !target->object)
+        return result<void>::err(MakeError(ErrorCode::InvalidArgument, "BindRole: target must be a component instance"));
+
+    const auto* dependency = m_registry->FindDependencyLocked(*subj, role);
+    if (subj->type_info) {
+        if (!dependency)
+            return result<void>::err(MakeError(ErrorCode::InvalidArgument, "BindRole: undeclared role '" + std::string(role) + "'"));
+        if ((dependency->cpp_type && *dependency->cpp_type != *target->object_type) ||
+            (!dependency->type_key.empty() &&
+             (!target->type_info || dependency->type_key != target->type_info->type_key)))
+            return result<void>::err(MakeError(ErrorCode::InvalidArgument,
+                                               "BindRole: target '" + target->name + "' has the wrong type for role '" + std::string(role) + "'"));
+    }
+    if (subj->kind == ObjectKind::Service) {
+        const auto description = m_net->service_descriptions.find(subj->id);
+        if (description == m_net->service_descriptions.end())
+            return result<void>::err(MakeError(ErrorCode::Closed, "BindRole: service is closed"));
+        if (!description->second->table->AllowsRole(role, *target->object_type))
+            return result<void>::err(MakeError(ErrorCode::InvalidArgument,
+                                               "BindRole: type conflicts with published role '" + std::string(role) + "'"));
+    }
+    if (target_handle && !service_allows(*target->object_type))
+        return disallowed_type();
+    const auto owner_closed = [&](const detail::RegistryEntry& entry) {
+        if (entry.scope == ComponentScope::App)
+            return false;
+        const auto* owner = m_registry->FindEntryLocked(entry.owner_id);
+        return !owner || owner->gate_closed;
+    };
+    if (owner_closed(*subj) || owner_closed(*target))
+        return result<void>::err(MakeError(ErrorCode::Closed, "BindComponent: scope owner is closing"));
+    if (target->scope != ComponentScope::App && target->owner_id != subj->id &&
+        (subj->kind != ObjectKind::Component || subj->scope != target->scope ||
+         subj->owner_id != target->owner_id))
+        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
+                                           "BindComponent: component is outside the subject's scope"));
+    auto [previous, previous_binding] = m_registry->FindBindingLocked(subj->id, nullptr, role);
+    if (previous)
+        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
+                                           "BindRole: role already bound: '" + std::string(role) + "'"));
+    if (subj->kind == ObjectKind::Component) {
+        auto cycle = _FindDependencyCycleLocked(subj->id, target->id);
+        if (!cycle.empty())
+            return result<void>::err(MakeError(ErrorCode::InvalidArgument, "BindRole: dependency cycle: " + cycle));
+    }
+
+    auto bound = m_registry->BindLocked(*target, *subj, role);
     if (!bound)
         return result<void>::err(std::move(bound.error()));
     return result<void>::ok();
 }
 
-bbt_co_async result<void> CoApp::CoUnbindRole(const ObjectHandle& subject, std::string_view role, const LifecycleOptions& life) {
-    if (auto ctx = _CheckCoContext(); !ctx)
-        return ctx;
-    return bbt_co_await _UnbindComponentImpl(nullptr, subject, role, nullptr, &life);
-}
-
-result<detail::ComponentBindingSnapshot> CoApp::_BindRoleImpl(
-    const ObjectHandle& subject, std::string_view role, bool replace,
-    const ObjectHandle* target_handle, const std::type_info* named_type,
-    std::string_view target_name, const ComponentOptions* placement) {
-    using BindResult = result<detail::ComponentBindingSnapshot>;
-
-    detail::ComponentBindingSnapshot snapshot;
-    BindingEvent bound;
-    std::optional<BindingEvent> removed;
-    const auto co = bbt::co::GetLocalCoroutineId();
-    std::shared_ptr<void> subject_owner;
-    ObjectKind subject_kind;
-    auto release = boost::scope::make_scope_exit([&] {
-        if (subject_owner)
-            m_registry->ReleaseBindingCallback(bound.subject_id, co);
-    });
-    {
-        std::lock_guard publication_lock(m_net->publication_mutex);
-        std::lock_guard<std::mutex> lk(m_registry->Mutex());
-        if (IsStopState(m_state.load()))
-            return BindResult::err(MakeError(ErrorCode::Closed, "BindComponent: app is stopping or stopped"));
-        if (role.empty())
-            return BindResult::err(MakeError(ErrorCode::InvalidArgument, "BindRole: empty role"));
-        auto resolved_subject = m_registry->ResolveHandleLocked(subject);
-        if (!resolved_subject)
-            return BindResult::err(std::move(resolved_subject.error()));
-        auto* subj = resolved_subject.value();
-        if (subj->kind == ObjectKind::App || !subj->object)
-            return BindResult::err(MakeError(ErrorCode::InvalidArgument,
-                                             "BindComponent: subject must be an object instance"));
-        const auto service_allows = [&](const std::type_info& type) {
-            return subj->kind != ObjectKind::Service ||
-                   static_cast<CoServiceBase*>(subj->object.get())->_AllowsComponent(type);
-        };
-        const auto disallowed_type = [&] {
-            return BindResult::err(MakeError(ErrorCode::InvalidArgument,
-                                             "BindRole: component type is not in the service's allowed set for role '" + std::string(role) + "'"));
-        };
-        detail::RegistryEntry* target;
-        if (target_handle) {
-            auto resolved_target = m_registry->ResolveHandleLocked(*target_handle);
-            if (!resolved_target)
-                return BindResult::err(std::move(resolved_target.error()));
-            target = resolved_target.value();
-        } else {
-            if (!service_allows(*named_type))
-                return disallowed_type();
-            ObjectId owner_id;
-            if (auto r = _ValidateOwnerLocked(*placement, &owner_id); !r)
-                return BindResult::err(std::move(r.error()));
-            target = m_registry->FindComponentLocked(placement->Scope(), owner_id, *named_type, target_name);
-            if (!target)
-                return BindResult::err(MakeError(ErrorCode::NotFound, "BindRole: component instance not found: '" + std::string(target_name) + "'"));
-        }
-        if (target->kind != ObjectKind::Component || !target->object)
-            return BindResult::err(MakeError(ErrorCode::InvalidArgument, "BindRole: target must be a component instance"));
-
-        const auto* dependency = m_registry->FindDependencyLocked(*subj, role);
-        if (subj->type_info) {
-            if (!dependency)
-                return BindResult::err(MakeError(ErrorCode::InvalidArgument, "BindRole: undeclared role '" + std::string(role) + "'"));
-            if ((dependency->cpp_type && *dependency->cpp_type != *target->object_type) ||
-                (!dependency->type_key.empty() &&
-                 (!target->type_info || dependency->type_key != target->type_info->type_key)))
-                return BindResult::err(MakeError(ErrorCode::InvalidArgument,
-                                                 "BindRole: target '" + target->name + "' has the wrong type for role '" + std::string(role) + "'"));
-        }
-        if (subj->kind == ObjectKind::Service) {
-            const auto description = m_net->service_descriptions.find(subj->id);
-            if (description == m_net->service_descriptions.end())
-                return BindResult::err(MakeError(ErrorCode::Closed, "BindRole: service is closed"));
-            if (!description->second->table->AllowsRole(role, *target->object_type))
-                return BindResult::err(MakeError(ErrorCode::InvalidArgument,
-                                                 "BindRole: type conflicts with published role '" + std::string(role) + "'"));
-        }
-        if (IsActiveOrPausingState(subj->state) &&
-            target->state != ObjectState::Running &&
-            !(subj->state == ObjectState::Paused && target->state == ObjectState::Paused))
-            return BindResult::err(MakeError(ErrorCode::InvalidArgument, "BindRole: target is not ready for role '" + std::string(role) + "'"));
-        if (target_handle && !service_allows(*target->object_type))
-            return disallowed_type();
-        const auto owner_closed = [&](const detail::RegistryEntry& entry) {
-            if (entry.scope == ComponentScope::App)
-                return false;
-            const auto* owner = m_registry->FindEntryLocked(entry.owner_id);
-            return !owner || owner->gate_closed;
-        };
-        if (owner_closed(*subj) || owner_closed(*target))
-            return BindResult::err(MakeError(ErrorCode::Closed, "BindComponent: scope owner is closing"));
-        if (target->scope != ComponentScope::App && target->owner_id != subj->id &&
-            (subj->kind != ObjectKind::Component || subj->scope != target->scope ||
-             subj->owner_id != target->owner_id))
-            return BindResult::err(MakeError(ErrorCode::InvalidArgument,
-                                             "BindComponent: component is outside the subject's scope"));
-        auto [previous, previous_binding] = m_registry->FindBindingLocked(subj->id, nullptr, role);
-        if (!replace && previous)
-            return BindResult::err(MakeError(ErrorCode::InvalidArgument,
-                                             "BindRole: role already bound: '" + std::string(role) + "'"));
-        if (replace && (!previous || (named_type && *previous->object_type != *named_type)))
-            return BindResult::err(MakeError(ErrorCode::NotFound, "RebindRole: matching binding not found for role '" + std::string(role) + "'"));
-        if (previous == target)
-            return BindResult::err(MakeError(ErrorCode::InvalidArgument,
-                                             "RebindRole: role already points to target '" + target->name + "'"));
-        if (subj->kind == ObjectKind::Component) {
-            auto cycle = _FindDependencyCycleLocked(subj->id, target->id);
-            if (!cycle.empty())
-                return BindResult::err(MakeError(ErrorCode::InvalidArgument, "BindRole: dependency cycle: " + cycle));
-        }
-
-        snapshot = m_registry->SnapshotBindingLocked(*target, 0);
-        bound = MakeBindingEvent(*subj, *target, role, 0, true);
-        if (previous)
-            removed = MakeBindingEvent(*subj, *previous, role, previous_binding->generation, false);
-        if (subj->gate_closed)
-            return BindResult::err(MakeError(ErrorCode::Closed, "BindComponent: subject is closing"));
-        m_registry->AcquireBindingCallbackLocked(*subj, co);
-        subject_owner = subj->object;
-        subject_kind = subj->kind;
-        auto generation = m_registry->BindLocked(*target, *subj, role, previous, previous_binding);
-        if (!generation)
-            return BindResult::err(std::move(generation.error()));
-        snapshot.binding_generation = generation.value();
-        bound.binding_generation = generation.value();
-    }
-    if (removed)
-        _NotifyBindingChanged(subject_kind, ToObjectBase(subject_kind, subject_owner.get()), *removed, "rebind");
-    _NotifyBindingChanged(subject_kind, ToObjectBase(subject_kind, subject_owner.get()), bound, replace ? "rebind" : "bind");
-    return BindResult::ok(std::move(snapshot));
-}
-
-bbt_co_async result<void> CoApp::_UnbindComponentImpl(
+result<void> CoApp::_UnbindComponentImpl(
     const std::type_info* ctype, const ObjectHandle& subject,
-    std::string_view slot, const ComponentOptions* placement,
-    const LifecycleOptions* drain) {
+    std::string_view slot, const ComponentOptions* placement) {
     if (slot.empty())
         return result<void>::err(MakeError(ErrorCode::InvalidArgument, "UnbindRole: empty role"));
 
-    BindingEvent removed;
-    const auto co = bbt::co::GetLocalCoroutineId();
-    std::shared_ptr<void> subject_owner;
-    ObjectKind subject_kind;
-    auto release = boost::scope::make_scope_exit([&] {
-        if (subject_owner)
-            m_registry->ReleaseBindingCallback(removed.subject_id, co);
-    });
-    const auto qualify_locked = [&](detail::RegistryEntry& subj) {
-        if (!subj.gate_closed) {
-            m_registry->AcquireBindingCallbackLocked(subj, co);
-            subject_owner = subj.object;
-            subject_kind = subj.kind;
-        }
-    };
-    {
-        std::lock_guard<std::mutex> lk(m_registry->Mutex());
-        auto resolved = m_registry->ResolveHandleLocked(subject);
-        if (!resolved)
-            return result<void>::err(std::move(resolved.error()));
-        auto* subj = resolved.value();
-        if (subj->kind == ObjectKind::App || !subj->object)
-            return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                               "UnbindComponent: subject must be an object instance"));
+    std::lock_guard<std::mutex> lk(m_registry->Mutex());
+    auto resolved = m_registry->ResolveHandleLocked(subject);
+    if (!resolved)
+        return result<void>::err(std::move(resolved.error()));
+    auto* subj = resolved.value();
+    if (subj->kind == ObjectKind::App || !subj->object)
+        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
+                                           "UnbindComponent: subject must be an object instance"));
+    if (subj->state == ObjectState::Stopping || subj->state == ObjectState::Uninstalling ||
+        subj->state == ObjectState::StopIncomplete || subj->state == ObjectState::UninstallIncomplete ||
+        subj->state == ObjectState::Destroyed || subj->state == ObjectState::Invalidated ||
+        (subj->gate_closed && subj->state != ObjectState::Stopped))
+        return result<void>::err(MakeError(ErrorCode::Closed,
+                                           "UnbindRole: subject is closing"));
+    if (IsActiveOrPausingState(subj->state))
+        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
+                                           "UnbindRole: topology is frozen while subject is active or paused"));
+    if (subj->op_in_progress && subj->state != ObjectState::Installing)
+        return result<void>::err(MakeError(ErrorCode::Overloaded,
+                                           "UnbindRole: subject operation in progress"));
 
-        if (placement) {
-            ObjectId owner_id;
-            if (auto r = _ValidateOwnerLocked(*placement, &owner_id); !r)
-                return r;
-        }
-
-        /**
-         * 先续等原代，避免超时后重试摘掉同角色的新绑定。
-         */
-        auto [target, binding] = drain
-                                     ? m_registry->FindBindingLocked(subj->id, ctype, slot, placement, true)
-                                     : std::pair<detail::RegistryEntry*, detail::Binding*>{};
-        if (!target) {
-            auto active = m_registry->FindBindingLocked(subj->id, ctype, slot, placement);
-            target = active.first;
-            binding = active.second;
-            if (target && IsActiveOrPausingState(subj->state)) {
-                const auto* dependency = m_registry->FindDependencyLocked(*subj, slot);
-                if (dependency && dependency->required)
-                    return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                                       "UnbindRole: replace required role '" + std::string(slot) + "' or stop its subject first"));
-            }
-        }
-        if (!target)
-            return result<void>::err(MakeError(ErrorCode::NotFound, "UnbindRole: binding not found for role '" + std::string(slot) + "'"));
-        removed = MakeBindingEvent(*subj, *target, slot, binding->generation, false);
-        if (!drain)
-            qualify_locked(*subj);
-        if (!binding->retiring)
-            m_registry->RetireBindingLocked(*target, *binding, drain != nullptr);
-    }
-
-    if (drain) {
-        auto r = bbt_co_await m_registry->WaitBindingDrained(removed.target_id, removed.subject_id,
-                                                             removed.binding_generation,
-                                                             m_registry->ResolveDeadline(*drain));
-        std::lock_guard<std::mutex> lk(m_registry->Mutex());
-        if (!r) {
-            m_registry->RecordFailure(LifecycleFailure{
-                removed.target_id, removed.generation, "unbind", "borrow_drain", r.error().code,
-                std::chrono::system_clock::now(), r.error().message});
+    if (placement) {
+        ObjectId owner_id;
+        if (auto r = _ValidateOwnerLocked(*placement, &owner_id); !r)
             return r;
-        }
-        auto* target = m_registry->FindEntryLocked(removed.target_id);
-
-        /**
-         * 排空期间收口可以接管旧代；封门后不得再取得新通知资格。
-         */
-        if (target && m_registry->EraseBindingLocked(*target, removed.subject_id,
-                                                     removed.binding_generation)) {
-            if (auto* subj = m_registry->FindEntryLocked(removed.subject_id))
-                qualify_locked(*subj);
-        }
     }
-    if (subject_owner)
-        _NotifyBindingChanged(subject_kind, ToObjectBase(subject_kind, subject_owner.get()), removed, "unbind");
+
+    auto [target, binding] = m_registry->FindBindingLocked(subj->id, ctype, slot, placement);
+    if (!target)
+        return result<void>::err(MakeError(ErrorCode::NotFound, "UnbindRole: binding not found for role '" + std::string(slot) + "'"));
+    m_registry->UnbindLocked(*target, *subj, slot);
     return result<void>::ok();
 }
 

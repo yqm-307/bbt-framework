@@ -59,17 +59,12 @@ struct RegistryStats {
     KindInventory components;
 
     std::size_t active_bindings{0};
-    std::size_t retiring_bindings{0};
-    std::size_t active_borrows{0};
     std::size_t active_exec_leases{0};
 
     /* Registry 共用收口门的在途责任，含 active_exec_leases，不可相加。 */
     std::size_t hooks_in_flight{0};
     std::size_t active_observers{0};
     std::size_t observer_callbacks_inflight{0};
-    std::uint64_t borrows_acquired_total{0};
-    std::uint64_t borrows_released_total{0};
-    std::uint64_t borrows_rejected_total{0};
     std::uint64_t exec_leases_acquired_total{0};
     std::uint64_t exec_leases_released_total{0};
     std::uint64_t exec_leases_rejected_total{0};
@@ -105,7 +100,7 @@ struct MailboxStats {
 /**
  * @brief 当前发布中单个服务安装代的分发与邮箱统计。
  *
- * admitted_total 计通过在途上限且完成目标绑定的请求；组件借用失败不计接纳。
+ * admitted_total 计通过在途上限且完成目标绑定的请求；组件绑定解析失败不计接纳。
  * 每个已接纳请求最终只计入
  * completed_total（成功结果）或 error_total（错误结果或异常）之一；
  * cancelled_total 与 timed_out_total 是 error_total 的互斥子集。
@@ -174,15 +169,13 @@ struct DispatcherStats {
 };
 
 /**
- * @brief 一代角色绑定的独立值，退役后仍可报告尚未归还的借用。
+ * @brief 一代角色绑定的独立值快照。
  */
 struct BindingSnapshot {
     std::string role;
     ObjectId target_id;
     std::uint64_t target_generation{0};
     std::uint64_t binding_generation{0};
-    bool retiring{false};
-    std::size_t active_borrows{0};
 };
 
 /**
@@ -203,22 +196,19 @@ struct ObjectRuntimeSnapshot {
     bool accepting{false};
     bool gate_closed{false};
 
-    /* 生命周期 hook 或绑定通知尚未返回；不含入站执行租约。 */
+    /* 生命周期 hook 尚未返回；不含入站执行租约。 */
     bool hook_in_flight{false};
 
-    /* 本组件收到的借用，按绑定是否退役分桶。 */
-    std::size_t active_borrows{0};
-    std::size_t retiring_borrows{0};
     std::size_t active_tasks{0};
     std::size_t active_exec_leases{0};
 
     /* 本对象订阅的在途观察回调及尚在析构的观察者闭包。 */
     std::size_t pending_callbacks{0};
 
-    /* 本对象发起的绑定；已换绑但未排空的旧代也在其中。 */
+    /* 本对象发起的冻结绑定。 */
     std::vector<BindingSnapshot> bindings;
 
-    /* 方法角色经 bindings 中未退役的同名角色解析；每实例最多返回 256 项。 */
+    /* 方法角色经 bindings 中同名角色解析；每实例最多返回 256 项。 */
     std::vector<PublishedMethodInfo> published_methods;
     std::size_t published_methods_omitted{0};
     std::vector<std::string> blockers;

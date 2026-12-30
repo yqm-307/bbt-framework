@@ -28,8 +28,8 @@ class MonitorWriter;
  * @brief Service 的类型擦除基类。
  *
  * @par 职责
- * 提供服务身份观察面、业务生命周期与绑定 hook 的默认实现、组件能力集合的运行时
- * 判定，以及 CoApp 绑定组件后回填的绑定表。
+ * 提供服务身份观察面、业务生命周期 hook 的默认实现、组件能力集合的运行时
+ * 判定。
  *
  * @par 不负责
  * 不提供模板化的 GetComponent；类型化访问由 CoService<Components...> 负责。
@@ -130,7 +130,7 @@ protected:
     bbt_co_async virtual result<void> OnResume() { return result<void>::ok(); }
 
     /**
-     * @brief 停止应用或卸载服务时，在已有借用归还后调用。
+     * @brief 停止应用或卸载服务时，在任务与入站排空后调用。
      * @param deadline 本轮停止或卸载的绝对期限；重试使用新一轮的期限。
      * @return 失败时记录 LifecycleFailures 并保留服务，以便重试。
      */
@@ -150,13 +150,6 @@ protected:
      * @brief 预留的监控回调；框架目前不会自动调用。
      */
     virtual void OnMonitorCollect(MonitorWriter&) {}
-    /**
-     * @brief 绑定生效后通知 bound=true；解绑要等所有借用归还后才通知 bound=false。
-     * 回调在注册表锁外同步执行，框架保证当前对象活到回调结束。异常记入 LifecycleFailures，不撤销绑定或解绑。
-     *
-     * @param event 本次绑定变化的快照。
-     */
-    virtual void OnBindingChanged(const BindingEvent&) {}
 
     /**
      * @brief 判定类型是否属于派生模板声明的组件能力集合。
