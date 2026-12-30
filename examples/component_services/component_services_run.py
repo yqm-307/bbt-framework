@@ -29,8 +29,10 @@ CASE_TIMEOUT_S = 90
 
 REQUIRED_SHARED_CHECKS = [
     "hot_install_not_started",
-    "both_services_running",
     "catalog_cannot_use_cart_private",
+    "both_services_running",
+    "running_topology_frozen",
+    "price_reload_observed",
     "stop_cascades_only_to_private",
     "uninstall_releases_private",
     "start_failure_isolated_and_recorded",
@@ -134,7 +136,7 @@ def verify_checks(entries, required, scenario):
 
 def run_shared_variant(binary, tmpdir, cart_target, expected_seqs, expected_totals):
     tag = f"shared[{cart_target}]"
-    print(f"\n=== {tag}: 共享/私有装配 + 换绑 + 失败隔离 + 收口 ===")
+    print(f"\n=== {tag}: 共享/私有装配 + 冻结拓扑 + 重载 + 失败隔离 + 收口 ===")
     journal = os.path.join(tmpdir, f"shared-{cart_target}.journal")
     rc, out, err = run_child([
         binary, "shared", "--journal", journal, "--cart-target", cart_target
@@ -158,12 +160,11 @@ def run_shared_variant(binary, tmpdir, cart_target, expected_seqs, expected_tota
     else:
         check(False, f"{tag}.hook_order_stop_before_uninstall", f"phases={phases}")
 
-    binding_events = [e for e in entries if e.get("event") == "binding_hook"]
-    unbound = [e for e in binding_events if e.get("bound") == "0"]
-    check(len(unbound) >= 1, f"{tag}.binding_hook_unbind_observed",
-          f"unbound={len(unbound)}")
+    reloads = [e for e in entries if e.get("event") == "price_reload"]
+    check(len(reloads) == 1 and reloads[0].get("unit_price") == "1200" and reloads[0].get("reload_version") == "2",
+          f"{tag}.price_reload_emitted", f"reloads={reloads}")
 
-    cart_events = [e for e in entries if e.get("event") == "cart_binding"]
+    cart_events = [e for e in entries if e.get("event") == "cart_start"]
     seqs = [e.get("instance_seq") for e in cart_events]
     totals = [e.get("cart_total") for e in cart_events]
     check(seqs == expected_seqs, f"{tag}.cart_target_instance_seqs",
@@ -214,7 +215,7 @@ def scenario_cli_validation(binary, tmpdir):
             [binary, "node", "--journal", journal, "--price", str(price)])
         entries = read_journal(journal)
         cart = name_or_none([e for e in entries
-                             if e.get("event") == "cart_binding"])
+                             if e.get("event") == "cart_start"])
         check(rc == 0 and cart is not None and cart.get("cart_total") == str(2 * price),
               f"price.{tag}_accepted",
               f"rc={rc} total={cart.get('cart_total') if cart else 'missing'} stderr={err.strip()}")
@@ -262,10 +263,10 @@ def scenario_nodes(binary, tmpdir):
             entries = read_journal(journal)
             verify_checks(entries, REQUIRED_NODE_CHECKS, f"node.{tag}")
             nodes = [e for e in entries if e.get("event") == "node"]
-            carts = [e for e in entries if e.get("event") == "cart_binding"]
+            carts = [e for e in entries if e.get("event") == "cart_start"]
             check(len(nodes) == 1, f"node.{tag}.node_event",
                   f"events={len(nodes)}")
-            check(len(carts) == 1, f"node.{tag}.cart_binding_event",
+            check(len(carts) == 1, f"node.{tag}.cart_start_event",
                   f"events={len(carts)}")
             results.append((name_or_none(nodes), name_or_none(carts), price))
     finally:
@@ -317,10 +318,10 @@ def main():
     results = {}
     try:
         results["shared_private"] = run_shared_variant(
-            args.bin, tmpdir, "cart-private", ["1", "2"], ["2000", "3000"]
+            args.bin, tmpdir, "cart-private", ["2"], ["3000"]
         )
         results["shared_alternate"] = run_shared_variant(
-            args.bin, tmpdir, "warehouse-alternate", ["1", "3"], ["2000", "3600"]
+            args.bin, tmpdir, "warehouse-alternate", ["3"], ["3600"]
         )
         scenario_cli_validation(args.bin, tmpdir)
         results["nodes"] = scenario_nodes(args.bin, tmpdir)

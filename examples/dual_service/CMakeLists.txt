@@ -5,7 +5,7 @@
 #          RedisNetResource "cache"（经 BorrowNetworkSource 共享宿主网络引擎，
 #          服务 OnStart 显式 Connect，OnStop 只关闭自身客户端）+ MongoDbResource "docs"
 #          （OnStop 接收截止期限并保留超时未收口原实例供续等），服务经
-#          ServiceOptions::BindComponent 声明绑定、handler 经 GetComponent+Borrow 取用）
+#          ServiceOptions::BindComponent 声明绑定、handler 经 GetComponent+Client/DefaultCollection 取用）
 #   svc_b  gateway（handler 内 CoServiceBase::call 跨进程到 svc_a；
 #          static_routes 显式白名单唯一出口）
 #   driver 演示客户端（HostHook 在原生主线程运行共享 net::Engine + infra 公开

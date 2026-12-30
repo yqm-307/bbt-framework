@@ -25,7 +25,7 @@
 | V17 | P1 M/D | 注册后端失联，现有数据面仍可达 | 无状态 stale 策略明确且有上限；鉴权撤销/owner 不复用宽松 stale 规则 | I：`framework.dynamic_routes`；Consul D 层阻塞 |
 | V18 | P1 D | 两个实例滚动退出，调用方仍持旧 endpoint | 旧实例 readiness 先关闭并明确拒新；调用总预算不刷新；无循环重定向 | 未覆盖（D 层多实例滚动退出需 Consul 集群运行） |
 | V19 | P1 M/I | 方法可重试，底层/代理也开启 retry，持续过载 | 责任层/透明尝试记录清晰，retry budget 和 attempts 总量有界，有 jitter，不乘法放大 | I：`examples.rpc_policy`（重试上限与策略收紧）；多跳代理放大未覆盖 |
-| V20 | P1 I/D | 热更新坏配置/新连接失败，再安装好配置 | 预检失败不改变生效版本；每请求只借用完整资源版本；旧版本排空可验 | I：`framework.core_assembly`、`framework.observability_blockers`、`examples.component_services`（换绑保旧与旧代排空） |
+| V20 | P1 I/D | 资源 `CoReload` 传入坏配置/不可达目标，再切到有效配置 | 预检或探活失败保留旧快照且不派发 `Reloaded`；成功原子切换并向 `CoObserve` 派发 `Reloaded`；旧客户端超期回收留存退役列表待后续续等 | I：`framework.component_resource`、`framework.mongo_resource`、`examples.component_services` |
 | V21 | P1 D | 同地址端口进程重启，旧缓存/旧连接仍在 | instance incarnation 被区分，旧流/旧结果不自动继承到新实例 | 未覆盖（D 层同端口重启实验） |
 | V22 | P1 I/D | 滚动运行协议 N/N-1，新增可选字段与错误码 | 兼容矩阵满足声明；不认识的语义显式拒绝或按规则处理，不能静默误解 | I/D：`framework.rpc_xlang`、`framework.rpc_codec`（当前协议严格拒错，N/N-1 滚动未覆盖） |
 | V23 | P2 M/D | owner A 分区/长暂停，B 接管，A 再写 | 最终资源原子验证 token；B 的屏障成立后 A 写入被拒绝，单靠路由刷新不算通过 | NOT RUN（超出本轮 P0 范围） |

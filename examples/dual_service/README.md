@@ -15,11 +15,11 @@ driver ──wire──> svc_b(gateway) ──wire──> svc_a(storage)
   `CoInstallComponent<RedisNetResource>("cache", …)` 与
   `CoInstallComponent<MongoDbResource>("docs", …)` 装配为 App scope 受管
   组件，服务经 `ServiceOptions::BindComponent<C>(name)` 声明绑定，handler
-  经 `GetComponent<C>(name)->Borrow()` 借用；无 KvStore 替身。
+  经 `GetComponent<C>(name)` 无锁取得组件指针并调用 `Client()` / `DefaultCollection()`；无 KvStore 替身。
   Redis 侧消费 infra 的 `bbt::infra::redis::CoRedisCli`，经框架 `RedisNetResource`
   接入受管组件生命周期：组件 `OnStart` 通过 `BorrowNetworkSource()` 借用宿主共享网络
-  并装配客户端（不另起独立 `Engine` 或线程），`StorageSvc::OnStart` 在受管协程内借
-  `"cache"` 显式 `Connect`（5s 预算），`OnStop` 只关闭自身客户端、不影响宿主网络。
+  并装配客户端（不另起独立 `Engine` 或线程），`StorageSvc::OnStart` 在受管协程内取
+  `"cache"` 的 `Client()` 显式 `Connect`（5s 预算），`OnStop` 只关闭自身客户端、不影响宿主网络。
   Mongo 侧由 `MongoDbResource` 持有 `MongoClient` 和 `Collection`：`OnStop(deadline)`
   显式接收截止期限，超时保留原实例供续等收口。三个进程均通过 `BBT_FRAMEWORK_MAIN*` /
   `BBTCO_MAIN*` 宿主入口启动，无手写调度器启动或后台 `Engine` 线程。
