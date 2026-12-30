@@ -7,7 +7,7 @@
  * PriceBook::CoReload 原地更新单价并经 CoObserve 派发 Reloaded 通知。
  *
  * 本头只演示公开受管面：CoComponent/CoService、启动前绑定、不获取 Registry 全局锁的
- * GetComponent<C>(role)、生命周期 hook 与 NotifyReloaded。同一份头被主例程
+ * GetComponent<C>(role)、生命周期 hook 与 CoCommitReload。同一份头被主例程
  * 与独立 node 进程各自装配——进程内共享的是组件实例，跨进程只共享代码，不共享对象。
  */
 #pragma once
@@ -106,11 +106,11 @@ public:
     }
 
     int Version() const noexcept { return m_version; }
-    int UnitPriceCents() const {
-        return Locked([this] { return m_unit_price; });
+    int UnitPriceCents() const noexcept {
+        return m_unit_price.load(std::memory_order_acquire);
     }
-    int ReloadVersion() const {
-        return Locked([this] { return m_reload_version; });
+    int ReloadVersion() const noexcept {
+        return m_reload_version.load(std::memory_order_acquire);
     }
     int InstanceSeq() const noexcept { return m_instance_seq; }
     int CatalogSize() const {
@@ -158,10 +158,8 @@ public:
         int reload_version = 0;
         return bbt_co_await CoCommitReload(
             [&] {
-                LockedVoid([&] {
-                    m_unit_price = new_unit_price_cents;
-                    reload_version = ++m_reload_version;
-                });
+                m_unit_price.store(new_unit_price_cents, std::memory_order_release);
+                reload_version = m_reload_version.fetch_add(1, std::memory_order_acq_rel) + 1;
             },
             [&] {
                 Emit("event=price_reload instance_seq=" + std::to_string(m_instance_seq) +
@@ -252,8 +250,8 @@ private:
     const int m_instance_seq;
 
     mutable std::mutex m_mtx;
-    int m_unit_price = 0;
-    int m_reload_version = 1;
+    std::atomic<int> m_unit_price{0};
+    std::atomic<int> m_reload_version{1};
     std::map<std::string, int> m_catalog;
     std::map<std::string, int> m_cart_qty;
     int m_cart_total_cents = 0;

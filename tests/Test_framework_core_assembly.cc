@@ -1104,27 +1104,46 @@ CO_TEST_CASE(observe_state_events) {
     auto svc_h = app->FindService("echo");
     BOOST_REQUIRE(svc_h);
 
-    std::vector<fw::ObjectState> seen;
+    struct SeenStates {
+        std::mutex mtx;
+        std::vector<fw::ObjectState> states;
+    };
+    auto seen = std::make_shared<SeenStates>();
+    auto wait_state = [seen](fw::ObjectState expected) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < until) {
+            {
+                std::lock_guard<std::mutex> lk(seen->mtx);
+                if (std::find(seen->states.begin(), seen->states.end(), expected) != seen->states.end())
+                    return true;
+            }
+            bbtco_sleep(1);
+        }
+        return false;
+    };
 
     /**
      * 观察者用 App 自身 handle（observer 与 target 不同对象）。
      */
     auto token = bbt_co_await app->CoObserve(app->Handle(), svc_h.value(),
-                                             [&seen](const fw::ObjectStateEvent& ev) {
-                                                 seen.push_back(ev.state);
+                                             [seen](const fw::ObjectStateEvent& ev) {
+                                                 std::lock_guard<std::mutex> lk(seen->mtx);
+                                                 seen->states.push_back(ev.state);
                                              });
     BOOST_REQUIRE(token);
     BOOST_CHECK(token.value().IsActive());
 
     BOOST_REQUIRE(bbt_co_await app->CoStart());
-    BOOST_CHECK(!seen.empty());
-    BOOST_CHECK(seen.back() == fw::ObjectState::Running);
-
-    seen.clear();
+    BOOST_REQUIRE(wait_state(fw::ObjectState::Running));
+    {
+        std::lock_guard<std::mutex> lk(seen->mtx);
+        BOOST_CHECK(seen->states.back() == fw::ObjectState::Running);
+        seen->states.clear();
+    }
     BOOST_REQUIRE(bbt_co_await app->CoStop());
     BOOST_CHECK(app->State() == fw::AppState::Stopped);
-    BOOST_CHECK(std::find(seen.begin(), seen.end(),
-                          fw::ObjectState::Destroyed) != seen.end());
+    BOOST_REQUIRE(wait_state(fw::ObjectState::Destroyed));
+    BOOST_REQUIRE(bbt_co_await token.value().CoRevoke(std::chrono::steady_clock::now() + std::chrono::seconds(2)));
 }
 
 CO_TEST_CASE(stop_then_invalid) {
@@ -1228,14 +1247,17 @@ CO_TEST_CASE(notify_reloaded_emits_event_only_when_running) {
     auto comp = app->GetComponent<ReloadableProbeComponent>(h.value());
     BOOST_REQUIRE(comp);
 
-    std::mutex events_mtx;
-    std::vector<fw::ObjectStateEvent> events;
-    auto wait_event = [&](auto pred, fw::ObjectStateEvent* out = nullptr) {
+    struct ObservedEvents {
+        std::mutex mtx;
+        std::vector<fw::ObjectStateEvent> events;
+    };
+    auto obs = std::make_shared<ObservedEvents>();
+    auto wait_event = [obs](auto pred, fw::ObjectStateEvent* out = nullptr) {
         const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         while (std::chrono::steady_clock::now() < until) {
             {
-                std::lock_guard<std::mutex> lk(events_mtx);
-                for (auto it = events.rbegin(); it != events.rend(); ++it) {
+                std::lock_guard<std::mutex> lk(obs->mtx);
+                for (auto it = obs->events.rbegin(); it != obs->events.rend(); ++it) {
                     if (pred(*it)) {
                         if (out)
                             *out = *it;
@@ -1247,9 +1269,9 @@ CO_TEST_CASE(notify_reloaded_emits_event_only_when_running) {
         }
         return false;
     };
-    auto token = bbt_co_await app->CoObserve(app->Handle(), h.value(), [&](const fw::ObjectStateEvent& ev) {
-        std::lock_guard<std::mutex> lk(events_mtx);
-        events.push_back(ev);
+    auto token = bbt_co_await app->CoObserve(app->Handle(), h.value(), [obs](const fw::ObjectStateEvent& ev) {
+        std::lock_guard<std::mutex> lk(obs->mtx);
+        obs->events.push_back(ev);
     });
     BOOST_REQUIRE(token);
 
@@ -1259,8 +1281,8 @@ CO_TEST_CASE(notify_reloaded_emits_event_only_when_running) {
     bbt_co_await comp.value()->TriggerReload();
     bbtco_sleep(5);
     {
-        std::lock_guard<std::mutex> lk(events_mtx);
-        BOOST_CHECK(events.empty());
+        std::lock_guard<std::mutex> lk(obs->mtx);
+        BOOST_CHECK(obs->events.empty());
     }
 
     BOOST_REQUIRE(bbt_co_await app->CoStart());
@@ -1276,7 +1298,7 @@ CO_TEST_CASE(notify_reloaded_emits_event_only_when_running) {
     BOOST_CHECK(ev.kind == fw::ObjectEventKind::Reloaded);
     BOOST_CHECK(ev.state == fw::ObjectState::Running);
     BOOST_CHECK_GT(ev.revision, running_rev);
-    (void)bbt_co_await token.value().CoRevoke(std::chrono::steady_clock::now() + std::chrono::seconds(1));
+    BOOST_REQUIRE(bbt_co_await token.value().CoRevoke(std::chrono::steady_clock::now() + std::chrono::seconds(2)));
     BOOST_REQUIRE(bbt_co_await app->CoStop());
 }
 

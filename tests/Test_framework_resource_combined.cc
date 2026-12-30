@@ -591,10 +591,10 @@ BOOST_AUTO_TEST_SUITE(framework_resource_combined)
 
 /**
  * C1：真实 V2→Service→Redis/Mongo 联合业务 + 持久化独立证明 + 错误原样传播。
- * 关闭断言映射：borrow 持有时 CoStop 落 StopIncomplete（资源未收口、
- * IsClosed==false、真实命令仍通）→ 归还后再次 CoStop 推进至 Stopped、
- * 组件销毁（同步 OnStop 已落定）。新模型无 Service 实例访问口：
- * mongo_reads 计数与借用观察口改为 fixture 静态成员/PeekSvc 绑定。
+ * 关闭验证：控制面通过 CoApp::GetComponent 持有强引用不阻塞 CoStop；
+ * CoStop 推进至 Stopped 后组件销毁（FindComponent→NotFound），旧强引用
+ * 观测到 IsClosed==true 且 Client() 返回 Closed。mongo_reads 计数通过
+ * 静态成员观测。
  */
 BOOST_AUTO_TEST_CASE(combined_cache_mongo_business) {
     auto box = StartCombined(/*incoming*/ std::chrono::milliseconds{30000},
@@ -953,10 +953,10 @@ BOOST_AUTO_TEST_CASE(combined_shutdown_drains_inflight) {
         BOOST_CHECK_MESSAGE(saw_drain,
                             "StopIncomplete 应有 wait_handlers_done 失败记录");
     }
+
     /**
-     * StopIncomplete（handler 未排空）期间：资源尚未收口（borrow 保活
-     * 即 owner 保留证据），Service 条目仍登记（句柄有效），真实命令
-     * 仍通——owner/资源版本保留。
+     * StopIncomplete（在途 handler 未排空）期间：资源尚未关闭，
+     * Service 条目仍登记（句柄有效），真实命令仍通。
      */
     BOOST_REQUIRE(RunInManagedCoroutine([&] {
         BOOST_CHECK(!box.cache->IsClosed());

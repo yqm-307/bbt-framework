@@ -229,14 +229,17 @@ static void redis_reload_semantics_and_exclusion_body(const framework_test::Test
     auto comp_h = app->FindComponent<fw::RedisNetResource>("cache");
     BOOST_REQUIRE(comp_h);
 
-    std::mutex events_mtx;
-    std::vector<fw::ObjectStateEvent> events;
-    auto wait_event = [&](auto pred, fw::ObjectStateEvent* out = nullptr) {
+    struct ObservedEvents {
+        std::mutex mtx;
+        std::vector<fw::ObjectStateEvent> events;
+    };
+    auto obs = std::make_shared<ObservedEvents>();
+    auto wait_event = [obs](auto pred, fw::ObjectStateEvent* out = nullptr) {
         const auto until = Clock::now() + 2s;
         while (Clock::now() < until) {
             {
-                std::lock_guard<std::mutex> lk(events_mtx);
-                for (auto it = events.rbegin(); it != events.rend(); ++it) {
+                std::lock_guard<std::mutex> lk(obs->mtx);
+                for (auto it = obs->events.rbegin(); it != obs->events.rend(); ++it) {
                     if (pred(*it)) {
                         if (out)
                             *out = *it;
@@ -248,14 +251,14 @@ static void redis_reload_semantics_and_exclusion_body(const framework_test::Test
         }
         return false;
     };
-    auto last_event = [&]() -> fw::ObjectStateEvent {
-        std::lock_guard<std::mutex> lk(events_mtx);
-        BOOST_REQUIRE(!events.empty());
-        return events.back();
+    auto last_event = [obs]() -> fw::ObjectStateEvent {
+        std::lock_guard<std::mutex> lk(obs->mtx);
+        BOOST_REQUIRE(!obs->events.empty());
+        return obs->events.back();
     };
-    auto token = bbt_co_await app->CoObserve(app->Handle(), comp_h.value(), [&](const fw::ObjectStateEvent& ev) {
-        std::lock_guard<std::mutex> lk(events_mtx);
-        events.push_back(ev);
+    auto token = bbt_co_await app->CoObserve(app->Handle(), comp_h.value(), [obs](const fw::ObjectStateEvent& ev) {
+        std::lock_guard<std::mutex> lk(obs->mtx);
+        obs->events.push_back(ev);
     });
     BOOST_REQUIRE(token);
 
@@ -327,9 +330,16 @@ static void redis_reload_semantics_and_exclusion_body(const framework_test::Test
     }
 
     /**
-     * AC4.3: 慢重载进行中并发 CoReload 返回 Overloaded；CoStop 短期限返回 StopIncomplete，完成后可正常收口
+     * AC4.3: 慢重载进行中并发 CoReload 返回 Overloaded；CoStop 短期限返回 StopIncomplete，完成后可正常收口。
+     * 独立创建监听 socket，避免 accept 到前序超时探活的残留连接。
      */
     {
+        Socket concurrent_listener(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+        const auto concurrent_port = ListenLoopback(concurrent_listener);
+        std::error_code concurrent_ec;
+        const auto concurrent_addr = inf::net::Address::Ip("127.0.0.1", concurrent_port, concurrent_ec);
+        BOOST_REQUIRE(!concurrent_ec);
+
         struct ConcurrentState {
             std::atomic<bool> done{false};
             fw::result<void> outcome = fw::result<void>::ok();
@@ -338,9 +348,9 @@ static void redis_reload_semantics_and_exclusion_body(const framework_test::Test
         bbt::infra::redis::RedisHandshake resp3_hs;
         resp3_hs.protocol = bbt::infra::redis::RedisProtocol::Resp3;
         bool submitted = false;
-        g_scheduler->RegistCoroutineTask([state, res = owner.value(), slow_addr, resp3_hs] {
+        g_scheduler->RegistCoroutineTask([state, res = owner.value(), concurrent_addr, resp3_hs] {
             state->outcome = bbt_co_await res->CoReload(
-                fw::RedisNetResource::Options{}.SetAddress(slow_addr).SetHandshake(resp3_hs),
+                fw::RedisNetResource::Options{}.SetAddress(concurrent_addr).SetHandshake(resp3_hs),
                 fw::RedisNetResource::ReloadOptions{}.SetVerifyConnect(true).SetDeadline(Clock::now() + 400ms));
             state->done.store(true, std::memory_order_release);
         },
@@ -348,10 +358,13 @@ static void redis_reload_semantics_and_exclusion_body(const framework_test::Test
         BOOST_REQUIRE(submitted);
 
         /**
-         * 用真实 TCP 握手到达作为同步屏障，确保慢重载已进入建连阶段。
+         * 用独立端口上真实 TCP 连接与 HELLO 3 握手字节作为同步屏障，确保本轮慢重载已进入建连阶段。
          */
-        bbtco_wait_for(slow_listener.Get(), bbtco_emev_readable, 2000);
-        Socket peer(::accept4(slow_listener.Get(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC));
+        bbtco_wait_for(concurrent_listener.Get(), bbtco_emev_readable, 2000);
+        Socket peer(::accept4(concurrent_listener.Get(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC));
+        bbtco_wait_for(peer.Get(), bbtco_emev_readable, 2000);
+        char handshake{};
+        BOOST_REQUIRE_EQUAL(::recv(peer.Get(), &handshake, 1, MSG_DONTWAIT), 1);
         auto concurrent = bbt_co_await owner.value()->CoReload(
             fw::RedisNetResource::Options{}.SetAddress(addr_a),
             fw::RedisNetResource::ReloadOptions{}.SetVerifyConnect(false));
@@ -375,7 +388,7 @@ static void redis_reload_semantics_and_exclusion_body(const framework_test::Test
         BOOST_CHECK(!state->outcome);
     }
 
-    (void)bbt_co_await token.value().CoRevoke(Clock::now() + 1s);
+    BOOST_REQUIRE(bbt_co_await token.value().CoRevoke(Clock::now() + 2s));
     BOOST_REQUIRE(bbt_co_await app->CoStop(fw::LifecycleOptions{}.SetDeadline(Clock::now() + 2s)));
     BOOST_CHECK(app->State() == fw::AppState::Stopped);
 }

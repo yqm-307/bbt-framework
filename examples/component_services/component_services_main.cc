@@ -90,14 +90,17 @@ bbt_co_async void RunShared(const std::string& cart_target) {
     auto shared = Require(bbt_co_await app->CoCreateComponent(prices, "warehouse-primary", shop::PriceBook::Options{1, 1000, 20}));
     Check(StateOf(shared) == fw::ObjectState::Installed && StateOf(cart) == fw::ObjectState::Installed, "hot_install_not_started");
 
-    std::mutex observed_mtx;
-    std::vector<fw::ObjectStateEvent> observed;
-    auto WaitObserved = [&](auto pred, fw::ObjectStateEvent* out = nullptr) {
+    struct ObservedState {
+        std::mutex mtx;
+        std::vector<fw::ObjectStateEvent> events;
+    };
+    auto obs = std::make_shared<ObservedState>();
+    auto WaitObserved = [obs](auto pred, fw::ObjectStateEvent* out = nullptr) {
         const auto until = std::chrono::steady_clock::now() + 2s;
         while (std::chrono::steady_clock::now() < until) {
             {
-                std::lock_guard lock(observed_mtx);
-                for (auto it = observed.rbegin(); it != observed.rend(); ++it) {
+                std::lock_guard lock(obs->mtx);
+                for (auto it = obs->events.rbegin(); it != obs->events.rend(); ++it) {
                     if (pred(*it)) {
                         if (out)
                             *out = *it;
@@ -110,9 +113,9 @@ bbt_co_async void RunShared(const std::string& cart_target) {
         return false;
     };
     auto observer = Require(bbt_co_await app->CoObserve(app->Handle(), shared,
-        [&observed, &observed_mtx](const fw::ObjectStateEvent& event) {
-            std::lock_guard lock(observed_mtx);
-            observed.push_back(event);
+        [obs](const fw::ObjectStateEvent& event) {
+            std::lock_guard lock(obs->mtx);
+            obs->events.push_back(event);
         }));
     const auto placement = fw::ComponentOptions{}.SetScope(fw::ComponentScope::Service).SetOwner(cart).SetCascadeLifecycle(true);
     auto cart_private = Require(bbt_co_await app->CoCreateComponent(prices, "cart-private", shop::PriceBook::Options{2, 1500}, placement));
@@ -149,8 +152,8 @@ bbt_co_async void RunShared(const std::string& cart_target) {
     bbtco_sleep(5);
     std::uint64_t rev_after_bad = 0;
     {
-        std::lock_guard lock(observed_mtx);
-        rev_after_bad = observed.back().revision;
+        std::lock_guard lock(obs->mtx);
+        rev_after_bad = obs->events.back().revision;
     }
     const bool bad_ok = !bad_reload && shared_book->UnitPriceCents() == 1000 && rev_after_bad == rev_before;
     Require(bbt_co_await shared_book->CoReload(1200));

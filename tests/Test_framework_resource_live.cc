@@ -705,11 +705,10 @@ inline bool RunRedisCleanup(inf::redis::CoRedisCli& cli,
 }
 
 /**
- * L-R1：redis 组件装配 → 测试侧借用服务 Connect（新入口显式 Connect 在
- * 协程上下文）→ service handler 内经组件借用做真实 Set/Get/Ping 往返 →
- * RequestShutdown 后 CoStop 收口；borrow 持有期间 CoStop 如实落
- * StopIncomplete（等待在途 handler 排空，IsClosed 仍为 false、真实命令
- * 仍通）→ 归还借用再次 CoStop 推进至 Stopped、组件销毁。
+ * L-R1：redis 组件装配 → 控制面显式 Connect（协程上下文）→
+ * service handler 内经 GetComponent 做真实 Set/Get/Ping 往返 →
+ * RequestShutdown 后 CoStop 收口；控制面强引用不阻塞 CoStop，收口后
+ * 组件销毁（FindComponent→NotFound），旧强引用观测到 IsClosed==true。
  * 入站经 DispatchInboundForTest（InboundDispatcher+RequestScope 真实
  * 链路），不绕过 Dispatcher 直接调 handler。
  */
@@ -872,11 +871,10 @@ inline bool RunMongoCleanup(
 }
 
 /**
- * L-M1：mongo owner/句柄组件装配 → handler 内经组件借用做真实
+ * L-M1：mongo owner/句柄组件装配 → handler 内经 GetComponent 做真实
  * InsertOne/FindOne → 多文档面（InsertMany/Find/UpdateMany/DeleteMany/
- * CountDocuments）真实往返 → 存在在途请求时 CoStop 如实落 StopIncomplete
- * （owner/资源版本保留）→ 归还后再次 CoStop 至 Stopped；同 owner
- * 兄弟句柄在组件销毁（owner 限时等待回收）后命令如实失败（只接受
+ * CountDocuments）真实往返 → 控制面强引用不阻塞 CoStop 推进至 Stopped；
+ * 同 owner 兄弟句柄在组件销毁（限时等待回收）后命令如实失败（只接受
  * Closed，不放宽为任意错误）。
  * 入站同样经 DispatchInboundForTest；命名空间为独占临时集合，清理经
  * DeleteMany + CountDocuments 读回证明（等价 infra DpNsGuard 的 drop+读回，

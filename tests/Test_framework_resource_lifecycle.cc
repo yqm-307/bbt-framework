@@ -228,9 +228,10 @@ private:
 class CacheSvc final : public fw::CoService<StubResource, PlainResource> {
 public:
     static constexpr std::string_view kServiceName = "cache-svc";
-    inline static std::atomic<StubResource*> s_cache{nullptr};
-    inline static std::atomic<StubResource*> s_session{nullptr};
-    inline static std::atomic<PlainResource*> s_plain{nullptr};
+    inline static std::atomic<std::uintptr_t> s_cache_addr{0};
+    inline static std::atomic<std::uintptr_t> s_session_addr{0};
+    inline static std::atomic<std::uintptr_t> s_plain_addr{0};
+    inline static std::atomic<int> s_plain_value{0};
     inline static std::atomic<bool> s_missing_not_found{false};
 
     explicit CacheSvc(fw::detail::ConstructKey k)
@@ -249,11 +250,13 @@ protected:
 
     bbt_co_async result<void> OnStart() override {
         if (auto c = GetComponent<StubResource>("cache"); c)
-            s_cache.store(c.value(), std::memory_order_release);
+            s_cache_addr.store(reinterpret_cast<std::uintptr_t>(c.value()), std::memory_order_release);
         if (auto s = GetComponent<StubResource>("session"); s)
-            s_session.store(s.value(), std::memory_order_release);
-        if (auto p = GetComponent<PlainResource>("plain"); p)
-            s_plain.store(p.value(), std::memory_order_release);
+            s_session_addr.store(reinterpret_cast<std::uintptr_t>(s.value()), std::memory_order_release);
+        if (auto p = GetComponent<PlainResource>("plain"); p) {
+            s_plain_addr.store(reinterpret_cast<std::uintptr_t>(p.value()), std::memory_order_release);
+            s_plain_value.store(p.value()->Value(), std::memory_order_release);
+        }
         auto missing = GetComponent<StubResource>("missing");
         s_missing_not_found.store(!missing && missing.error().code == ErrorCode::NotFound,
                                   std::memory_order_release);
@@ -267,7 +270,7 @@ private:
 class SecondSvc final : public fw::CoService<StubResource> {
 public:
     static constexpr std::string_view kServiceName = "second-svc";
-    inline static std::atomic<StubResource*> s_cache{nullptr};
+    inline static std::atomic<std::uintptr_t> s_cache_addr{0};
 
     explicit SecondSvc(fw::detail::ConstructKey k)
         : fw::CoService<StubResource>(k) {}
@@ -285,7 +288,7 @@ protected:
 
     bbt_co_async result<void> OnStart() override {
         if (auto c = GetComponent<StubResource>("cache"); c)
-            s_cache.store(c.value(), std::memory_order_release);
+            s_cache_addr.store(reinterpret_cast<std::uintptr_t>(c.value()), std::memory_order_release);
         return result<void>::ok();
     }
 
@@ -425,11 +428,12 @@ CO_TEST_CASE(factory_resources_start_and_close_in_order) {
     BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<PlainResource>("plain",
         PlainResource::Options{42}));
 
-    CacheSvc::s_cache.store(nullptr, std::memory_order_release);
-    CacheSvc::s_session.store(nullptr, std::memory_order_release);
-    CacheSvc::s_plain.store(nullptr, std::memory_order_release);
+    CacheSvc::s_cache_addr.store(0, std::memory_order_release);
+    CacheSvc::s_session_addr.store(0, std::memory_order_release);
+    CacheSvc::s_plain_addr.store(0, std::memory_order_release);
+    CacheSvc::s_plain_value.store(0, std::memory_order_release);
     CacheSvc::s_missing_not_found.store(false, std::memory_order_release);
-    SecondSvc::s_cache.store(nullptr, std::memory_order_release);
+    SecondSvc::s_cache_addr.store(0, std::memory_order_release);
 
     BOOST_REQUIRE(bbt_co_await app->CoInstallService<CacheSvc>(
         ServiceOpts()
@@ -464,12 +468,12 @@ CO_TEST_CASE(factory_resources_start_and_close_in_order) {
         BOOST_REQUIRE(cache1 && cache2 && sess1);
         BOOST_CHECK(cache1.value().get() == cache2.value().get());
         BOOST_CHECK(cache1.value().get() != sess1.value().get());
-        BOOST_CHECK(CacheSvc::s_cache.load(std::memory_order_acquire) == SecondSvc::s_cache.load(std::memory_order_acquire));
-        BOOST_CHECK(CacheSvc::s_cache.load(std::memory_order_acquire) == cache1.value().get());
-        BOOST_CHECK(CacheSvc::s_session.load(std::memory_order_acquire) == sess1.value().get());
-        BOOST_CHECK(CacheSvc::s_cache.load(std::memory_order_acquire) != CacheSvc::s_session.load(std::memory_order_acquire));
-        BOOST_REQUIRE(CacheSvc::s_plain.load(std::memory_order_acquire) != nullptr);
-        BOOST_TEST(CacheSvc::s_plain.load(std::memory_order_acquire)->Value() == 42);
+        BOOST_CHECK(CacheSvc::s_cache_addr.load(std::memory_order_acquire) == SecondSvc::s_cache_addr.load(std::memory_order_acquire));
+        BOOST_CHECK(CacheSvc::s_cache_addr.load(std::memory_order_acquire) == reinterpret_cast<std::uintptr_t>(cache1.value().get()));
+        BOOST_CHECK(CacheSvc::s_session_addr.load(std::memory_order_acquire) == reinterpret_cast<std::uintptr_t>(sess1.value().get()));
+        BOOST_CHECK(CacheSvc::s_cache_addr.load(std::memory_order_acquire) != CacheSvc::s_session_addr.load(std::memory_order_acquire));
+        BOOST_CHECK(CacheSvc::s_plain_addr.load(std::memory_order_acquire) != 0);
+        BOOST_TEST(CacheSvc::s_plain_value.load(std::memory_order_acquire) == 42);
         BOOST_CHECK(CacheSvc::s_missing_not_found.load(std::memory_order_acquire));
 
         auto missing = app->GetComponent<StubResource>("missing");

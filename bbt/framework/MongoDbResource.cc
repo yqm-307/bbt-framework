@@ -80,14 +80,14 @@ result<HandlesPtr> BuildMongoHandles(const MongoDbResource::Options& options,
 
 template <class Gate>
 void DrainRetiredClients(Gate& gate, bbt::co::Deadline deadline,
-                         std::shared_ptr<mongo::MongoClient> extra,
+                         std::list<std::shared_ptr<mongo::MongoClient>> extra_node,
                          std::optional<Error>* first_error,
                          const char* extra_timeout_prefix = nullptr) {
     std::list<std::shared_ptr<mongo::MongoClient>> to_drain;
     std::list<std::shared_ptr<mongo::MongoClient>> remaining;
-    const bool has_extra = static_cast<bool>(extra);
-    if (extra)
-        to_drain.emplace_front(std::move(extra));
+    const bool has_extra = !extra_node.empty() && static_cast<bool>(extra_node.front());
+    if (has_extra)
+        to_drain.splice(to_drain.end(), extra_node);
     {
         std::lock_guard<std::mutex> lk(gate.mutex);
         to_drain.splice(to_drain.end(), gate.retired_clients);
@@ -262,10 +262,15 @@ bbt_co_async result<void> MongoDbResource::CoReload(Options options, bbt::co::De
     if (!IsAcceptingReload())
         return result<void>::err(MakeError(ErrorCode::Closed, "Mongo component is stopping or not running"));
 
+    /**
+     * 提前预分配退役节点，确保任何提交后或失败回收路径转移所有权均为 noexcept。
+     */
+    std::list<std::shared_ptr<mongo::MongoClient>> retire_slot(1);
     std::shared_ptr<mongo::MongoClient> failed_client;
     auto built = BuildMongoHandles<std::shared_ptr<Handles>>(options, &failed_client);
     if (!built) {
-        DrainRetiredClients(*m_reload_gate, effective_deadline, std::move(failed_client), nullptr);
+        *retire_slot.begin() = std::move(failed_client);
+        DrainRetiredClients(*m_reload_gate, effective_deadline, std::move(retire_slot), nullptr);
         return result<void>::err(std::move(built.error()));
     }
     auto candidate = std::move(built).value();
@@ -274,7 +279,8 @@ bbt_co_async result<void> MongoDbResource::CoReload(Options options, bbt::co::De
         if (candidate->coll)
             candidate->coll->Close();
         (void)candidate->client->Close();
-        DrainRetiredClients(*m_reload_gate, effective_deadline, candidate->client, nullptr);
+        *retire_slot.begin() = candidate->client;
+        DrainRetiredClients(*m_reload_gate, effective_deadline, std::move(retire_slot), nullptr);
         return result<void>::err(MakeError(ErrorCode::TimedOut, "Mongo reload deadline expired before commit"));
     }
 
@@ -285,7 +291,8 @@ bbt_co_async result<void> MongoDbResource::CoReload(Options options, bbt::co::De
             if (candidate->coll)
                 candidate->coll->Close();
             (void)candidate->client->Close();
-            DrainRetiredClients(*m_reload_gate, effective_deadline, candidate->client, nullptr);
+            *retire_slot.begin() = candidate->client;
+            DrainRetiredClients(*m_reload_gate, effective_deadline, std::move(retire_slot), nullptr);
             return result<void>::err(MakeError(ErrorCode::Closed, "Mongo component stopped during reload"));
         }
     }
@@ -307,13 +314,15 @@ bbt_co_async result<void> MongoDbResource::CoReload(Options options, bbt::co::De
         if (candidate->coll)
             candidate->coll->Close();
         (void)candidate->client->Close();
-        DrainRetiredClients(*m_reload_gate, effective_deadline, candidate->client, nullptr);
+        *retire_slot.begin() = candidate->client;
+        DrainRetiredClients(*m_reload_gate, effective_deadline, std::move(retire_slot), nullptr);
         return committed;
     }
 
     std::optional<Error> first_error;
-    std::shared_ptr<mongo::MongoClient> old_client = old_handles ? old_handles->client : nullptr;
-    DrainRetiredClients(*m_reload_gate, effective_deadline, std::move(old_client), &first_error,
+    if (old_handles)
+        *retire_slot.begin() = old_handles->client;
+    DrainRetiredClients(*m_reload_gate, effective_deadline, std::move(retire_slot), &first_error,
                         "Mongo CoReload: new snapshot active, old client shutdown failed: ");
     if (first_error)
         return result<void>::err(std::move(*first_error));
@@ -389,7 +398,7 @@ bbt_co_async result<void> MongoDbResource::OnStop(bbt::co::Deadline deadline) {
         else
             m_closing_client.reset();
     }
-    DrainRetiredClients(*m_reload_gate, deadline, nullptr, &first_error);
+    DrainRetiredClients(*m_reload_gate, deadline, {}, &first_error);
 
     if (first_error) {
         m_closure.store(Closure::Closing);
