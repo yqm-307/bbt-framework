@@ -135,14 +135,14 @@ static void resource_close_releases_published_client_body(const framework_test::
     auto address = inf::net::Address::Ip("127.0.0.1", 6379, addr_ec);
     BOOST_REQUIRE_MESSAGE(!addr_ec, "地址须为数值 IPv4/IPv6: " << addr_ec.message());
 
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<fw::RedisNetResource>(
-        "cache", fw::RedisNetResource::Options{}.SetAddress(address)));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<RedisUser>(
-        fw::ServiceOptions{}.SetMaxInflight(1)));
-
-    auto svc = app->FindService("redis_user");
+    auto cache_h = bbt_co_await app->CoInstallComponent<fw::RedisNetResource>(
+        "cache", fw::RedisNetResource::Options{}.SetAddress(address));
+    BOOST_REQUIRE(cache_h);
+    auto svc = bbt_co_await app->CoInstallService<RedisUser>(
+        fw::ServiceOptions{}.SetMaxInflight(1));
     BOOST_REQUIRE(svc);
-    BOOST_REQUIRE(bbt_co_await app->CoBindComponent<fw::RedisNetResource>(svc.value(), "cache"));
+
+    BOOST_REQUIRE(app->CoBindRole(svc.value(), "cache", cache_h.value()));
 
     auto pre_owner = app->GetComponent<fw::RedisNetResource>("cache");
     BOOST_REQUIRE(pre_owner);
@@ -178,7 +178,7 @@ static void resource_close_releases_published_client_body(const framework_test::
 
     auto comp_h = app->FindComponent<fw::RedisNetResource>("cache");
     BOOST_REQUIRE(comp_h);
-    auto blocked = bbt_co_await app->CoUninstallComponent<fw::RedisNetResource>("cache");
+    auto blocked = bbt_co_await app->CoUninstall(comp_h.value());
     BOOST_CHECK(!blocked && blocked.error().code == ErrorCode::Overloaded);
     auto blocked_stop = bbt_co_await app->CoStopObject(comp_h.value());
     BOOST_CHECK(!blocked_stop && blocked_stop.error().code == ErrorCode::Overloaded);
@@ -248,7 +248,7 @@ static void redis_reload_semantics_and_exclusion_body(const framework_test::Test
         BOOST_REQUIRE(!obs->events.empty());
         return obs->events.back();
     };
-    auto token = bbt_co_await app->CoObserve(app->Handle(), comp_h.value(), [obs](const fw::ObjectStateEvent& ev) {
+    auto token = app->CoObserve(app->Handle(), comp_h.value(), [obs](const fw::ObjectStateEvent& ev) {
         std::lock_guard<std::mutex> lk(obs->mtx);
         obs->events.push_back(ev);
     });
@@ -392,30 +392,29 @@ static void service_uninstall_collects_service_scope_component_body(const framew
 
     fw::ComponentOptions placement;
     placement.SetScope(fw::ComponentScope::Service).SetOwner(svc.value());
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<fw::RedisNetResource>(
-        "cache", fw::RedisNetResource::Options{}.SetAddress(address), placement));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<fw::RedisNetResource>(
-        "shared", fw::RedisNetResource::Options{}.SetAddress(address)));
-    BOOST_REQUIRE(bbt_co_await app->CoBindComponent<fw::RedisNetResource>(
-        svc.value(), "cache", placement));
+    auto cache_h = bbt_co_await app->CoInstallComponent<fw::RedisNetResource>(
+        "cache", fw::RedisNetResource::Options{}.SetAddress(address), placement);
+    auto shared_h = bbt_co_await app->CoInstallComponent<fw::RedisNetResource>(
+        "shared", fw::RedisNetResource::Options{}.SetAddress(address));
+    BOOST_REQUIRE(cache_h && shared_h);
+    BOOST_REQUIRE(app->CoBindRole(svc.value(), "cache", cache_h.value()));
     BOOST_REQUIRE(bbt_co_await app->CoStart());
 
     auto owner = app->GetComponent<fw::RedisNetResource>("cache", placement);
     BOOST_REQUIRE(owner);
-    auto blocked = bbt_co_await app->CoUninstallComponent<fw::RedisNetResource>("cache", placement);
+    auto blocked = bbt_co_await app->CoUninstall(cache_h.value());
     BOOST_CHECK(!blocked && blocked.error().code == ErrorCode::Overloaded);
 
-    BOOST_REQUIRE(bbt_co_await app->CoUninstallService<RedisUser>());
+    BOOST_REQUIRE(bbt_co_await app->CoUninstall(svc.value()));
     BOOST_CHECK(!app->FindService("redis_user"));
     BOOST_CHECK(!app->FindComponent<fw::RedisNetResource>("cache", placement));
     auto late = owner.value()->Client();
     BOOST_CHECK(!late && late.error().code == ErrorCode::Closed);
 
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<RedisUser>(
-        fw::ServiceOptions{}.SetMaxInflight(1)));
-    auto svc2 = app->FindService("redis_user");
+    auto svc2 = bbt_co_await app->CoInstallService<RedisUser>(
+        fw::ServiceOptions{}.SetMaxInflight(1));
     BOOST_REQUIRE(svc2);
-    BOOST_REQUIRE(bbt_co_await app->CoBindComponent<fw::RedisNetResource>(svc2.value(), "shared"));
+    BOOST_REQUIRE(app->CoBindRole(svc2.value(), "shared", shared_h.value()));
     BOOST_REQUIRE(bbt_co_await app->CoStartObject(svc2.value()));
     BOOST_REQUIRE(bbt_co_await app->CoStop());
 }

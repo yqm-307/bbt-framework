@@ -4,7 +4,6 @@
  */
 
 #include <bbt/framework/Result.hpp>
-#include <bbt/framework/Address.hpp>
 #include <bbt/framework/Object.hpp>
 #include <bbt/framework/Stats.hpp>
 #include <bbt/framework/Diagnostics.hpp>

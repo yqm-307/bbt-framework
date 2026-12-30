@@ -14,7 +14,7 @@ driver ──wire──> svc_b(gateway) ──wire──> svc_a(storage)
 - `svc_a` 托管 `storage` 服务（Concurrent），真实后端经
   `CoInstallComponent<RedisNetResource>("cache", …)` 与
   `CoInstallComponent<MongoDbResource>("docs", …)` 装配为 App scope 受管
-  组件，服务经 `ServiceOptions::BindComponent<C>(name)` 声明绑定，handler
+  组件，服务经 `CoBindRole(service, role, component)` 绑定，handler
   经 `GetComponent<C>(name)` 无锁取得组件指针并调用 `Client()` / `DefaultCollection()`；无 KvStore 替身。
   Redis 侧消费 infra 的 `bbt::infra::redis::CoRedisCli`，经框架 `RedisNetResource`
   接入受管组件生命周期：组件 `OnStart` 通过 `BorrowNetworkSource()` 借用宿主共享网络
@@ -35,7 +35,7 @@ driver ──wire──> svc_b(gateway) ──wire──> svc_a(storage)
 把入站预算收敛为 `min(传输硬看门, now+budget)` 并据此中止。旧 header 协议
 没有任何预算字段（且已随 V1 删除），服务端只能吃传输层 `incoming_timeout`
 ——调用方预算根本到不了对端，做不到真正继承。因此本示例三个进程统一走 V2
-会话（该能力由 `bbt_infra_rpc_net` 承载，需 protobuf 前缀在场）。
+会话（该能力由 `bbt::infra_rpc_net` 承载，需 protobuf 前缀在场）。
 
 ## 覆盖路径
 
@@ -88,7 +88,7 @@ option(BBT_ENABLE_DUAL_SERVICE_EXAMPLE "…" OFF)
 
   1. `-DNEED_TEST=ON`（examples 入口由它开启）；
   2. `-DBBT_INFRA_HTTP_NET=ON` + `-DBBT_INFRA_RPC_NET=ON` +
-     `-DBBT_PROTOBUF_PREFIX=<protobuf 前缀>`（三者齐备使 `bbt_infra_rpc_net` 注册）；
+     `-DBBT_PROTOBUF_PREFIX=<protobuf 前缀>`（三者齐备使 `bbt::infra_rpc_net` 注册）；
   3. `-DBBT_INFRA_REDIS_NET=ON` 与 `-DBBT_HIREDIS_PREFIX=<hiredis 前缀>`
      （使 `bbt::infra_redis_net` 注册，`svc_a` 必需；新 net Redis 入口）；
   4. `-DBBT_MONGOC_PREFIX=<mongo-c 前缀>` 与 `-DBBT_MONGOCXX_PREFIX=<mongo-cxx 前缀>`

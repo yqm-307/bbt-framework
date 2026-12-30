@@ -31,11 +31,11 @@
 2. 控制面需要直接触发组件 `CoReload` 或观测终态时，通过 `CoApp::GetComponent<C>` 取得 `result<std::shared_ptr<C>>`；持有该强引用不阻塞 `CoStop`，对象关闭后调用其资源方法诚实返回 `Closed`。
 3. 只要存在处于激活态（`Starting` / `Running` / `Pausing` / `Paused`）的绑定使用者，拒绝单独 `CoPauseObject` 或 `CoStopObject` 目标组件（返回 `Overloaded`）；只要仍有未摘除的绑定边（除随宿主联动收口且宿主已完成 `stop_hook_done` 的私有组件外），拒绝 `CoUninstall`（返回 `Overloaded`）。
 4. 停服与服务联动卸载按逆拓扑保证组件寿命：先关闭新入站并等待在途 RPC 与受管任务退出、执行服务 `OnStop()`，再停止和销毁所绑定的组件。
-5. 配置或连接切换通过目标组件自身的强类型 `CoReload(...)` 完成；重载提交后组件经受保护的 `NotifyReloaded()` 在 `Running` 状态下递增 `revision` 并向 `CoObserve` 派发 `ObjectEventKind::Reloaded` 事件（锁外执行，失败不派发）。
+5. 配置或连接切换通过目标组件自身的强类型 `CoReload(...)` 完成；重载提交后组件经受保护的 `CoCommitReload(...)` 在 `Running` 状态下递增 `revision` 并向 `CoObserve` 派发 `ObjectEventKind::Reloaded` 事件（锁外执行，失败不派发）。
 
 ## 4. 通用服务地址与调用目标
 
-`ServiceOptions::SetServiceAddress` 指定 RPC 服务逻辑名，缺省使用服务实例名（单实例 `CoInstallService<S>(options)` 的默认实例名为 `S::kServiceName`）。一个 App 内已登记服务的逻辑地址不得重复；实例名、逻辑地址、远程 TCP 端点分别用于实例查找、方法分发、物理路由。`AppObjectAddress::Service(name, app)` 是可复制的逻辑地址值，`app` 可省略；`Validate()` 只拒绝空服务名，成功不代表该服务存在、可达或已接纳请求。RPC 调用传服务逻辑名和方法名；不使用 App 内部对象 ID 充当远端地址或授权凭据。
+`ServiceOptions::SetServiceAddress` 指定 RPC 服务逻辑名，缺省使用服务实例名（单实例 `CoInstallService<S>(options)` 的默认实例名为 `S::kServiceName`）。一个 App 内已登记服务的逻辑地址不得重复；实例名、逻辑地址、远程 TCP 端点分别用于实例查找、方法分发、物理路由。RPC 调用传服务逻辑名和方法名；不使用 App 内部对象 ID 充当远端地址或授权凭据。
 
 用 `CallOptions::target` 选择目标：
 

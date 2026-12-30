@@ -1,9 +1,7 @@
 /**
- * framework 公共值层实现：Options 校验、ObjectHandle/ObserverToken 的
- * Registry 委托、AppObjectAddress 校验。
+ * framework 公共值层实现：Options 校验与 ObjectHandle/ObserverToken 的 Registry 委托。
  */
 
-#include <bbt/framework/Address.hpp>
 #include <bbt/framework/Object.hpp>
 #include <bbt/framework/CoService.hpp>
 #include <bbt/framework/internal/Registry.hpp>
@@ -92,17 +90,6 @@ bool ObserverToken::IsActive() const noexcept {
     if (!reg)
         return false;
     return reg->ObserverActive(m_id);
-}
-
-/**
- * ---- AppObjectAddress ----
- */
-
-result<void> AppObjectAddress::Validate() const {
-    if (m_service_name.empty())
-        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                           "AppObjectAddress: service name empty"));
-    return result<void>::ok();
 }
 
 }

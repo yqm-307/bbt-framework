@@ -69,8 +69,6 @@
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 
-#include <bbt/infra/http/Client.hpp>
-#include <bbt/infra/http/Server.hpp>
 #include <bbt/framework/internal/InfraHttpHost.hpp>
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 #include "TestEngineFixture.hpp"
@@ -201,35 +199,6 @@ inf::NetworkLimits Limits() {
                               /*max_header_bytes*/ 64 * 1024,
                               /*max_body_bytes */ 1024 * 1024,
                               /*incoming_timeout*/ 30s};
-}
-
-struct HttpProbe {
-    std::optional<fw::result<inf::http::Response>> out;
-    Latch done{1};
-};
-
-std::shared_ptr<HttpProbe> StartHttpProbe(std::shared_ptr<inf::net::TcpClient> dialer, std::string endpoint) {
-    auto probe = std::make_shared<HttpProbe>();
-    bool submitted = false;
-    g_scheduler->RegistCoroutineTask(
-        [probe, dialer = std::move(dialer), endpoint = std::move(endpoint)] {
-            {
-                auto made = inf::http::Client::Create(dialer, {});
-                if (!made) {
-                    probe->out.emplace(fw::result<inf::http::Response>::err(std::move(made.error())));
-                } else {
-                    auto client = std::move(made).value();
-                    inf::CallOptions opt;
-                    opt.deadline = Clock::now() + 5s;
-                    probe->out.emplace(bbt_co_await client->Get("http://" + endpoint + "/probe", {}, opt));
-                    (void)client->Close();
-                }
-            }
-            probe->done.Down();
-        },
-        submitted);
-    BOOST_REQUIRE(submitted);
-    return probe;
 }
 
 int Code(const fw::Error& e) {
@@ -425,7 +394,7 @@ BOOST_AUTO_TEST_CASE(stop_accepting_closes_gate_rejects_late_entrant) {
         Limits(), inf::ListenAddress{"127.0.0.1", 0}, "close-gate-server");
 
     host->InstallRpcHandler(
-        [st](const inf::rpc::Request& request, const std::function<void()>& dispatched)
+        [st](const inf::rpc::Request& request, const std::function<void()>& dispatched, std::uint64_t)
             -> fw::result<inf::rpc::Response> {
             /**
              * 契约：所有可挂起动作之前释放同步派发门。
@@ -544,7 +513,7 @@ BOOST_AUTO_TEST_CASE(direct_close_publishes_terminal_state) {
                            "close-gate-direct");
     host.InstallRpcHandler(
         [probe](const inf::rpc::Request& request,
-                const std::function<void()>& dispatched)
+                const std::function<void()>& dispatched, std::uint64_t)
             -> fw::result<inf::rpc::Response> {
             dispatched();
             probe->calls.fetch_add(1);
@@ -589,26 +558,23 @@ BOOST_AUTO_TEST_CASE(entered_handler_not_preempted_and_drained) {
         /**
          * Registered driver capacity: server 2 + host egress 1 + test client 1 + runnable worker 1.
          */
-        g_bbt_coroutine_config->m_cfg_static_thread_num = 5;
+        g_bbt_coroutine_config->m_cfg_static_thread_num = 6;
         g_bbt_coroutine_config->m_cfg_stack_size = 64 * 1024;
         g_scheduler->Start();
     }
 
     auto st = std::make_shared<PauseState>();
     framework_test::TestEngineFixture server;
-    auto host = server.MakeHost(Limits(), {"127.0.0.1", 0}, "close-gate-http");
-    host->InstallHandler(
-        [st](inf::IncomingCallContext, inf::http::IncomingRequest)
-            -> fw::result<inf::http::Response> {
+    auto host = server.MakeHost(Limits(), {"127.0.0.1", 0}, "close-gate-rpc-drain");
+    host->InstallRpcHandler(
+        [st](const inf::rpc::Request& request, const std::function<void()>& dispatched, std::uint64_t)
+            -> fw::result<inf::rpc::Response> {
+            dispatched();
             st->calls.fetch_add(1);
             st->entered.Down();
-            /**
-             * 已过门：挂起，等测试放行
-             */
             st->gate.Wait(Clock::now() + 30s);
             st->returned.store(true);
-            return fw::result<inf::http::Response>::ok(
-                inf::http::Response{200, {}, "ok"});
+            return fw::result<inf::rpc::Response>::ok(inf::rpc::Response::FromRequest(request));
         });
     BOOST_REQUIRE(framework_test::StartTestHost(*host));
     const auto endpoint = host->bound_endpoint();
@@ -616,7 +582,19 @@ BOOST_AUTO_TEST_CASE(entered_handler_not_preempted_and_drained) {
 
     auto engine = host->SharedEngine();
     BOOST_REQUIRE(engine);
-    auto http_state = StartHttpProbe(host->Dialer(), endpoint);
+    CallerRuntime caller;
+    caller.Start("close-gate-rpc-drain-caller");
+
+    auto reply = std::make_shared<std::optional<fw::result<inf::rpc::Response>>>();
+    auto reply_done = std::make_shared<Latch>(1);
+    bool succ = false;
+    g_scheduler->RegistCoroutineTask(
+        [egress = caller.egress, endpoint, reply, reply_done] {
+            reply->emplace(Call(egress, endpoint, MakeRequest("t3-entered")));
+            reply_done->Down();
+        },
+        succ);
+    BOOST_REQUIRE(succ);
 
     BOOST_REQUIRE(st->entered.WaitFor(5s));
     BOOST_CHECK_EQUAL(st->calls.load(), 1);
@@ -627,24 +605,23 @@ BOOST_AUTO_TEST_CASE(entered_handler_not_preempted_and_drained) {
     BOOST_CHECK_MESSAGE(!r, "entered handler must keep drain pending");
     if (!r)
         BOOST_CHECK(r.error().code == fw::ErrorCode::TimedOut);
-    BOOST_CHECK(!host->http_owner_released());
+    BOOST_CHECK(!host->rpc_server_closed());
     BOOST_CHECK(engine->Phase() == inf::net::EnginePhase::Running);
-    /**
-     * StopAccepting 未取消在途 handler
-     */
     BOOST_CHECK(!st->returned.load());
 
     st->gate.Open();
-    BOOST_REQUIRE(http_state->done.WaitFor(5s));
-    BOOST_REQUIRE(http_state->out.has_value());
-    BOOST_CHECK_MESSAGE(bool(http_state->out.value()),
+    BOOST_REQUIRE(reply_done->WaitFor(5s));
+    BOOST_REQUIRE(reply->has_value());
+    BOOST_CHECK_MESSAGE(bool(reply->value()),
                         "reply path must stay open across StopAccepting");
     BOOST_CHECK(st->returned.load());
     BOOST_REQUIRE(framework_test::DrainTestHost(*host, Clock::now() + 2s));
-    BOOST_CHECK(host->http_owner_released());
+    BOOST_CHECK(host->rpc_server_closed());
     BOOST_CHECK(engine->Phase() == inf::net::EnginePhase::Running);
 
+    caller.Stop();
     framework_test::CloseTestHost(*host);
+    BOOST_CHECK(host->rpc_owner_released());
     BOOST_REQUIRE(!server.Finish());
     BOOST_CHECK(engine->Phase() == inf::net::EnginePhase::Stopped);
 }
@@ -665,7 +642,7 @@ BOOST_AUTO_TEST_CASE(rpc_handler_exception_releases_inflight) {
     framework_test::TestEngineFixture server;
     auto host = server.MakeHost(Limits(), {"127.0.0.1", 0}, "close-gate-exc");
     host->InstallRpcHandler(
-        [probe](const inf::rpc::Request&, const std::function<void()>& dispatched)
+        [probe](const inf::rpc::Request&, const std::function<void()>& dispatched, std::uint64_t)
             -> fw::result<inf::rpc::Response> {
             dispatched();
             probe->calls.fetch_add(1);
@@ -691,7 +668,7 @@ BOOST_AUTO_TEST_CASE(rpc_handler_exception_releases_inflight) {
      * size_t 减成极大值，后续排空断言随即失败）。
      */
     host->InstallRpcHandler(
-        [](const inf::rpc::Request& request, const std::function<void()>& dispatched)
+        [](const inf::rpc::Request& request, const std::function<void()>& dispatched, std::uint64_t)
             -> fw::result<inf::rpc::Response> {
             dispatched();
             return fw::result<inf::rpc::Response>::ok(
@@ -712,66 +689,6 @@ BOOST_AUTO_TEST_CASE(rpc_handler_exception_releases_inflight) {
         BOOST_CHECK(drained.error().code == fw::ErrorCode::TimedOut);
 
     caller.Stop();
-    framework_test::CloseTestHost(*host);
-}
-
-/**
- * T5：handler 抛异常的框架侧判别（真实 infra loopback，HTTP）。
- * infra 契约（`http/Server.hpp`：异常由边界捕获转 InternalError）把 handler
- * 异常在协程边界内吞掉 → 客户端收到 500 终态回复、进程不抛异常。但框架自己的
- * 在途记账仍必须归零——修前 inflight 永久 +1，下面的排空断言会真实失败（TimedOut）。
- */
-BOOST_AUTO_TEST_CASE(loopback_http_handler_exception_drains_inflight) {
-    if (!g_scheduler->IsInitialized()) {
-        g_bbt_coroutine_config->m_cfg_static_thread_num = 5;
-        g_bbt_coroutine_config->m_cfg_stack_size = 64 * 1024;
-        g_scheduler->Start();
-    }
-
-    auto st = std::make_shared<PauseState>();
-    framework_test::TestEngineFixture server;
-    auto host = server.MakeHost(Limits(), {"127.0.0.1", 0}, "close-gate-http-exc");
-    host->InstallHandler(
-        [st](inf::IncomingCallContext, inf::http::IncomingRequest)
-            -> fw::result<inf::http::Response> {
-            st->calls.fetch_add(1);
-            st->entered.Down();
-            /**
-             * 越过 _InvokeHttp 调用点
-             */
-            throw std::runtime_error("http handler boom");
-        });
-    BOOST_REQUIRE(framework_test::StartTestHost(*host));
-    const auto endpoint = host->bound_endpoint();
-    BOOST_REQUIRE(!endpoint.empty());
-
-    auto http_state = StartHttpProbe(host->Dialer(), endpoint);
-
-    /**
-     * handler 已进入（抛异常前）
-     */
-    BOOST_REQUIRE(st->entered.WaitFor(5s));
-    BOOST_CHECK_EQUAL(st->calls.load(), 1);
-    /**
-     * 客户端拿到终态回复：infra 边界把异常转 InternalError → 500。
-     */
-    BOOST_REQUIRE(http_state->done.WaitFor(5s));
-    BOOST_REQUIRE(http_state->out.has_value());
-    BOOST_REQUIRE_MESSAGE(
-        bool(http_state->out.value()),
-        "handler exception must yield a terminal reply, not an aborted connection");
-    BOOST_CHECK_EQUAL(
-        static_cast<int>(http_state->out.value().value().status_code), 500);
-
-    /**
-     * 判别点：异常栈展开已减一 → 排空成立。修前 inflight 停在 1 → TimedOut。
-     */
-    auto drained = framework_test::DrainTestHost(*host, Clock::now() + 2s);
-    BOOST_CHECK_MESSAGE(
-        drained,
-        "framework in-flight count must be released on handler exception");
-    BOOST_CHECK(host->http_owner_released());
-
     framework_test::CloseTestHost(*host);
 }
 
@@ -800,7 +717,7 @@ BOOST_AUTO_TEST_CASE(late_handler_waitstopped_failure_then_recover) {
     auto host = server.MakeHost(Limits(), {"127.0.0.1", 0}, "close-gate-late");
     host->InstallRpcHandler(
         [st](const inf::rpc::Request& request,
-             const std::function<void()>& dispatched)
+             const std::function<void()>& dispatched, std::uint64_t)
             -> fw::result<inf::rpc::Response> {
             dispatched();
             st->calls.fetch_add(1);
@@ -887,7 +804,7 @@ BOOST_AUTO_TEST_CASE(direct_close_on_started_host_releases_owners) {
     auto host = server.MakeHost(Limits(), {"127.0.0.1", 0}, "close-gate-direct-started");
     host->InstallRpcHandler(
         [probe](const inf::rpc::Request& request,
-                const std::function<void()>& dispatched)
+                const std::function<void()>& dispatched, std::uint64_t)
             -> fw::result<inf::rpc::Response> {
             dispatched();
             probe->calls.fetch_add(1);
@@ -925,7 +842,7 @@ BOOST_AUTO_TEST_CASE(close_with_paused_handler_returns_without_waiting) {
     auto host = server.MakeHost(Limits(), {"127.0.0.1", 0}, "close-gate-paused");
     host->InstallRpcHandler(
         [st](const inf::rpc::Request& request,
-             const std::function<void()>& dispatched)
+             const std::function<void()>& dispatched, std::uint64_t)
             -> fw::result<inf::rpc::Response> {
             dispatched();
             st->calls.fetch_add(1);
@@ -1163,7 +1080,7 @@ BOOST_AUTO_TEST_CASE(close_seals_egress_and_drains_inflight_outbound_before_owne
         Limits(), inf::ListenAddress{"127.0.0.1", 0}, "close-gate-outbound-server");
     server_host->InstallRpcHandler(
         [st](const inf::rpc::Request& request,
-             const std::function<void()>& dispatched)
+             const std::function<void()>& dispatched, std::uint64_t)
             -> fw::result<inf::rpc::Response> {
             dispatched();
             st->calls.fetch_add(1);

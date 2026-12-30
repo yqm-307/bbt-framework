@@ -1,9 +1,9 @@
 # 业务切片示例（唯一业务 .proto + C++ server + Python client）。
-# 仅当 bbt_infra_rpc_net 可用时被父级加入（见根 CMakeLists）。
+# 仅当 bbt::infra_rpc_net 可用时被父级加入（见根 CMakeLists）。
 add_subdirectory(getvalue)
 
 # 单进程双 Service fixture。与 getvalue 同一前置（本目录被
-# 加入即代表 NEED_TEST=ON 且 bbt_infra_rpc_net 已注册），复用 getvalue_proto，无
+# 加入即代表 NEED_TEST=ON 且 bbt::infra_rpc_net 已注册），复用 getvalue_proto，无
 # Redis/Mongo/Compose 依赖。
 add_subdirectory(two_service)
 
@@ -12,7 +12,7 @@ add_subdirectory(two_service)
 add_subdirectory(rpc_policy)
 
 # 容量 / 并发上下文 / 关闭生命周期验收 fixture + driver。
-# 与 getvalue/two_service 同一前置（NEED_TEST=ON 且 bbt_infra_rpc_net 已注册）。
+# 与 getvalue/two_service 同一前置（NEED_TEST=ON 且 bbt::infra_rpc_net 已注册）。
 add_subdirectory(lifecycle_matrix)
 
 # 组件例程本身不使用 RPC，但当前示例构建仍共用强制 wire 验收的前置条件。
@@ -31,7 +31,7 @@ endif()
 
 # 双服务资源示例（svc_a/svc_b/driver）。只在显式
 # BBT_ENABLE_DUAL_SERVICE_EXAMPLE=ON 时加入——默认 OFF 时本仓不引入
-# hiredis/mongo-cxx-driver。四项前置条件（NEED_TEST、bbt_infra_rpc_net、
+# hiredis/mongo-cxx-driver。四项前置条件（NEED_TEST、bbt::infra_rpc_net、
 # bbt::infra_redis_net、bbt::infra_mongo）与 fail-closed 门禁都在根 CMakeLists
 # 判定（那里能看到全部条件），此处不重复判定、不做降级跳过。
 if(BBT_ENABLE_DUAL_SERVICE_EXAMPLE)

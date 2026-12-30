@@ -32,7 +32,7 @@
   `bbt::infra_mongo` 目标在场时注册；`BBT_REQUIRE_RESOURCE_LIVE_TESTS=ON` 时缺模块即 configure 失败。
   环境缺后端时进程以 77 退出配合 `SKIP_RETURN_CODE` 标 Skipped，不伪装通过。
   **注意**：`Test_framework_resource_live.cc` 与 `Test_framework_resource_combined.cc`
-  已迁移到当前公共 API（受管组件 `CoInstallComponent` + 声明式 `BindComponent` +
+  已迁移到当前公共 API（受管组件 `CoInstallComponent` + `CoBindRole` +
   `Client()` / `DefaultCollection()`，`CoStart/CoWaitShutdownRequest/CoStop` 生命周期）；仅构建 live 目标
   不能作为真实后端通过的证据。
 - `examples.ecommerce_cluster` 仅在 `bbt::infra_consul` 存在且 `BBT_CONSUL_BINARY` 指向可执行文件时注册。

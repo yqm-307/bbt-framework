@@ -490,8 +490,7 @@ template <class S>
 S* ManagedService(fw::CoApp& app, std::shared_ptr<void>& owner) {
     const auto reg = fw::RegistryForTest(app);
     std::lock_guard<std::mutex> lk(reg->Mutex());
-    auto* e = reg->FindByTypeNameLocked(
-        fw::ObjectKind::Service, S::kServiceName);
+    auto* e = reg->FindServiceLocked(S::kServiceName);
     if (!e)
         return nullptr;
     owner = e->object;
@@ -597,9 +596,8 @@ CO_TEST_CASE(drain_failure_reports_incomplete_and_allows_retry) {
         };
         auto app = MakeApp(AppOpts(), host);
         BOOST_REQUIRE(app);
-        auto r = bbt_co_await app->CoInstallService<EchoSvc>(ConcurrentOpts());
-        BOOST_REQUIRE(r);
-        r = bbt_co_await app->CoStart();
+        BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoSvc>(ConcurrentOpts()));
+        auto r = bbt_co_await app->CoStart();
         BOOST_REQUIRE(r);
         BOOST_REQUIRE(host->start_seen.WaitFor(kWait));
 
@@ -672,9 +670,8 @@ CO_TEST_CASE(drain_pending_then_late_completion_closes_clean) {
     };
     auto app = MakeApp(AppOpts(), host);
     BOOST_REQUIRE(app);
-    auto r = bbt_co_await app->CoInstallService<EchoSvc>(ConcurrentOpts());
-    BOOST_REQUIRE(r);
-    r = bbt_co_await app->CoStart();
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoSvc>(ConcurrentOpts()));
+    auto r = bbt_co_await app->CoStart();
     BOOST_REQUIRE(r);
     BOOST_REQUIRE(host->start_seen.WaitFor(kWait));
 
@@ -733,10 +730,8 @@ CO_TEST_CASE(install_registers_and_rejects_duplicate) {
     auto host = std::make_shared<StubNetHost>();
     auto app = MakeApp(AppOpts(), host);
 
-    auto r = bbt_co_await app->CoInstallService<ResSvc>(ConcurrentOpts());
-    BOOST_REQUIRE(r);
-    r = bbt_co_await app->CoInstallService<KeyedSvc>(ActorOpts());
-    BOOST_REQUIRE(r);
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService<ResSvc>(ConcurrentOpts()));
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService<KeyedSvc>(ActorOpts()));
 
     /**
      * 三个同类型不同名组件（资源对应物）；显式绑定逐个建立。
@@ -744,40 +739,36 @@ CO_TEST_CASE(install_registers_and_rejects_duplicate) {
     auto res = std::make_shared<ResShared>(7);
     auto primary = std::make_shared<ResShared>(11);
     auto replica = std::make_shared<ResShared>(22);
-    r = bbt_co_await app->CoInstallComponent<DummyComponent>(
-        "res-default", DummyComponent::Options{res});
-    BOOST_REQUIRE(r);
-    r = bbt_co_await app->CoInstallComponent<DummyComponent>(
-        "primary", DummyComponent::Options{primary});
-    BOOST_REQUIRE(r);
-    r = bbt_co_await app->CoInstallComponent<DummyComponent>(
-        "replica", DummyComponent::Options{replica});
-    BOOST_REQUIRE(r);
+    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<DummyComponent>(
+        "res-default", DummyComponent::Options{res}));
+    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<DummyComponent>(
+        "primary", DummyComponent::Options{primary}));
+    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<DummyComponent>(
+        "replica", DummyComponent::Options{replica}));
 
     auto svc_handle = app->FindService("res");
-    BOOST_REQUIRE(svc_handle);
-    auto bound = bbt_co_await app->CoBindComponent<DummyComponent>(
-        svc_handle.value(), "res-default");
+    auto h_default = app->FindComponent<DummyComponent>("res-default");
+    auto h_primary = app->FindComponent<DummyComponent>("primary");
+    auto h_replica = app->FindComponent<DummyComponent>("replica");
+    BOOST_REQUIRE(svc_handle && h_default && h_primary && h_replica);
+    auto bound = app->CoBindRole(svc_handle.value(), "res-default", h_default.value());
     BOOST_REQUIRE(bound);
-    bound = bbt_co_await app->CoBindComponent<DummyComponent>(
-        svc_handle.value(), "primary");
+    bound = app->CoBindRole(svc_handle.value(), "primary", h_primary.value());
     BOOST_REQUIRE(bound);
-    bound = bbt_co_await app->CoBindComponent<DummyComponent>(
-        svc_handle.value(), "replica");
+    bound = app->CoBindRole(svc_handle.value(), "replica", h_replica.value());
     BOOST_REQUIRE(bound);
 
     /**
      * 同名重复注册被明确拒绝（EchoSvc 与 EchoDupSvc 的 kServiceName 同为
      * "echo"，先装 EchoSvc 占位）。
      */
-    r = bbt_co_await app->CoInstallService<EchoSvc>(ConcurrentOpts());
-    BOOST_REQUIRE(r);
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoSvc>(ConcurrentOpts()));
     auto dup = bbt_co_await app->CoInstallService<EchoDupSvc>(ConcurrentOpts());
     BOOST_REQUIRE(!dup);
     BOOST_CHECK(dup.error().code == fw::ErrorCode::InvalidArgument);
     BOOST_TEST(dup.error().message.find("duplicate") != std::string::npos);
 
-    r = bbt_co_await app->CoStart();
+    auto r = bbt_co_await app->CoStart();
     BOOST_REQUIRE(r);
     BOOST_REQUIRE(host->start_seen.WaitFor(kWait));
 
@@ -931,9 +922,8 @@ CO_TEST_CASE(unconfigured_route_target_rejected) {
     auto app = MakeApp(
         AppOpts({fw::StaticRoute{"svc.allowed", "127.0.0.1:9001"}}),
         host, std::move(send));
-    auto r = bbt_co_await app->CoInstallService<CallerSvc>(ConcurrentOpts());
-    BOOST_REQUIRE(r);
-    r = bbt_co_await app->CoStart();
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService<CallerSvc>(ConcurrentOpts()));
+    auto r = bbt_co_await app->CoStart();
     BOOST_REQUIRE(r);
     BOOST_REQUIRE(host->start_seen.WaitFor(kWait));
 
@@ -1016,7 +1006,8 @@ CO_TEST_CASE(shutdown_order_stop_accepting_before_drain) {
     auto app = MakeApp(AppOpts(), host);
 
     auto h = RunApp(app, [app] {
-        return bbt_co_await app->CoInstallService<EchoSvc>(ConcurrentOpts());
+        auto installed = bbt_co_await app->CoInstallService<EchoSvc>(ConcurrentOpts());
+        return installed ? fw::result<void>::ok() : fw::result<void>::err(std::move(installed.error()));
     });
     BOOST_REQUIRE(host->start_seen.WaitFor(kWait));
     app->RequestShutdown();
@@ -1047,10 +1038,9 @@ CO_TEST_CASE(startup_failure_rolls_back_in_order) {
         host->create_rc = fw::result<void>::err(
             fw::MakeError(fw::ErrorCode::InternalError, "create boom"));
         auto app = MakeApp(AppOpts(), host);
-        auto r = bbt_co_await app->CoInstallService<EchoSvc>(ConcurrentOpts());
-        BOOST_REQUIRE(r);
+        BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoSvc>(ConcurrentOpts()));
 
-        r = bbt_co_await app->CoStart();
+        auto r = bbt_co_await app->CoStart();
         BOOST_REQUIRE(!r);
         BOOST_CHECK(r.error().code == fw::ErrorCode::InternalError);
         BOOST_TEST(host->Names() == std::vector<std::string>(
@@ -1069,10 +1059,9 @@ CO_TEST_CASE(startup_failure_rolls_back_in_order) {
         host->start_rc = fw::result<void>::err(
             fw::MakeError(fw::ErrorCode::Unavailable, "start boom"));
         auto app = MakeApp(AppOpts(), host);
-        auto r = bbt_co_await app->CoInstallService<EchoSvc>(ConcurrentOpts());
-        BOOST_REQUIRE(r);
+        BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoSvc>(ConcurrentOpts()));
 
-        r = bbt_co_await app->CoStart();
+        auto r = bbt_co_await app->CoStart();
         BOOST_REQUIRE(!r);
         BOOST_CHECK(r.error().code == fw::ErrorCode::Unavailable);
         const auto calls = host->Snapshot();
@@ -1111,9 +1100,8 @@ CO_TEST_CASE(drain_timeout_reports_incomplete_then_completes) {
         return fw::result<void>::ok();
     };
     auto app = MakeApp(AppOpts(), host);
-    auto r = bbt_co_await app->CoInstallService<EchoSvc>(ConcurrentOpts());
-    BOOST_REQUIRE(r);
-    r = bbt_co_await app->CoStart();
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoSvc>(ConcurrentOpts()));
+    auto r = bbt_co_await app->CoStart();
     BOOST_REQUIRE(r);
     BOOST_REQUIRE(host->start_seen.WaitFor(kWait));
 
@@ -1195,15 +1183,14 @@ CO_TEST_CASE(two_apps_have_independent_lifecycles) {
 CO_TEST_CASE(shutdown_requested_before_start_still_stops) {
     auto host = std::make_shared<StubNetHost>();
     auto app = MakeApp(AppOpts(), host);
-    auto r = bbt_co_await app->CoInstallService<EchoSvc>(ConcurrentOpts());
-    BOOST_REQUIRE(r);
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoSvc>(ConcurrentOpts()));
 
     /**
      * 先于启动置位：CoWaitShutdownRequest 立即完成。
      */
     app->RequestShutdown();
 
-    r = bbt_co_await app->CoStart();
+    auto r = bbt_co_await app->CoStart();
     BOOST_REQUIRE(r);
     BOOST_REQUIRE(host->start_seen.WaitFor(kWait));
 
@@ -1450,8 +1437,8 @@ CO_TEST_CASE(paused_app_rejects_start_and_resume_keeps_ordered_state) {
     auto host = std::make_shared<StubNetHost>();
     auto app = MakeApp(AppOpts(), host);
 
-    auto r = bbt_co_await app->CoInstallService<EchoSvc>(ConcurrentOpts());
-    BOOST_REQUIRE(r);
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoSvc>(ConcurrentOpts()));
+    fw::result<void> r = fw::result<void>::ok();
     const fw::ServiceOptions ordered_opts =
         fw::ServiceOptions{}
             .SetExecution(fw::ExecutionPolicy::SerialByKey)
@@ -1460,10 +1447,8 @@ CO_TEST_CASE(paused_app_rejects_start_and_resume_keeps_ordered_state) {
             .SetSerialQueueCapacity(16)
             .SetOrderedIngress(
                 fw::OrderedIngressOptions{/*enabled*/ true, 8, 64, 65536});
-    r = bbt_co_await app->CoInstallService<OrderedEchoSvc>(ordered_opts);
-    BOOST_REQUIRE(r);
-    r = bbt_co_await app->CoInstallService<HoldSvc>(ActorOpts());
-    BOOST_REQUIRE(r);
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService<OrderedEchoSvc>(ordered_opts));
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService<HoldSvc>(ActorOpts()));
 
     fw::OrderedGrant grant;
     grant.service = "ordered-echo";
@@ -1647,9 +1632,8 @@ CO_TEST_CASE(uninstall_contract_inflight_settles_and_rejects_fresh) {
     auto host = std::make_shared<StubNetHost>();
     auto app = MakeApp(AppOpts(), host);
 
-    auto r = bbt_co_await app->CoInstallService<HoldSvc>(ActorOpts());
-    BOOST_REQUIRE(r);
-    r = bbt_co_await app->CoStart();
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService<HoldSvc>(ActorOpts()));
+    auto r = bbt_co_await app->CoStart();
     BOOST_REQUIRE(r);
     BOOST_REQUIRE(host->start_seen.WaitFor(kWait));
 
@@ -1691,9 +1675,11 @@ CO_TEST_CASE(uninstall_contract_inflight_settles_and_rejects_fresh) {
     };
     auto u = std::make_shared<UninstallCall>();
     bool u_submitted = false;
+    const auto hold_h = app->FindService("hold");
+    BOOST_REQUIRE(hold_h);
     g_scheduler->RegistCoroutineTask(
-        [app, u] {
-            u->out = bbt_co_await app->CoUninstallService<HoldSvc>();
+        [app, u, hold_h = hold_h.value()] {
+            u->out = bbt_co_await app->CoUninstall(hold_h);
             u->done.CountDown();
         },
         u_submitted);
@@ -1750,12 +1736,12 @@ CO_TEST_CASE(uninstall_contract_inflight_settles_and_rejects_fresh) {
      * 登记与安装描述同步摘除：重复卸载 NotFound；同名重装无 duplicate；
      * 重装的服务可再次干净卸载。
      */
-    auto again = bbt_co_await app->CoUninstallService<HoldSvc>();
+    auto again = bbt_co_await app->CoUninstall(hold_h.value());
     BOOST_REQUIRE(!again);
     BOOST_CHECK(again.error().code == fw::ErrorCode::NotFound);
-    r = bbt_co_await app->CoInstallService<HoldSvc>(ActorOpts());
-    BOOST_REQUIRE(r);
-    r = bbt_co_await app->CoUninstallService<HoldSvc>();
+    auto reinstalled = bbt_co_await app->CoInstallService<HoldSvc>(ActorOpts());
+    BOOST_REQUIRE(reinstalled);
+    r = bbt_co_await app->CoUninstall(reinstalled.value());
     BOOST_REQUIRE(r);
 
     app->RequestShutdown();

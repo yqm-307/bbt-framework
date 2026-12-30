@@ -484,7 +484,7 @@ RelationToken RecordRelationBegin(std::uint64_t expected_gen, RelationKind kind,
                                   std::uint64_t binding_or_scope_token, std::uint64_t parent_token,
                                   std::uint64_t dispatch_co_id, std::uint64_t exec_co_id,
                                   std::string_view request_id, std::string_view actor_key,
-                                  std::uint32_t queued_depth, bool shared_resource,
+                                  std::uint32_t queued_depth,
                                   std::uint64_t* start_ns, std::uint64_t local_attempt_id) noexcept {
     if (expected_gen == 0 || ActiveGeneration() != expected_gen) {
         return {};
@@ -517,7 +517,6 @@ RelationToken RecordRelationBegin(std::uint64_t expected_gen, RelationKind kind,
             record.start_ns = now;
             record.updated_ns = now;
             record.queued_depth = queued_depth;
-            record.shared_resource = shared_resource;
             CopyId(record.entity_id, entity_id);
             CopyId(record.target_id, target_id);
             CopyId(record.request_id, request_id);

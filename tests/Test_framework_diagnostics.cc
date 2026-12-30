@@ -442,17 +442,13 @@ BOOST_AUTO_TEST_CASE(component_reinstall_keeps_generations_distinct) {
     BOOST_REQUIRE(diag::Enable() == diag::SwitchStatus::Ok);
     RunInManagedCoroutine([] {
         auto app = MakeTestApp();
-        BOOST_REQUIRE(app);
-        BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<SharedComponent>("shared", {}));
-        BOOST_REQUIRE(bbt_co_await app->CoInstallService<Borrower>(fw::ServiceOptions{}.SetMaxInflight(4)));
-        const auto borrower = app->FindService("borrower");
+        const auto shared = bbt_co_await app->CoInstallComponent<SharedComponent>("shared", {});
+        BOOST_REQUIRE(shared);
+        const auto borrower = bbt_co_await app->CoInstallService<Borrower>(fw::ServiceOptions{}.SetMaxInflight(4));
         BOOST_REQUIRE(borrower);
         constexpr auto kind = diag::RelationKind::ComponentBinding;
 
-        const auto bind_shared = [&] {
-            return bbt_co_await app->CoBindComponent<SharedComponent>(borrower.value(), "shared");
-        };
-        BOOST_REQUIRE(bind_shared());
+        BOOST_REQUIRE(app->CoBindRole(borrower.value(), "shared", shared.value()));
         std::uint64_t old_generation = 0;
         {
             const auto active = QueryKind(kind);
@@ -460,13 +456,12 @@ BOOST_AUTO_TEST_CASE(component_reinstall_keeps_generations_distinct) {
             old_generation = active.active_relations.front().target_generation;
             BOOST_REQUIRE_NE(old_generation, 0u);
         }
-        BOOST_REQUIRE(bbt_co_await app->CoUnbindComponent<SharedComponent>(borrower.value(), "shared"));
+        BOOST_REQUIRE(app->CoUnbindRole(borrower.value(), "shared"));
         BOOST_TEST(QueryKind(kind).active_relations.empty());
-        BOOST_REQUIRE(bbt_co_await app->CoUninstallComponent<SharedComponent>("shared"));
-        BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<SharedComponent>("shared", {}));
-        auto reinstalled = app->FindComponent<SharedComponent>("shared");
+        BOOST_REQUIRE(bbt_co_await app->CoUninstall(shared.value()));
+        const auto reinstalled = bbt_co_await app->CoInstallComponent<SharedComponent>("shared", {});
         BOOST_REQUIRE(reinstalled);
-        BOOST_REQUIRE(bind_shared());
+        BOOST_REQUIRE(app->CoBindRole(borrower.value(), "shared", reinstalled.value()));
         {
             const auto unfiltered = QueryKind(kind);
             BOOST_REQUIRE_EQUAL(unfiltered.active_relations.size(), 1u);
@@ -494,7 +489,7 @@ BOOST_AUTO_TEST_CASE(actor_dispatch_timeout_keeps_running_relation_until_exit) {
         std::uint64_t service_generation = 0;
         {
             std::lock_guard lock(registry->Mutex());
-            const auto* entry = registry->FindByTypeNameLocked(fw::ObjectKind::Service, GatedService::kServiceName);
+            const auto* entry = registry->FindServiceLocked(GatedService::kServiceName);
             BOOST_REQUIRE(entry != nullptr);
             owner = entry->object;
             service_generation = entry->generation;
@@ -594,7 +589,7 @@ BOOST_AUTO_TEST_CASE(dispatch_local_attempt_id_and_actor_serial_child_scope) {
         std::uint64_t service_generation = 0;
         {
             std::lock_guard lock(registry->Mutex());
-            const auto* entry = registry->FindByTypeNameLocked(fw::ObjectKind::Service, AttemptService::kServiceName);
+            const auto* entry = registry->FindServiceLocked(AttemptService::kServiceName);
             BOOST_REQUIRE(entry != nullptr);
             owner = entry->object;
             service_generation = entry->generation;

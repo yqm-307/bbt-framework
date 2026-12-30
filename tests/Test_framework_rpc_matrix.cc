@@ -815,9 +815,10 @@ BOOST_AUTO_TEST_CASE(explicit_local_and_remote_share_public_call_boundary) {
             fw::AppOptions{}.SetAppLimits({64, 64, 64}).SetDynamicRoutes(routes).SetNetworkLimits({64, 64, 16384, 65536, 3s}).SetLocalIdentity("matrix-boundary-client").SetRpcPolicy(std::make_shared<BoundaryPolicy>()),
             "matrix-boundary-client", client_engine.Gate());
         BOOST_REQUIRE(bbt_co_await local_app->CoInstallService<NetMatrixSvc>(ConcurrentOpts(1)));
-        BOOST_REQUIRE(bbt_co_await local_app->CoInstallComponent<BoundaryComponent>("caller-component", {}));
-        BOOST_REQUIRE(bbt_co_await local_app->CoInstallService<BoundaryCaller>(
-            ConcurrentOpts(1).BindComponent<BoundaryComponent>("caller-component")));
+        auto comp_h = bbt_co_await local_app->CoInstallComponent<BoundaryComponent>("caller-component", {});
+        auto caller_h = bbt_co_await local_app->CoInstallService<BoundaryCaller>(ConcurrentOpts(1));
+        BOOST_REQUIRE(comp_h && caller_h);
+        BOOST_REQUIRE(local_app->CoBindRole(caller_h.value(), "caller-component", comp_h.value()));
         BOOST_REQUIRE(bbt_co_await local_app->CoStart());
         BOOST_CHECK(local_app->BoundEndpoint().empty());
         const auto handle = local_app->FindService(BoundaryCaller::kServiceName);

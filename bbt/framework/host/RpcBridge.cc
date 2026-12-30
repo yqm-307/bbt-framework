@@ -42,16 +42,4 @@ bbt_co_async result<bbt::infra::rpc::Response> RpcEgress::Call(std::string_view 
     }
     return reply;
 }
-
-bbt_co_async result<void> RpcEgress::Send(std::string_view target, const bbt::infra::rpc::Request& request,
-                                          const bbt::infra::rpc::SendOptions& options) {
-    auto host = m_host.lock();
-    if (!host || !host->has_rpc_client())
-        return result<void>::err(MakeError(
-            ErrorCode::RuntimeUnavailable, "rpc egress: host client unavailable"));
-    if (request.Payload().size() > host->network_limits().max_body_bytes)
-        return result<void>::err(MakeError(
-            ErrorCode::InvalidArgument, "rpc egress: request body exceeds host limit"));
-    return bbt_co_await host->RpcSend(target, request, options);
-}
 }

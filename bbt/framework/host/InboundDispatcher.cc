@@ -485,7 +485,7 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
         dispatch_co_id = bbt::co::GetLocalCoroutineId();
         relation = diag::RecordRelationBegin(diag_gen, RelationKind::InboundDispatch, phase,
                                              request.Service(), target.service_generation,
-                                             {}, 0, 0, 0, dispatch_co_id, 0, ctx->request_id, actor_key, 0, false,
+                                             {}, 0, 0, 0, dispatch_co_id, 0, ctx->request_id, actor_key, 0,
                                              start_ns, local_attempt_id);
     };
     const auto end_relation = [&]() noexcept {

@@ -433,13 +433,18 @@ CO_TEST_CASE(factory_resources_start_and_close_in_order) {
     CacheSvc::s_missing_not_found.store(false, std::memory_order_release);
     SecondSvc::s_cache_addr.store(0, std::memory_order_release);
 
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<CacheSvc>(
-        ServiceOpts()
-            .BindComponent<StubResource>("cache")
-            .BindComponent<StubResource>("session")
-            .BindComponent<PlainResource>("plain")));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<SecondSvc>(
-        ServiceOpts().BindComponent<StubResource>("cache")));
+    auto cache_svc = bbt_co_await app->CoInstallService<CacheSvc>(ServiceOpts());
+    BOOST_REQUIRE(cache_svc);
+    auto cache_h = app->FindComponent<StubResource>("cache");
+    auto session_h = app->FindComponent<StubResource>("session");
+    auto plain_h_bind = app->FindComponent<PlainResource>("plain");
+    BOOST_REQUIRE(cache_h && session_h && plain_h_bind);
+    BOOST_REQUIRE(app->CoBindRole(cache_svc.value(), "cache", cache_h.value()));
+    BOOST_REQUIRE(app->CoBindRole(cache_svc.value(), "session", session_h.value()));
+    BOOST_REQUIRE(app->CoBindRole(cache_svc.value(), "plain", plain_h_bind.value()));
+    auto second_svc = bbt_co_await app->CoInstallService<SecondSvc>(ServiceOpts());
+    BOOST_REQUIRE(second_svc);
+    BOOST_REQUIRE(app->CoBindRole(second_svc.value(), "cache", cache_h.value()));
 
     auto started = bbt_co_await app->CoStart();
     BOOST_REQUIRE(started);
@@ -597,7 +602,7 @@ CO_TEST_CASE(factory_start_failure_rolls_back) {
     auto bad_info = bad_h.value().Info();
     BOOST_REQUIRE(bad_info);
     BOOST_CHECK(bad_info.value().state == fw::ObjectState::Failed);
-    BOOST_REQUIRE(bbt_co_await app->CoUninstallComponent<StubResource>("bad"));
+    BOOST_REQUIRE(bbt_co_await app->CoUninstall(bad_h.value()));
     BOOST_TEST(fail_s->close_calls.load() >= 1);
     BOOST_TEST(fail_s->closed.load());
     CheckNetworkNeverStarted(*host);
@@ -830,8 +835,9 @@ CO_TEST_CASE(resource_start_throw_rolls_back_via_exception_boundary) {
      * Start 相位抛异常的对象保留 owner（Failed）；「半装配资源被同步
      * Close 收束」由显式卸载收口完成（Close 至少一次，closed 终态）。
      */
-    BOOST_REQUIRE(bbt_co_await
-        app->CoUninstallComponent<ThrowingStartResource>("thrown"));
+    auto thrown_h = app->FindComponent<ThrowingStartResource>("thrown");
+    BOOST_REQUIRE(thrown_h);
+    BOOST_REQUIRE(bbt_co_await app->CoUninstall(thrown_h.value()));
     BOOST_TEST(s->close_calls.load() >= 1);
     BOOST_TEST(s->closed.load());
     CheckNetworkNeverStarted(*host);

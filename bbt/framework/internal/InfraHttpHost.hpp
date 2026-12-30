@@ -1,7 +1,7 @@
 #pragma once
 
 /**
- * @brief 协议宿主：装配共享传输，HTTP 和 RPC 协议对象只留在受管 owner 上。
+ * @brief 协议宿主：装配共享传输，RPC 协议对象只留在受管 owner 上。
  * Close 只关业务门和协议；共享 Engine 由运行它的原生宿主管理。
  */
 #include <chrono>
@@ -14,12 +14,9 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <type_traits>
-#include <unordered_set>
 #include <utility>
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
-#include <bbt/infra/http/Server.hpp>
 #include <bbt/infra/net/Engine.hpp>
 #include <bbt/infra/rpc/Admission.hpp>
 #include <bbt/infra/rpc/Options.hpp>
@@ -39,16 +36,12 @@ class TcpServer;
 
 namespace bbt::framework {
 class InfraHttpHost final : public INetworkHost {
-    using UncorrelatedRpcDispatch = std::function<result<bbt::infra::rpc::Response>(
-        const bbt::infra::rpc::Request&, const std::function<void()>&)>;
-
 public:
     InfraHttpHost(bbt::infra::NetworkLimits limits, bbt::infra::ListenAddress listen,
                   std::string local_identity, detail::HostGate::OnRunFailure on_failure = {},
                   std::shared_ptr<bbt::infra::net::Engine> engine = {},
                   std::shared_ptr<detail::HostGate> host_gate = {});
     ~InfraHttpHost() noexcept override;
-    void InstallHandler(bbt::infra::http::ServerHandler handler);
 
     /**
      * @brief 业务入口必须在任何可挂起操作之前调用 on_dispatched（同步校验或入邮箱后）。
@@ -61,26 +54,6 @@ public:
 
     void InstallRpcHandler(RpcDispatch handler);
 
-    /**
-     * @brief 允许不读取本地尝试标识的业务入口沿用双参数签名。
-     *
-     * @param handler 由宿主保存；空回调清除已安装的入口。
-     */
-    template <typename Handler, std::enable_if_t<std::is_convertible_v<Handler, UncorrelatedRpcDispatch> &&
-                                                     !std::is_convertible_v<Handler, RpcDispatch>,
-                                                 int> = 0>
-    void InstallRpcHandler(Handler&& handler) {
-        UncorrelatedRpcDispatch dispatch(std::forward<Handler>(handler));
-        if (!dispatch) {
-            InstallRpcHandler({});
-            return;
-        }
-        InstallRpcHandler([dispatch = std::move(dispatch)](const bbt::infra::rpc::Request& request,
-                                                           const std::function<void()>& on_dispatched, std::uint64_t) {
-            return dispatch(request, on_dispatched);
-        });
-    }
-
     bool has_rpc_client() const;
     bool has_rpc_server() const;
     bool rpc_server_closed() const;
@@ -91,8 +64,6 @@ public:
      */
     bbt_co_async result<bbt::infra::rpc::Response> RpcCall(
         std::string_view target, const bbt::infra::rpc::Request& request, const bbt::infra::CallOptions& options);
-    bbt_co_async result<void> RpcSend(
-        std::string_view target, const bbt::infra::rpc::Request& request, const bbt::infra::rpc::SendOptions& options);
 
     /**
      * @brief 幂等装配拨号源；无监听地址时不装配入站角色。Start 才发布并等待共享 Engine。
@@ -101,7 +72,6 @@ public:
     bbt_co_async result<void> Start(bbt::co::Deadline deadline) override;
     void StopAccepting() noexcept override;
     bbt_co_async result<void> WaitHandlersDone(bbt::co::Deadline deadline) override;
-    bool IsCurrentHandler() const override;
 
     /**
      * 只封口并发布首因，不等待业务完成或回收 Engine。
@@ -114,7 +84,6 @@ public:
     std::shared_ptr<bbt::infra::net::Engine> SharedEngine() const;
     std::shared_ptr<bbt::infra::net::TcpClient> Dialer() const;
     const bbt::infra::NetworkLimits& network_limits() const noexcept { return m_limits; }
-    bool http_owner_released() const;
 
 private:
     struct RpcEgressSlot;
@@ -142,8 +111,6 @@ private:
 
         /* Close 发布；保留首因。 */
         std::optional<bbt::infra::Error> close_reason;
-        bbt::infra::http::ServerHandler http;
-        std::unordered_set<std::uint64_t> active_handlers;
         RpcDispatch rpc;
         std::deque<QueuedRpc> queue;
 
@@ -151,13 +118,6 @@ private:
         std::size_t pending_rpc_submissions{0};
         bbt::co::sync::CoWaiter rpc_work;
         std::size_t max_inflight{0};
-
-        /* 仅传控制值；所有字段（除信号）由 mtx 保护。 */
-        bbt::co::sync::CoWaiter http_stop;
-        std::optional<bbt::co::Deadline> http_deadline;
-        std::optional<result<void>> http_start;
-        std::optional<result<void>> http_done;
-        bool http_owner_pending{false};
 
         /* 仅在 Create 发布一次；同时取锁时，mtx 先于出站槽锁。 */
         std::shared_ptr<RpcEgressSlot> rpc_egress;
@@ -173,12 +133,6 @@ private:
     bbt_co_async result<void> _Start(bbt::co::Deadline deadline);
     bbt_co_async result<void> _WaitFor(bbt::co::Deadline deadline, const std::function<bool()>& ready,
                                        const char* timeout_message);
-    static void _SubmitHttpOwner(std::shared_ptr<HandlerState> state,
-                                 std::shared_ptr<bbt::infra::net::TcpServer> acceptor,
-                                 bbt::infra::NetworkLimits limits);
-    bbt_co_async static result<void> _ServeHttp(const std::shared_ptr<HandlerState>& state,
-                                                const std::shared_ptr<bbt::infra::net::TcpServer>& acceptor,
-                                                const bbt::infra::NetworkLimits& limits);
     static std::shared_ptr<RpcEgressSlot> _CreateRpcEgressSlot();
     static void _CloseRpcEgressSlot(const std::shared_ptr<RpcEgressSlot>& slot);
     static void _SubmitRpcOwner(const std::shared_ptr<HandlerState>& state,
@@ -191,9 +145,6 @@ private:
                                                const std::shared_ptr<bbt::infra::net::TcpServer>& acceptor,
                                                const bbt::infra::rpc::ClientOptions& client_options,
                                                const std::optional<bbt::infra::rpc::ServerOptions>& server_options);
-    static result<bbt::infra::http::Response> _InvokeHttp(
-        const std::shared_ptr<HandlerState>&, bbt::infra::IncomingCallContext,
-        bbt::infra::http::IncomingRequest);
     static result<void> _AdmitRpc(const std::shared_ptr<HandlerState>&,
                                   bbt::infra::rpc::AdmissionItem&&);
     bbt_co_async static void _SubmitRpcWorkers(const std::shared_ptr<HandlerState>&);
@@ -203,7 +154,6 @@ private:
     const std::string m_local_identity;
     const std::shared_ptr<HandlerState> m_state;
     const detail::HostGate::OnRunFailure m_on_run_failure;
-    const bool m_borrows_engine;
     const std::shared_ptr<detail::HostGate> m_host_gate;
     std::shared_ptr<bbt::infra::net::Engine> m_engine;
     std::shared_ptr<bbt::infra::net::TcpServer> m_acceptor;

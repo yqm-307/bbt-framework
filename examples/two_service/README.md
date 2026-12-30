@@ -42,7 +42,7 @@ schema、协议、错误信封或跨语言 client。
 
 前置与 `examples/getvalue` 完全相同：`-DNEED_TEST=ON`、
 `-DBBT_INFRA_HTTP_NET=ON -DBBT_INFRA_RPC_NET=ON` 且
-`-DBBT_PROTOBUF_PREFIX=<protobuf 3.21.12 前缀>` 使 `bbt_infra_rpc_net` 注册（否则
+`-DBBT_PROTOBUF_PREFIX=<protobuf 3.21.12 前缀>` 使 `bbt::infra_rpc_net` 注册（否则
 examples 入口根本不加入，不会静默降级）：
 
 ```bash

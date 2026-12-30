@@ -176,9 +176,10 @@ bbt_co_async void Exercise(fw::CoApp& app, fw::ObjectHandle writer, fw::ObjectHa
 
     Value(bbt_co_await app.CoStopObject(writer, fw::LifecycleOptions{}.SetDeadline(Clock::now() + 2s)), "stop writer");
     Value(bbt_co_await app.CoStopObject(reader, fw::LifecycleOptions{}.SetDeadline(Clock::now() + 2s)), "stop reader");
-    Value(bbt_co_await app.CoUnbindComponent<fw::RedisNetResource>(writer, "cache"), "unbind writer");
-    Value(bbt_co_await app.CoUnbindComponent<fw::RedisNetResource>(reader, "cache"), "unbind reader");
-    Value(bbt_co_await app.CoUninstallComponent<fw::RedisNetResource>("cache"), "uninstall Redis");
+    auto cache_h = Value(app.FindComponent<fw::RedisNetResource>("cache"), "find Redis");
+    Value(app.CoUnbindRole(writer, "cache"), "unbind writer");
+    Value(app.CoUnbindRole(reader, "cache"), "unbind reader");
+    Value(bbt_co_await app.CoUninstall(cache_h), "uninstall Redis");
     Check(owner->IsClosed(), "Redis must be closed after uninstall");
     const auto late = owner->Client();
     Check(!late && late.error().code == fw::ErrorCode::Closed, "old owner must return Closed");
@@ -210,7 +211,7 @@ bbt_co_async int bbtco_main(int argc, char** argv) {
         std::error_code error;
         const auto address = inf::net::Address::Ip("127.0.0.1", static_cast<std::uint16_t>(std::stoi(argv[1])), error);
         Check(!error, "invalid Redis address");
-        Value(bbt_co_await app->CoInstallComponent<fw::RedisNetResource>("cache", fw::RedisNetResource::Options{}.SetAddress(address)),
+        auto cache_h = Value(bbt_co_await app->CoInstallComponent<fw::RedisNetResource>("cache", fw::RedisNetResource::Options{}.SetAddress(address)),
               "install Redis");
         auto writer_state = std::make_shared<WorkState>();
         auto reader_state = std::make_shared<WorkState>();
@@ -219,13 +220,11 @@ bbt_co_async int bbtco_main(int argc, char** argv) {
         writer_opts.SetConfig(RedisConsumer<1>::Options{writer_state});
         auto reader_opts = service;
         reader_opts.SetConfig(RedisConsumer<2>::Options{reader_state});
-        Value(bbt_co_await app->CoInstallService<RedisConsumer<1>>(writer_opts), "install Redis writer");
-        Value(bbt_co_await app->CoInstallService<RedisConsumer<2>>(reader_opts), "install Redis reader");
+        auto writer = Value(bbt_co_await app->CoInstallService<RedisConsumer<1>>(writer_opts), "install Redis writer");
+        auto reader = Value(bbt_co_await app->CoInstallService<RedisConsumer<2>>(reader_opts), "install Redis reader");
         Value(bbt_co_await app->CoInstallService<PingService>(service), "install RPC service");
-        auto writer = Value(app->FindService(RedisConsumer<1>::kServiceName), "find Redis writer");
-        auto reader = Value(app->FindService(RedisConsumer<2>::kServiceName), "find Redis reader");
-        Value(bbt_co_await app->CoBindComponent<fw::RedisNetResource>(writer, "cache"), "bind writer");
-        Value(bbt_co_await app->CoBindComponent<fw::RedisNetResource>(reader, "cache"), "bind reader");
+        Value(app->CoBindRole(writer, "cache", cache_h), "bind writer");
+        Value(app->CoBindRole(reader, "cache", cache_h), "bind reader");
         Value(bbt_co_await app->CoStart(), "start app");
         bbt_co_await Exercise(*app, writer, reader, writer_state, reader_state);
         Value(bbt_co_await app->CoStop(), "stop app");

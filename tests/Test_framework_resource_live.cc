@@ -532,12 +532,12 @@ fw::ServiceOptions ConcurrentOpts() {
 
 #ifdef BBT_LIVE_HAS_REDIS
 fw::ServiceOptions RedisSvcOpts() {
-    return ConcurrentOpts().BindComponent<fw::RedisNetResource>("cache");
+    return ConcurrentOpts();
 }
 #endif
 #ifdef BBT_LIVE_HAS_MONGO
 fw::ServiceOptions DocSvcOpts() {
-    return ConcurrentOpts().BindComponent<fw::MongoDbResource>("docs");
+    return ConcurrentOpts();
 }
 #endif
 
@@ -732,10 +732,11 @@ BOOST_AUTO_TEST_CASE(live_redis_resource_lifecycle) {
         /**
          * 数值 IP 不解析主机名。组件启动只装配客户端，等共享网络就绪再显式建连。
          */
-        BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<fw::RedisNetResource>(
-            "cache", fw::RedisNetResource::Options{}.SetAddress(address)));
-        BOOST_REQUIRE(bbt_co_await app->CoInstallService<RedisSvc>(
-            RedisSvcOpts()));
+        auto cache_h = bbt_co_await app->CoInstallComponent<fw::RedisNetResource>(
+            "cache", fw::RedisNetResource::Options{}.SetAddress(address));
+        auto svc_h = bbt_co_await app->CoInstallService<RedisSvc>(RedisSvcOpts());
+        BOOST_REQUIRE(cache_h && svc_h);
+        BOOST_REQUIRE(app->CoBindRole(svc_h.value(), "cache", cache_h.value()));
         BOOST_REQUIRE(bbt_co_await app->CoStart());
         auto cr = app->GetComponent<fw::RedisNetResource>("cache");
         BOOST_REQUIRE(cr);
@@ -929,7 +930,10 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
                            .SetConfig(w0_cfg)
                            .SetDatabase(db_name)
                            .SetCollection(coll_name)));
-        BOOST_REQUIRE(bbt_co_await app->CoInstallService<DocSvc>(DocSvcOpts()));
+        auto docs_h = app->FindComponent<fw::MongoDbResource>("docs");
+        auto svc_h = bbt_co_await app->CoInstallService<DocSvc>(DocSvcOpts());
+        BOOST_REQUIRE(docs_h && svc_h);
+        BOOST_REQUIRE(app->CoBindRole(svc_h.value(), "docs", docs_h.value()));
         BOOST_REQUIRE(bbt_co_await app->CoStart());
         auto dr = app->GetComponent<fw::MongoDbResource>("docs");
         BOOST_REQUIRE(dr);

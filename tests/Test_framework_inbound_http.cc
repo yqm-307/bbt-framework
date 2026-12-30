@@ -94,8 +94,6 @@
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 
-#include <bbt/infra/http/Client.hpp>
-#include <bbt/infra/http/Server.hpp>
 #include <bbt/framework/internal/InfraHttpHost.hpp>
 #include <bbt/infra/common/NetworkTypes.hpp>
 #include <bbt/infra/rpc/Request.hpp>
@@ -418,8 +416,7 @@ template <class S>
 S* ManagedService(fw::CoApp& app, std::shared_ptr<void>& owner) {
     const auto reg = fw::RegistryForTest(app);
     std::lock_guard<std::mutex> lk(reg->Mutex());
-    auto* e = reg->FindByTypeNameLocked(
-        fw::ObjectKind::Service, S::kServiceName);
+    auto* e = reg->FindServiceLocked(S::kServiceName);
     if (!e)
         return nullptr;
     owner = e->object;
@@ -946,7 +943,7 @@ void ServerTaskBody(
     const std::shared_ptr<std::shared_ptr<fw::CoApp>>& app_slot,
     const std::shared_ptr<TestLatch>& after_first_stop,
     RunHandle* h,
-    const std::function<fw::result<void>(fw::CoApp&)>& register_fn) {
+    const std::function<fw::result<fw::ObjectHandle>(fw::CoApp&)>& register_fn) {
     auto set_rc = [&](int rc) {
         h->rc = rc;
         h->done.store(true, std::memory_order_release);
@@ -1010,7 +1007,7 @@ void InstallAdmissionForTest(
     const std::shared_ptr<std::shared_ptr<fw::CoApp>>& app_slot) {
     host->InstallRpcHandler(
         [app_slot](const inf::rpc::Request& request,
-                   const std::function<void()>& dispatched)
+                   const std::function<void()>& dispatched, std::uint64_t)
             -> fw::result<inf::rpc::Response> {
             dispatched();
             auto reply = fw::DispatchInboundForTest(**app_slot, request);
@@ -1030,7 +1027,7 @@ void InstallAdmissionForTest(
 AppBox StartApp(std::chrono::milliseconds incoming_timeout,
                 std::chrono::milliseconds step_budget,
                 const std::vector<std::string>& routed,
-                const std::function<fw::result<void>(fw::CoApp&)>& register_fn) {
+                const std::function<fw::result<fw::ObjectHandle>(fw::CoApp&)>& register_fn) {
     AppBox box;
     const auto limits = Limits(incoming_timeout);
     box.server_engine = std::make_unique<framework_test::TestEngineFixture>();
@@ -1168,7 +1165,7 @@ AppBox StartApp(std::chrono::milliseconds incoming_timeout,
  */
 using DispatchOnlyHost = framework_test::NetworkHostStub;
 
-AppBox StartDispatchApp(const std::function<fw::result<void>(fw::CoApp&)>& register_fn) {
+AppBox StartDispatchApp(const std::function<fw::result<fw::ObjectHandle>(fw::CoApp&)>& register_fn) {
     EnsureScheduler();
     AppBox box;
     const auto app_slot = box.app_slot;
@@ -1733,20 +1730,22 @@ BOOST_AUTO_TEST_CASE(sync_close_on_control_thread) {
     auto host2 = probe_engine.MakeHost(
         Limits(std::chrono::milliseconds{30000}),
         inf::ListenAddress{"127.0.0.1", 0}, "inbound-close-probe");
-    host2->InstallHandler([](inf::IncomingCallContext, inf::http::IncomingRequest) {
-        return fw::result<inf::http::Response>::ok(inf::http::Response{200, {}, "ok"});
+    host2->InstallRpcHandler([](const inf::rpc::Request& request, const std::function<void()>& dispatched, std::uint64_t) {
+        dispatched();
+        return fw::result<inf::rpc::Response>::ok(inf::rpc::Response::FromRequest(request));
     });
     BOOST_REQUIRE(framework_test::StartTestHost(*host2));
     auto rt2 = host2->SharedEngine();
     BOOST_REQUIRE(rt2);
     BOOST_CHECK(rt2->Phase() == inf::net::EnginePhase::Running);
-    BOOST_CHECK(!host2->http_owner_released());
+    BOOST_CHECK(!host2->rpc_owner_released());
 
     host2->StopAccepting();
     BOOST_REQUIRE(framework_test::DrainTestHost(*host2, Clock::now() + std::chrono::seconds{2}));
-    BOOST_CHECK(host2->http_owner_released());
+    BOOST_CHECK(host2->rpc_server_closed());
     BOOST_CHECK(rt2->Phase() == inf::net::EnginePhase::Running);
     framework_test::CloseTestHost(*host2);
+    BOOST_CHECK(host2->rpc_owner_released());
     BOOST_CHECK(rt2->Phase() == inf::net::EnginePhase::Running);
     BOOST_REQUIRE(!probe_engine.Finish());
     BOOST_CHECK(rt2->Phase() == inf::net::EnginePhase::Stopped);
@@ -2021,7 +2020,9 @@ BOOST_AUTO_TEST_CASE(actor_serial_remote_wait_no_reenter) {
     BOOST_CHECK_EQUAL(stats.rejected_overloaded_total, 1u);
 
     BOOST_REQUIRE(RunInManagedCoroutine([app] {
-        BOOST_REQUIRE(bbt_co_await app->CoUninstallService<AcctSvc>());
+        auto acct = app->FindService("acct");
+        BOOST_REQUIRE(acct);
+        BOOST_REQUIRE(bbt_co_await app->CoUninstall(acct.value()));
     }));
     const auto after = app->GetDispatcherStats();
     BOOST_CHECK(after.active);
@@ -2431,7 +2432,10 @@ BOOST_AUTO_TEST_CASE(dispatcher_exec_lease_timeout_and_republish_stats) {
      * 超时；随后放行门，迟到终态仍记入 App 累计值且不污染剩余服务明细。
      */
     BOOST_REQUIRE(RunInManagedCoroutine([app] {
-        const auto uninstall_timeout = bbt_co_await app->CoUninstallService<ProbeSvc>(
+        auto probe = app->FindService("probe");
+        BOOST_REQUIRE(probe);
+        const auto uninstall_timeout = bbt_co_await app->CoUninstall(
+            probe.value(),
             fw::LifecycleOptions{}.SetDeadline(Clock::now() + std::chrono::milliseconds{50}));
         BOOST_REQUIRE(!uninstall_timeout);
         BOOST_CHECK(uninstall_timeout.error().code == fw::ErrorCode::TimedOut);
@@ -2454,7 +2458,9 @@ BOOST_AUTO_TEST_CASE(dispatcher_exec_lease_timeout_and_republish_stats) {
     BOOST_CHECK_EQUAL(completed.services.front().service_name, "acct");
     BOOST_CHECK_EQUAL(completed.services.front().completed_total, removed.services.front().completed_total);
     BOOST_REQUIRE(RunInManagedCoroutine([app] {
-        BOOST_REQUIRE(bbt_co_await app->CoUninstallService<ProbeSvc>());
+        auto probe = app->FindService("probe");
+        BOOST_REQUIRE(probe);
+        BOOST_REQUIRE(bbt_co_await app->CoUninstall(probe.value()));
     }));
     CheckSettledExecutionLeases(*app, leases_before, 4);
 

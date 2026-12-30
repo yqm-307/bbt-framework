@@ -71,11 +71,7 @@ public:
     const bbt::co::CoObjectInfo& GetObjectInfo() const noexcept { return m_object_info; }
 
 protected:
-    ObjectBase()
-#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-        : m_diag_flag(0)
-#endif
-    {
+    ObjectBase() {
         bbt::co::RequireCoroutineContext();
     }
     bbt_co_domain_only virtual ~ObjectBase() noexcept = default;
@@ -112,9 +108,6 @@ private:
     ObjectHandle m_handle;
     std::weak_ptr<CoApp> m_app;
     std::shared_ptr<const detail::BoundComponentTable> m_bound_components;
-#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-    [[maybe_unused]] std::uint8_t m_diag_flag : 1;
-#endif
 
     friend class ::bbt::framework::CoApp;
     friend class detail::Registry;

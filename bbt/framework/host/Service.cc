@@ -72,13 +72,6 @@ bbt_co_async result<void> CoComponent::CoCommitReload(
     return result<void>::err(MakeError(ErrorCode::Closed, "CoCommitReload: registry closed"));
 }
 
-bbt_co_async void CoComponent::NotifyReloaded(bbt::co::Deadline deadline) {
-    if (!bbt::co::IsInCoroutineContext())
-        return;
-    if (auto reg = detail::Registry::FromObjectHandle(_ObjectHandle()))
-        bbt_co_await reg->CoNotifyReloaded(_ObjectHandle(), deadline);
-}
-
 bbt_co_async result<std::shared_ptr<bbt::infra::net::ISource>> CoComponent::BorrowNetworkSource() const {
     using Source = result<std::shared_ptr<bbt::infra::net::ISource>>;
     if (!bbt::co::IsInCoroutineContext())

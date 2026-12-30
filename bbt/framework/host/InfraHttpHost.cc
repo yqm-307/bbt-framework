@@ -25,13 +25,10 @@ Error EngineError(std::error_code ec, const char* what) {
 InfraHttpHost::InfraHttpHost(bbt::infra::NetworkLimits limits, bbt::infra::ListenAddress listen,
                              std::string local_identity, detail::HostGate::OnRunFailure on_failure,
                              std::shared_ptr<net::Engine> engine, std::shared_ptr<detail::HostGate> host_gate)
-    : m_limits(std::move(limits)), m_listen(std::move(listen)), m_local_identity(std::move(local_identity)), m_state(std::make_shared<HandlerState>()), m_on_run_failure(std::move(on_failure)), m_borrows_engine(static_cast<bool>(engine)), m_host_gate(std::move(host_gate)), m_engine(std::move(engine)) {
+    : m_limits(std::move(limits)), m_listen(std::move(listen)), m_local_identity(std::move(local_identity)), m_state(std::make_shared<HandlerState>()), m_on_run_failure(std::move(on_failure)), m_host_gate(std::move(host_gate)), m_engine(std::move(engine)) {
     m_state->max_inflight = m_limits.max_inflight;
 }
 
-void InfraHttpHost::InstallHandler(bbt::infra::http::ServerHandler handler) {
-    m_state->http = std::move(handler);
-}
 void InfraHttpHost::InstallRpcHandler(RpcDispatch handler) {
     m_state->rpc = std::move(handler);
 }
@@ -51,8 +48,6 @@ result<void> InfraHttpHost::Create() {
     if (protocol_enabled) {
         if (auto valid = bbt::infra::ValidateNetworkLimits(m_limits); !valid)
             return valid;
-        if (!m_listen.host.empty() && m_state->http && m_state->rpc)
-            return result<void>::err(MakeError(ErrorCode::InvalidArgument, "host: HTTP and RPC cannot share a listener"));
 
         rpc::ClientOptions opts;
         opts.SetLocalIdentity(m_local_identity)
@@ -67,7 +62,7 @@ result<void> InfraHttpHost::Create() {
     net::EngineConfig config;
     config.runtime_progress = net::RuntimeProgress::Independent;
     config.options.num_event_loop = 1;
-    if (!m_listen.host.empty() && (m_state->http || m_state->rpc)) {
+    if (!m_listen.host.empty() && m_state->rpc) {
         std::error_code ec;
         auto address = net::Address::Ip(m_listen.host, m_listen.port, ec);
         if (ec)
@@ -87,12 +82,12 @@ result<void> InfraHttpHost::Create() {
             return valid;
     }
 
-    auto engine = m_borrows_engine ? m_engine : net::Engine::Create(std::shared_ptr<net::RawHandler>{});
+    auto engine = m_engine ? m_engine : net::Engine::Create(std::shared_ptr<net::RawHandler>{});
     auto dialer = std::make_shared<net::TcpClient>(engine);
     std::shared_ptr<net::TcpServer> acceptor;
     if (!config.listen_addresses.empty()) {
         acceptor = std::make_shared<net::TcpServer>(engine);
-        if (!m_borrows_engine) {
+        if (!m_engine) {
             if (auto ec = acceptor->EnableAcceptHandoff(std::min<std::size_t>(m_limits.max_connections, 64)))
                 return result<void>::err(EngineError(ec, "EnableAcceptHandoff failed"));
         }
@@ -105,32 +100,6 @@ result<void> InfraHttpHost::Create() {
     m_rpc_client_options = std::move(client_options);
     m_rpc_server_options = std::move(server_options);
     return result<void>::ok();
-}
-
-result<bbt::infra::http::Response> InfraHttpHost::_InvokeHttp(
-    const std::shared_ptr<HandlerState>& state, bbt::infra::IncomingCallContext ctx,
-    bbt::infra::http::IncomingRequest request) {
-    const auto id = bbt::co::GetLocalCoroutineId();
-    {
-        std::lock_guard<std::mutex> lock(state->mtx);
-        if (!state->open) {
-            return result<bbt::infra::http::Response>::err(
-                state->close_reason ? *state->close_reason
-                                    : MakeError(ErrorCode::RuntimeUnavailable,
-                                                "inbound handler: host closed"));
-        }
-        state->active_handlers.insert(id);
-        ++state->inflight;
-    }
-    auto guard = boost::scope::make_scope_exit([state, id] {
-        {
-            std::lock_guard<std::mutex> lock(state->mtx);
-            state->active_handlers.erase(id);
-            --state->inflight;
-        }
-        state->drain_waiter.Notify();
-    });
-    return state->http(std::move(ctx), std::move(request));
 }
 
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
@@ -162,7 +131,7 @@ result<void> InfraHttpHost::_AdmitRpc(const std::shared_ptr<HandlerState>& state
             queued.handoff_token = diagnostics::detail::RecordRelationBegin(
                 gen, diagnostics::RelationKind::InboundHandoff, diagnostics::RelationPhase::Queued,
                 request.Service(), 0, {}, 0, 0, 0, 0, 0, request.RequestId(), {},
-                static_cast<std::uint32_t>(state->queue.size()), false, nullptr, local_attempt_id);
+                static_cast<std::uint32_t>(state->queue.size()), nullptr, local_attempt_id);
         }
 #endif
         ++state->pending_rpc_submissions;
@@ -212,7 +181,6 @@ bbt_co_async void InfraHttpHost::_SubmitRpcWorkers(const std::shared_ptr<Handler
                 _CloseRpcEgressSlot(state->rpc_egress);
             }
             state->drain_waiter.Notify();
-            state->http_stop.Notify();
             state->rpc_stop.Notify();
             continue;
         }
@@ -391,7 +359,7 @@ bbt_co_async result<void> InfraHttpHost::Start(bbt::co::Deadline deadline) {
 
 bbt_co_async result<void> InfraHttpHost::_Start(bbt::co::Deadline deadline) {
     const auto engine = SharedEngine();
-    if (!m_borrows_engine) {
+    if (engine->Phase() == net::EnginePhase::Idle) {
         auto& gate = m_host_gate ? *m_host_gate : detail::HostGate::RuntimeGate();
         if (auto published = gate.Publish(engine, std::move(m_config), m_on_run_failure); !published)
             return published;
@@ -405,23 +373,6 @@ bbt_co_async result<void> InfraHttpHost::_Start(bbt::co::Deadline deadline) {
             const auto run_error = engine->LastError();
             return result<void>::err(EngineError(run_error ? run_error : error, "LocalAddresses failed"));
         }
-    }
-    if (m_acceptor && m_state->http) {
-        {
-            std::lock_guard<std::mutex> lock(m_state->mtx);
-            if (m_state->close_reason)
-                return result<void>::err(*m_state->close_reason);
-            m_state->http_owner_pending = true;
-        }
-        _SubmitHttpOwner(m_state, m_acceptor, m_limits);
-        auto waited = bbt_co_await _WaitFor(deadline, [this] { return m_state->http_start || m_state->close_reason; }, "HTTP owner startup timed out");
-        if (!waited)
-            return waited;
-        std::lock_guard<std::mutex> lock(m_state->mtx);
-        if (m_state->close_reason)
-            return result<void>::err(*m_state->close_reason);
-        if (!*m_state->http_start)
-            return *m_state->http_start;
     }
     if (m_rpc_client_options) {
         {
@@ -458,38 +409,17 @@ void InfraHttpHost::StopAccepting() noexcept {
         m_state->open = false;
     }
     m_state->rpc_work.Notify();
-    m_state->http_stop.Notify();
-}
-
-bool InfraHttpHost::IsCurrentHandler() const {
-    const auto id = bbt::co::GetLocalCoroutineId();
-    std::lock_guard<std::mutex> lock(m_state->mtx);
-    return id != 0 && m_state->active_handlers.count(id) != 0;
 }
 
 bbt_co_async result<void> InfraHttpHost::WaitHandlersDone(bbt::co::Deadline deadline) {
-    if (!bbt::co::IsInCoroutineContext() || IsCurrentHandler())
+    if (!bbt::co::IsInCoroutineContext())
         return result<void>::err(MakeError(ErrorCode::InvalidContext, "handler drain requires an independent coroutine"));
-    bool http;
     {
         std::lock_guard<std::mutex> lock(m_state->mtx);
         if (m_state->close_reason)
             return result<void>::err(*m_state->close_reason);
-        http = m_state->http_start.has_value();
-        if (http) {
-            if (deadline == bbt::co::Deadline::max())
-                return result<void>::err(MakeError(ErrorCode::InvalidArgument, "HTTP drain requires a finite deadline"));
-            m_state->http_deadline = deadline;
-        }
     }
     StopAccepting();
-    if (http) {
-        auto waited = bbt_co_await _WaitFor(deadline, [this] { return m_state->close_reason || (m_state->http_done && m_state->inflight == 0); }, "HTTP owner has not drained");
-        if (!waited)
-            return waited;
-        std::lock_guard<std::mutex> lock(m_state->mtx);
-        return m_state->close_reason ? result<void>::err(*m_state->close_reason) : *m_state->http_done;
-    }
 
     auto drained = bbt_co_await _WaitFor(deadline, [this] { return m_state->inflight == 0 || m_state->close_reason; }, "inbound handlers still running");
     if (!drained)
@@ -527,14 +457,13 @@ void InfraHttpHost::Close(bbt::infra::Error reason) noexcept {
     }
     m_state->drain_waiter.Notify();
     m_state->rpc_work.Notify();
-    m_state->http_stop.Notify();
     m_state->rpc_stop.Notify();
 }
 
 bbt_co_async result<void> InfraHttpHost::CoWaitOwnersReleased(bbt::co::Deadline deadline) {
-    if (!bbt::co::IsInCoroutineContext() || IsCurrentHandler() || !CloseReason())
+    if (!bbt::co::IsInCoroutineContext() || !CloseReason())
         return result<void>::err(MakeError(ErrorCode::InvalidContext, "owner release wait requires a closing host and an independent coroutine"));
-    auto settled = bbt_co_await _WaitFor(deadline, [this] { return !m_state->http_owner_pending && !m_state->rpc_owner_pending && m_state->inflight == 0; }, "protocol owners or inbound handlers have not settled");
+    auto settled = bbt_co_await _WaitFor(deadline, [this] { return !m_state->rpc_owner_pending && m_state->inflight == 0; }, "protocol owners or inbound handlers have not settled");
     if (!settled)
         return settled;
 
@@ -563,10 +492,6 @@ std::optional<bbt::infra::ListenAddress> InfraHttpHost::bound_address() const {
 std::string InfraHttpHost::bound_endpoint() const {
     const auto address = bound_address();
     return address ? address->host + ":" + std::to_string(address->port) : std::string{};
-}
-bool InfraHttpHost::http_owner_released() const {
-    std::lock_guard<std::mutex> lock(m_state->mtx);
-    return m_state->http_done.has_value();
 }
 std::shared_ptr<net::Engine> InfraHttpHost::SharedEngine() const {
     std::lock_guard<std::mutex> lock(m_state->mtx);

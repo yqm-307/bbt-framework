@@ -40,7 +40,6 @@
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
 
-#include <bbt/framework/Address.hpp>
 #include <bbt/framework/Object.hpp>
 #include <bbt/framework/Result.hpp>
 #include <bbt/framework/Stats.hpp>
@@ -99,14 +98,6 @@ struct Binding {
  * Registry 的 observer 表中，同样由 `m_mtx` 保护。
  */
 struct RegistryEntry {
-#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-    RegistryEntry() : m_diag_flag(0) {}
-
-private:
-    [[maybe_unused]] std::uint8_t m_diag_flag : 1;
-
-public:
-#endif
     ObjectId id;
     std::uint64_t generation = 0;
     ObjectKind kind = ObjectKind::Service;
@@ -353,11 +344,6 @@ public:
         bbt::co::Deadline deadline);
 
     /**
-     * 在 Running 状态下向目标组件的 CoObserve 订阅者锁外派发 Reloaded 事件。
-     */
-    bbt_co_async void CoNotifyReloaded(const ObjectHandle& handle, bbt::co::Deadline deadline);
-
-    /**
      * 仅投递受管协程执行观察者回调，不等待回调完成（适用于 noexcept 错误收尾路径）。
      */
     void DispatchEventsAsync(ObserverEvents events) noexcept;
@@ -549,8 +535,6 @@ public:
      */
     std::size_t CountObjectsLocked() const { return m_entries.size(); }
     std::size_t CountBindingsLocked() const;
-    RegistryEntry* FindByTypeNameLocked(ObjectKind kind,
-                                        std::string_view type_name);
     ObjectHandle MakeHandleLocked(const RegistryEntry& e);
 
     using ObserverSubmitter = std::function<bool(std::function<void()>)>;
@@ -654,12 +638,6 @@ private:
     std::deque<LifecycleFailure> m_failures;
     RegistryStats m_cumulative_stats;
 };
-
-/**
- * 服务和组件使用同一注册表。
- */
-using ServiceRegistry = Registry;
-using ComponentRegistry = Registry;
 
 }
 }

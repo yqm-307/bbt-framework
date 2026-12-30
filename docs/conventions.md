@@ -19,5 +19,5 @@
 ## 测试、示例与 CI
 
 - framework 的 Boost.Test 文件命名、CTest 注册、label 及 profile 以[测试指南](guides/testing.md)为准。新增模块与测试接入实际 CMake 目标，编译须无新增警告。
-- 示例放 `examples/<name>/`，附运行条件、步骤与期望结果。可重复的行为断言放到 `tests/`。真实后端示例的构建开关和资源要求见[示例总览](../examples/README.md)。
+- 示例放 `examples/<name>/`，附运行条件、步骤与期望结果。新增核心公开能力优先配可运行 `examples/` 入口验证。可重复的行为断言放到 `tests/`。真实后端示例的构建开关和资源要求见[示例总览](../examples/README.md)。
 - workflow 负责编排，执行逻辑放 `scripts/ci/`。单个 workflow 文件的维护上限为 300 行。现行 job、选集和门禁见 [CI 指南](guides/ci.md)。

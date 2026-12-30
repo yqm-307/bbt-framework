@@ -247,7 +247,7 @@ result<RegistryEntry*> Registry::CreateEntryLocked(
          */
         entry.diag_token = diag::RecordRelationBegin(
             diag_gen, RelationKind::EntityLifecycle, RelationPhase::Active, entry.id, entry.generation,
-            KindPrefix(entry.kind), 0, 0, 0, 0, 0, {}, {}, 0, false);
+            KindPrefix(entry.kind), 0, 0, 0, 0, 0, {}, {}, 0);
     }
 #endif
     return result<RegistryEntry*>::ok(&m_entries[idx]);
@@ -322,19 +322,6 @@ result<RegistryEntry*> Registry::ResolveHandleLocked(const ObjectHandle& handle)
     if (!e || e->generation != handle.Generation())
         return result<RegistryEntry*>::err(MakeError(ErrorCode::NotFound, "stale object handle: " + handle.Id()));
     return result<RegistryEntry*>::ok(e);
-}
-
-RegistryEntry* Registry::FindByTypeNameLocked(ObjectKind kind,
-                                              std::string_view type_name) {
-    RegistryEntry* match = nullptr;
-    for (auto& e : m_entries) {
-        if (e.kind != kind || e.type_name != type_name)
-            continue;
-        if (match)
-            return nullptr;
-        match = &e;
-    }
-    return match;
 }
 
 std::size_t Registry::CountBindingsLocked() const {
@@ -499,23 +486,6 @@ bbt_co_async result<void> Registry::CoCommitReload(
         bbt_co_await CoDispatchEvents(std::move(events), wait_limit);
     }
     return result<void>::ok();
-}
-
-bbt_co_async void Registry::CoNotifyReloaded(const ObjectHandle& handle, bbt::co::Deadline deadline) {
-    ObserverEvents events;
-    {
-        std::lock_guard<std::mutex> lk(m_mtx);
-        auto resolved = ResolveHandleLocked(handle);
-        if (!resolved)
-            return;
-        events = RecordReloadedLocked(*resolved.value());
-    }
-    if (!events.empty()) {
-        const auto wait_limit = deadline == bbt::co::Deadline::max()
-                                    ? std::optional<bbt::co::Deadline>{std::nullopt}
-                                    : std::optional<bbt::co::Deadline>{deadline};
-        bbt_co_await CoDispatchEvents(std::move(events), wait_limit);
-    }
 }
 
 ObserverEvents
@@ -1021,7 +991,7 @@ bbt_co_domain_only result<std::uint64_t> Registry::BindLocked(RegistryEntry& tar
     if (const auto diag_gen = diag::ActiveGeneration(); diag_gen != 0)
         target.bindings.back().diag_token = diag::RecordRelationBegin(
             diag_gen, RelationKind::ComponentBinding, RelationPhase::Active, subject.id, subject.generation,
-            target.id, target.generation, generation, 0, 0, 0, {}, {}, 0, false);
+            target.id, target.generation, generation, 0, 0, 0, {}, {}, 0);
 #endif
     return BindResult::ok(generation);
 }

@@ -284,6 +284,8 @@ int bbtco_main(int argc, char* argv[]) {
     }
 
 #ifdef EC_STORAGE_AVAILABLE
+    std::optional<ObjectHandle> redis_handle;
+    std::optional<ObjectHandle> mongo_handle;
     if (redis_address) {
         auto installed = bbt_co_await app->CoInstallComponent<RedisNetResource>(
             "cache", RedisNetResource::Options{}.SetAddress(*redis_address));
@@ -292,6 +294,7 @@ int bbtco_main(int argc, char* argv[]) {
                          installed.error().message.c_str());
             return 2;
         }
+        redis_handle = installed.value();
     }
     if (!mongo_collection.empty()) {
         auto installed = bbt_co_await app->CoInstallComponent<MongoDbResource>(
@@ -305,6 +308,7 @@ int bbtco_main(int argc, char* argv[]) {
                          mongo_collection.c_str(), installed.error().message.c_str());
             return 2;
         }
+        mongo_handle = installed.value();
     }
 #endif
 
@@ -348,13 +352,7 @@ int bbtco_main(int argc, char* argv[]) {
      * 会在共享网络就绪后连接 Redis，并按实例增量发布到活跃分发表。
      */
     auto svc_options = ConcurrentOptions();
-#ifdef EC_STORAGE_AVAILABLE
-    if (redis_address)
-        svc_options.BindComponent<RedisNetResource>("cache");
-    if (!mongo_collection.empty())
-        svc_options.BindComponent<MongoDbResource>(mongo_collection);
-#endif
-    bbt::infra::result<void> svc_installed =
+    result<ObjectHandle> svc_installed =
         args.mode == "gateway"
             ? bbt_co_await app->CoInstallService<ecommerce::GatewayService>(svc_options)
         : args.mode == "order"
@@ -368,6 +366,24 @@ int bbtco_main(int argc, char* argv[]) {
         (void)bbt_co_await stop_app();
         return 2;
     }
+#ifdef EC_STORAGE_AVAILABLE
+    if (redis_handle) {
+        if (auto bound = app->CoBindRole(svc_installed.value(), "cache", *redis_handle); !bound) {
+            std::fprintf(stderr, "ecommerce_cluster: CoBindRole(cache) failed: %s\n",
+                         bound.error().message.c_str());
+            (void)bbt_co_await stop_app();
+            return 2;
+        }
+    }
+    if (mongo_handle) {
+        if (auto bound = app->CoBindRole(svc_installed.value(), mongo_collection, *mongo_handle); !bound) {
+            std::fprintf(stderr, "ecommerce_cluster: CoBindRole(%s) failed: %s\n",
+                         mongo_collection.c_str(), bound.error().message.c_str());
+            (void)bbt_co_await stop_app();
+            return 2;
+        }
+    }
+#endif
     auto svc_handle = app->FindService(service);
     if (!svc_handle) {
         std::fprintf(stderr, "ecommerce_cluster: FindService(%s) failed: %s\n",

@@ -112,7 +112,6 @@ struct RelationRecord {
     std::uint64_t updated_ns{0};
     std::uint64_t queue_wait_ns{0};
     std::uint32_t queued_depth{0};
-    bool shared_resource{false};
     bool dispatch_exited{false};
 
     /* 文本标识保留至多 47 字节，末尾补 NUL。 */

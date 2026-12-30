@@ -183,7 +183,7 @@ bbt_co_async void VerifyPublicStartupTasks(bool fail_first) {
     const auto service = app->FindService(Service::kServiceName);
     const auto worker = app->FindComponent<Worker>("startup-worker");
     REQUIRE_TASK(service && worker);
-    REQUIRE_TASK(bbt_co_await app->CoBindRole(worker.value(), "value", old.value()));
+    REQUIRE_TASK(app->CoBindRole(worker.value(), "value", old.value()));
 
     if (fail_first) {
         for (const auto& object : {service.value(), worker.value()}) {
@@ -204,7 +204,7 @@ bbt_co_async void VerifyPublicStartupTasks(bool fail_first) {
     }));
     REQUIRE_TASK(worker_trace->first_value == 17);
     if (!fail_first) {
-        const auto rejected = bbt_co_await app->CoBindRole(worker.value(), "value", next.value());
+        const auto rejected = app->CoBindRole(worker.value(), "value", next.value());
         REQUIRE_TASK(!rejected && rejected.error().code == fw::ErrorCode::InvalidArgument);
         REQUIRE_TASK(StateOf(old.value()) == fw::ObjectState::Running);
     }
@@ -293,7 +293,7 @@ bbt_co_async void VerifyManagedTasks() {
     auto worker = app->FindComponent<AutonomousComponent>("worker");
     auto dependency = app->FindComponent<AutonomousComponent>("dependency");
     REQUIRE_TASK(service && worker && dependency);
-    REQUIRE_TASK(bbt_co_await app->CoBindComponent<AutonomousComponent>(worker.value(), "dependency"));
+    REQUIRE_TASK(app->CoBindRole(worker.value(), "dependency", dependency.value()));
     REQUIRE_TASK(bbt_co_await app->CoStart());
     REQUIRE_TASK(app->BoundEndpoint().empty());
     auto* local = GetOwner<LocalService>(*app, service.value());

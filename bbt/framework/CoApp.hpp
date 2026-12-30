@@ -21,7 +21,6 @@
 #include <bbt/coroutine/object/interface/ICoObject.hpp>
 #include <bbt/coroutine/object/CoRuntimeOnly.hpp>
 
-#include <bbt/framework/Address.hpp>
 #include <bbt/framework/Object.hpp>
 #include <bbt/framework/Result.hpp>
 #include <bbt/framework/Stats.hpp>
@@ -86,51 +85,33 @@ public:
      * @param options C::Options 构造参数（按值传递，装配期移交给受控构造）。
      * @param placement 归属范围与 owner（Service scope 必须 SetOwner，
      *        App scope 禁止显式 owner）。
-     * @return 成功 ok（对象停在 Installed，需由 CoStart 或 CoStartObject 激活）；
+     * @return 成功返回已安装组件的句柄（对象停在 Installed，需由 CoStart 或 CoStartObject 激活）；
      *         App 已停止或正在停止返回 Closed，重名/placement 非法
      *         InvalidArgument，构造异常 InternalError，OnInstall 失败原错误
      *         透出且组件进入 InstallFailed（可 Find/卸载，不自动回滚）。
      */
     template <class C>
-    bbt_co_async result<void> CoInstallComponent(
+    bbt_co_async result<ObjectHandle> CoInstallComponent(
         std::string name, typename C::Options options,
         const ComponentOptions& placement = {});
-
-    /**
-     * @brief 卸载受管组件。
-     * @tparam C 组件类型。
-     * @param name 组件逻辑名。
-     * @param placement 归属范围与 owner。
-     * @param life 生命周期选项（收口期限）。
-     * @return 成功 ok；未找到 NotFound；仍有未解绑边或控制面操作进行中
-     *         Overloaded；收口（OnStop）超时组件记
-     *         UninstallIncomplete 并记 LifecycleFailure，保留 owner 待
-     *         再次调用推进；OnStop 失败同样保留 owner 记 UninstallIncomplete。
-     */
-    template <class C>
-    bbt_co_async result<void> CoUninstallComponent(
-        std::string_view name, const ComponentOptions& placement = {},
-        const LifecycleOptions& life = {});
 
     /**
      * @brief 安装服务（默认实例名为 S::kServiceName；未显式设置 ServiceAddress 时默认使用实例名）。
      * @tparam S 服务类型，必须继承 CoService\<...\>（CoServiceBase）、构造只接受
      *         ConstructKey、析构 protected/private；须声明非空 kServiceName。
-     * @param options ServiceOptions（存在 RPC 方法时要求 max_inflight 为正值）；
-     *        其中声明的 BindComponent 条目在安装时逐个展开绑定。
-     * @return 成功 ok（对象停在 Installed，需由 CoStart 或 CoStartObject 激活）；
+     * @param options ServiceOptions（存在 RPC 方法时要求 max_inflight 为正值）。
+     * @return 成功返回已安装服务的句柄（对象停在 Installed，需由 CoStart 或 CoStartObject 激活）；
      *         App 已停止或正在停止返回 Closed，重名/缺 kServiceName
-     *         InvalidArgument；声明绑定失败原错误透出且已完成绑定被解绑；
-     *         OnInstall 失败服务进入 InstallFailed（已成功的绑定不自动解绑）。
+     *         InvalidArgument；OnInstall 失败服务进入 InstallFailed。
      */
     template <class S>
-    bbt_co_async result<void> CoInstallService(ServiceOptions options = {});
+    bbt_co_async result<ObjectHandle> CoInstallService(ServiceOptions options = {});
 
     /**
      * @brief 安装同型服务的独立实例；实例名在 App 内唯一。
      */
     template <class S>
-    bbt_co_async result<void> CoInstallService(std::string instance_name, ServiceOptions options = {});
+    bbt_co_async result<ObjectHandle> CoInstallService(std::string instance_name, ServiceOptions options = {});
 
     /**
      * @brief 注册服务类型及其角色、配置和方法表工厂，不创建实例。
@@ -169,21 +150,9 @@ public:
         const ComponentOptions& placement = {});
 
     /**
-     * @brief 卸载服务。
-     * @tparam S 服务类型（以 kServiceName 定位）。
-     * @param life 生命周期选项（收口期限）。
-     * @return 成功 ok；未注册 NotFound。收口顺序：封接纳并等任务/入站/回调排空
-     *         → OnStop → OnUninstall → 摘除绑定并移除登记；
-     *         任一收口步超时/失败保留 owner 记 UninstallIncomplete。
-     */
-    template <class S>
-    bbt_co_async result<void> CoUninstallService(const LifecycleOptions& life = {});
-
-    /**
      * @brief 按受管实例卸载，拒绝外 App、失效标识和仍有使用者的组件。
      */
     bbt_co_async result<void> CoUninstall(const ObjectHandle& handle, const LifecycleOptions& life = {});
-    bbt_co_async result<void> CoUninstallById(const ObjectId& id, const LifecycleOptions& life = {});
 
     /**
      * @brief 发布当前服务角色的位置编解码方法；重名不覆盖，请求接纳时锁定绑定代。
@@ -292,47 +261,14 @@ public:
     result<std::shared_ptr<C>> GetComponent(const ObjectHandle& handle) const;
 
     /**
-     * @brief 在 subject 非激活态将组件绑定给 subject（启动前冻结）。
-     * @tparam C 组件类型；subject 为 Service 时 C 必须在其声明集合内。
-     * @param subject 绑定发起方（Service 或其他组件的 ObjectHandle；
-     *        必须属于本 App Registry，App handle 非法）。
-     * @param name 目标组件逻辑名。
-     * @param placement 目标组件归属。
-     * @return 成功 ok；subject 处于激活/暂停态返回 InvalidArgument，
-     *         控制面操作冲突或额度满返回 Overloaded，目标封门或关闭返回 Closed。
-     */
-    template <class C>
-    bbt_co_async result<void> CoBindComponent(
-        const ObjectHandle& subject, std::string_view name,
-        const ComponentOptions& placement = {});
-
-    /**
-     * @brief 在 subject 非激活态将指定组件实例绑定到独立命名的角色。
-     */
-    template <class C>
-    bbt_co_async result<void> CoBindComponent(
-        const ObjectHandle& subject, std::string_view role, std::string_view target_name,
-        const ComponentOptions& placement);
-
-    /**
      * @brief 按角色装配（仅允许 subject 非激活态）；target 必须是组件实例。
      */
-    bbt_co_async result<void> CoBindRole(const ObjectHandle& subject, std::string_view role, const ObjectHandle& target);
-    bbt_co_async result<void> CoBindRoleById(const ObjectId& subject_id, std::string_view role, const ObjectId& target_id);
+    bbt_co_domain_only result<void> CoBindRole(const ObjectHandle& subject, std::string_view role, const ObjectHandle& target);
 
     /**
      * @brief 在 subject 非激活态摘除角色绑定。
      */
-    bbt_co_async result<void> CoUnbindRole(const ObjectHandle& subject, std::string_view role);
-
-    /**
-     * @brief 在 subject 非激活态摘除指定角色的 C 类型绑定。
-     * placement 匹配当前目标归属。
-     */
-    template <class C>
-    bbt_co_async result<void> CoUnbindComponent(
-        const ObjectHandle& subject, std::string_view slot,
-        const ComponentOptions& placement = {});
+    bbt_co_domain_only result<void> CoUnbindRole(const ObjectHandle& subject, std::string_view role);
 
     /**
      * @brief 订阅 target 的状态事件。
@@ -343,9 +279,9 @@ public:
      *        每订阅最多一个在途回调，App 总上限为观察者额度；超限不排队，直接丢弃并计数）。
      * @return 成功 ObserverToken（析构即 Revoke）；额度满/对象失效返回错误。
      */
-    bbt_co_async result<ObserverToken> CoObserve(const ObjectHandle& observer,
-                                                 const ObjectHandle& target,
-                                                 ObjectObserver callback);
+    bbt_co_domain_only result<ObserverToken> CoObserve(const ObjectHandle& observer,
+                                                       const ObjectHandle& target,
+                                                       ObjectObserver callback);
 
     /**
      * @brief 本 App 在 Registry 中的非拥有句柄。
@@ -535,19 +471,9 @@ private:
     bbt_co_async result<ObjectHandle> _CreateServiceImpl(
         result<std::shared_ptr<const detail::RegisteredType>> type, std::string name, ServiceOptions options);
 
-    result<void> _BindNamedComponent(
-        const std::type_info& ctype, const ObjectHandle& subject, std::string_view role,
-        std::string_view target_name, const ComponentOptions& placement,
-        bool allow_installing = false);
-    result<void> _BindRoleImpl(
-        const ObjectHandle& subject, std::string_view role,
-        const ObjectHandle* target, const std::type_info* named_type = nullptr,
-        std::string_view target_name = {}, const ComponentOptions* placement = nullptr,
-        bool allow_installing = false);
-    result<void> _UnbindComponentImpl(
-        const std::type_info* ctype, const ObjectHandle& subject,
-        std::string_view slot, const ComponentOptions* placement,
-        bool allow_installing = false);
+    result<void> _BindRoleImpl(const ObjectHandle& subject, std::string_view role,
+                               const ObjectHandle& target_handle);
+    result<void> _UnbindRoleImpl(const ObjectHandle& subject, std::string_view slot);
     result<std::shared_ptr<CoComponent>> _GetComponentByNameImpl(
         const std::type_info& ctype, std::string_view name,
         const ComponentOptions& placement) const;
@@ -556,13 +482,6 @@ private:
     result<ObjectHandle> _FindComponentImpl(
         const std::type_info* ctype, std::string_view name,
         const ComponentOptions& placement) const;
-
-    /**
-     * Service 声明绑定：按 decls 逐个绑定；任一失败把本服务已完成的绑定解绑。
-     */
-    result<void> _ApplyServiceBindings(
-        const ObjectHandle& service_handle,
-        const std::vector<detail::ComponentBindingDecl>& decls);
 
     enum class ObjectTransition {
         Start,
@@ -684,9 +603,6 @@ private:
     const bbt::co::CoObjectInfo m_object_info;
     std::shared_ptr<detail::Registry> m_registry;
     std::atomic<AppState> m_state{AppState::Created};
-#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-    [[maybe_unused]] std::uint8_t m_diag_flag : 1;
-#endif
 
     struct NetworkState;
     std::unique_ptr<NetworkState> m_net;

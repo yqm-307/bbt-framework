@@ -38,10 +38,6 @@ namespace fw = bbt::framework;
 
 namespace {
 
-struct PlayerRouteArg {
-    std::string player_id;
-};
-
 /**
  * Only the descriptor and a one-byte test payload are needed to distinguish the typed dispatch path.
  */
@@ -57,17 +53,6 @@ struct UserInfoMessage {
 };
 
 } // namespace
-
-template <>
-struct bbt::framework::RouteTraits<PlayerRouteArg> {
-    static bbt::framework::result<bbt::framework::RouteFields>
-    Encode(const PlayerRouteArg& arg) {
-        bbt::framework::RouteFields fields;
-        fields.values.emplace_back("player", arg.player_id);
-        return bbt::framework::result<bbt::framework::RouteFields>::ok(
-            std::move(fields));
-    }
-};
 
 template <> struct bbt::framework::rpc_detail::ProtoCodec<UserInfoMessage> {
     static constexpr bool kDefined = true;
@@ -362,11 +347,10 @@ std::shared_ptr<fw::CoApp> MakeLocalApp() {
  * RegisterServiceType 的 type key 查找，不按服务实例名查找。
  */
 template <class S>
-S* ManagedService(fw::CoApp& app, std::shared_ptr<void>& owner, std::string_view type_name = S::kServiceName) {
+S* ManagedService(fw::CoApp& app, std::shared_ptr<void>& owner, std::string_view name = S::kServiceName) {
     const auto reg = fw::RegistryForTest(app);
     std::lock_guard<std::mutex> lk(reg->Mutex());
-    auto* e = reg->FindByTypeNameLocked(
-        fw::ObjectKind::Service, type_name);
+    auto* e = reg->FindServiceLocked(name);
     if (!e)
         return nullptr;
     owner = e->object;
@@ -462,9 +446,9 @@ CO_TEST_CASE(component_role_publication_and_inflight_dispatch) {
     auto zero = bbt_co_await app->CoCreateService(type.value(), "zero", fw::ServiceOptions{}.SetMaxInflight(0));
     auto declared = bbt_co_await app->CoCreateService(declared_type.value(), "declared-user-info", opts);
     BOOST_REQUIRE(target && zero && declared);
-    BOOST_REQUIRE(bbt_co_await app->CoBindRole(target.value(), "user_info", old.value()));
-    BOOST_REQUIRE(bbt_co_await app->CoBindRole(declared.value(), "user_info", next.value()));
-    BOOST_REQUIRE(bbt_co_await app->CoBindRole(zero.value(), "user_info", next.value()));
+    BOOST_REQUIRE(app->CoBindRole(target.value(), "user_info", old.value()));
+    BOOST_REQUIRE(app->CoBindRole(declared.value(), "user_info", next.value()));
+    BOOST_REQUIRE(app->CoBindRole(zero.value(), "user_info", next.value()));
     BOOST_REQUIRE(bbt_co_await app->CoStart());
     BOOST_CHECK(app->BoundEndpoint().empty());
 
@@ -491,7 +475,7 @@ CO_TEST_CASE(component_role_publication_and_inflight_dispatch) {
 
     reject(call("user-info"), Code::NotFound);
     check_value(call("declared-user-info"), 29);
-    reject(bbt_co_await app->CoBindRole(declared.value(), "user_info", old.value()), Code::InvalidArgument);
+    reject(app->CoBindRole(declared.value(), "user_info", old.value()), Code::InvalidArgument);
     check_value(call("declared-user-info"), 29);
     reject(call("user.old"), Code::NotFound);
     reject(app->PublishComponentMethod<&UserInfoComp::QueryUserInfo>(target.value(), "unknown", "unlisted"), Code::InvalidArgument);
@@ -571,7 +555,7 @@ CO_TEST_CASE(unregistered_service_rejects_role_type_conflicts) {
     const auto service = app->FindService(UserInfoService::kServiceName);
     const auto a = app->FindComponent("user.a");
     BOOST_REQUIRE(service && a);
-    BOOST_REQUIRE(bbt_co_await app->CoBindRole(service.value(), role, a.value()));
+    BOOST_REQUIRE(app->CoBindRole(service.value(), role, a.value()));
     BOOST_REQUIRE(bbt_co_await app->CoStart());
     BOOST_REQUIRE(app->PublishComponentMethod<&UserInfoComp::QueryUserInfo>(service.value(), role, method));
 
@@ -588,7 +572,7 @@ CO_TEST_CASE(unregistered_service_rejects_role_type_conflicts) {
         BOOST_CHECK_EQUAL(published.value().front().method_name, method);
     };
 
-    const auto unbind = bbt_co_await app->CoUnbindRole(service.value(), role);
+    const auto unbind = app->CoUnbindRole(service.value(), role);
     BOOST_REQUIRE(!unbind);
     BOOST_CHECK(unbind.error().code == Code::InvalidArgument);
     check_preserved();
@@ -796,19 +780,6 @@ BOOST_AUTO_TEST_CASE(native_thread_call_await_throws_logic_error) {
                       std::logic_error);
 }
 
-BOOST_AUTO_TEST_CASE(route_fields_and_traits) {
-    auto fields = fw::RouteTraits<PlayerRouteArg>::Encode(PlayerRouteArg{"p7"});
-    BOOST_REQUIRE(fields);
-    BOOST_REQUIRE(fields.value().values.size() == 1);
-    BOOST_TEST(fields.value().values[0].first == "player");
-    BOOST_TEST(fields.value().values[0].second == "p7");
-
-    fw::RpcRoute route{"echo", "echo", fields.value()};
-    BOOST_TEST(route.service_name == "echo");
-    BOOST_TEST(route.method_name == "echo");
-    BOOST_TEST(route.custom.values.size() == 1);
-}
-
 BOOST_AUTO_TEST_CASE(call_options_defaults) {
     fw::CallOptions options;
     BOOST_TEST(!options.deadline.has_value());
@@ -918,9 +889,11 @@ CO_TEST_CASE(named_component_registration_and_lookup) {
     BOOST_CHECK(duplicate.error().code == fw::ErrorCode::InvalidArgument);
 
     auto svc_h = app->FindService("echo");
-    BOOST_REQUIRE(svc_h);
-    BOOST_REQUIRE(bbt_co_await app->CoBindComponent<DummyComponent>(svc_h.value(), "primary"));
-    BOOST_REQUIRE(bbt_co_await app->CoBindComponent<DummyComponent>(svc_h.value(), "replica"));
+    auto h1 = app->FindComponent<DummyComponent>("primary");
+    auto h2 = app->FindComponent<DummyComponent>("replica");
+    BOOST_REQUIRE(svc_h && h1 && h2);
+    BOOST_REQUIRE(app->CoBindRole(svc_h.value(), "primary", h1.value()));
+    BOOST_REQUIRE(app->CoBindRole(svc_h.value(), "replica", h2.value()));
     BOOST_REQUIRE(bbt_co_await app->CoStart());
     auto p1 = app->GetComponent<DummyComponent>("primary");
     auto p2 = app->GetComponent<DummyComponent>("replica");

@@ -76,8 +76,6 @@
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 
-#include <bbt/infra/http/Client.hpp>
-#include <bbt/infra/http/Server.hpp>
 #include <bbt/framework/internal/InfraHttpHost.hpp>
 #include <bbt/infra/common/NetworkTypes.hpp>
 #include <bbt/infra/net/TcpClient.hpp>
@@ -372,7 +370,7 @@ void InstallBudgetProbeHandler(const std::shared_ptr<fw::InfraHttpHost>& host,
                                const std::shared_ptr<std::shared_ptr<fw::CoApp>>& app_slot) {
     host->InstallRpcHandler(
         [app_slot](const inf::rpc::Request& request,
-                   const std::function<void()>& dispatched)
+                   const std::function<void()>& dispatched, std::uint64_t)
             -> fw::result<inf::rpc::Response> {
             g_inbound_entry_ns.store(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -642,7 +640,7 @@ void InstallAdmissionForTest(
     std::shared_ptr<Probe> self_stop_probe = {}) {
     host->InstallRpcHandler(
         [app_slot, probe = std::move(self_stop_probe)](const inf::rpc::Request& request,
-                                                       const std::function<void()>& dispatched)
+                                                       const std::function<void()>& dispatched, std::uint64_t)
             -> fw::result<inf::rpc::Response> {
             if (probe && request.Method() == "stop_self")
                 probe->dispatch_co.store(co::GetLocalCoroutineId());
@@ -766,7 +764,7 @@ void ServerTaskBody(
     const std::shared_ptr<std::shared_ptr<fw::CoApp>>& app_slot,
     const std::shared_ptr<CoGate>& after_first_stop,
     RunHandle* h,
-    const std::function<fw::result<void>(fw::CoApp&)>& register_fn) {
+    const std::function<fw::result<fw::ObjectHandle>(fw::CoApp&)>& register_fn) {
     auto set_rc = [&](int rc) {
         h->rc = rc;
         h->done.store(true, std::memory_order_release);
@@ -832,7 +830,7 @@ void ServerTaskBody(
 AppBox PrepareApp(std::chrono::milliseconds incoming_timeout,
                   std::chrono::milliseconds step_budget,
                   std::vector<fw::StaticRoute> routes,
-                  std::function<fw::result<void>(fw::CoApp&)> register_fn,
+                  std::function<fw::result<fw::ObjectHandle>(fw::CoApp&)> register_fn,
                   const std::function<void(AppBox&)>& configure_fn = {}) {
     AppBox box;
     const auto limits = Limits(incoming_timeout);
@@ -937,7 +935,7 @@ void LaunchApp(AppBox& box) {
 AppBox StartApp(std::chrono::milliseconds incoming_timeout,
                 std::chrono::milliseconds step_budget,
                 std::vector<fw::StaticRoute> routes,
-                std::function<fw::result<void>(fw::CoApp&)> register_fn,
+                std::function<fw::result<fw::ObjectHandle>(fw::CoApp&)> register_fn,
                 const std::function<void(AppBox&)>& configure_fn = {}) {
     auto box = PrepareApp(incoming_timeout, step_budget, std::move(routes),
                           std::move(register_fn), configure_fn);
@@ -1006,7 +1004,7 @@ std::unique_ptr<EchoPeer> StartEchoPeer(inf::NetworkLimits limits) {
     EchoPeer* pp = p.get();
     p->rt->InstallRpcHandler(
         [pp](const inf::rpc::Request& request,
-             const std::function<void()>& dispatched)
+             const std::function<void()>& dispatched, std::uint64_t)
             -> fw::result<inf::rpc::Response> {
             /**
              * 无挂起动作：先释放同步派发门，再同步处理。
@@ -1209,55 +1207,38 @@ private:
     std::atomic<bool> m_domains_ok{true};
 };
 
-using HttpReply = fw::result<inf::http::Response>;
-
-std::future<HttpReply> StartHttpRequest(std::shared_ptr<inf::net::TcpClient> dialer,
-                                        const std::string& endpoint, std::string_view path) {
-    auto completion = std::make_shared<std::promise<HttpReply>>();
-    auto reply = completion->get_future();
-    bool submitted = false;
-    g_scheduler->RegistCoroutineTask(
-        [completion, dialer = std::move(dialer), url = "http://" + endpoint + std::string(path)] {
-            auto made = inf::http::Client::Create(dialer, {});
-            if (!made) {
-                completion->set_value(HttpReply::err(std::move(made.error())));
-                return;
-            }
-            auto client = std::move(made).value();
-            inf::CallOptions opts;
-            opts.deadline = Clock::now() + kWait;
-            auto response = bbt_co_await client->Get(url, {}, opts);
-            (void)client->Close();
-            client.reset();
-            completion->set_value(std::move(response));
-        },
-        submitted);
-    BOOST_REQUIRE(submitted);
-    return reply;
-}
-
-HttpReply CallHttp(const AppBox& box, std::string_view path) {
-    auto reply = StartHttpRequest(box.egress_rt->Dialer(), box.endpoint, path);
-    BOOST_REQUIRE(reply.wait_for(kWait) == std::future_status::ready);
-    return reply.get();
-}
-
-struct PausedHttpHandler {
+struct PausedRpcHandler {
     TestLatch entered{1};
     CoGate release;
     std::atomic<bool> resumed{false};
 };
 
-void InstallPausedHttpHandler(fw::InfraHttpHost& host, std::shared_ptr<PausedHttpHandler> pause) {
-    host.InstallRpcHandler({});
-    host.InstallHandler([pause = std::move(pause)](inf::IncomingCallContext, inf::http::IncomingRequest) {
-        pause->entered.CountDown();
-        const auto waited = pause->release.Wait(Clock::now() + 2 * kWait);
-        pause->resumed.store(true);
-        if (waited != co::WaitStatus::Completed)
-            return HttpReply::err(WaitErr(waited, "paused HTTP handler"));
-        return HttpReply::ok(inf::http::Response{200, {}, "ok"});
-    });
+void InstallPausedRpcHandler(fw::InfraHttpHost& host, std::shared_ptr<PausedRpcHandler> pause) {
+    host.InstallRpcHandler(
+        [pause = std::move(pause)](const inf::rpc::Request& request,
+                                   const std::function<void()>& dispatched, std::uint64_t)
+            -> fw::result<inf::rpc::Response> {
+            dispatched();
+            pause->entered.CountDown();
+            const auto waited = pause->release.Wait(Clock::now() + 2 * kWait);
+            pause->resumed.store(true);
+            if (waited != co::WaitStatus::Completed)
+                return fw::result<inf::rpc::Response>::err(WaitErr(waited, "paused RPC handler"));
+            return fw::result<inf::rpc::Response>::ok(inf::rpc::Response::FromRequest(request));
+        });
+}
+
+std::future<fw::result<inf::rpc::Response>> StartRpcRequest(TestClient& tc, const std::string& endpoint) {
+    auto completion = std::make_shared<std::promise<fw::result<inf::rpc::Response>>>();
+    auto reply = completion->get_future();
+    bool submitted = false;
+    g_scheduler->RegistCoroutineTask(
+        [completion, egress = tc.egress, endpoint] {
+            completion->set_value(SendRpc(egress, endpoint, MakeEnv("relay", "ping", "paused-rpc", 1), kWait));
+        },
+        submitted);
+    BOOST_REQUIRE(submitted);
+    return reply;
 }
 
 fw::result<void> StopFromControl(std::shared_ptr<fw::CoApp> app, std::chrono::milliseconds budget) {
@@ -1341,77 +1322,6 @@ BOOST_AUTO_TEST_CASE(request_shutdown_external_thread_clean_rc0) {
     tc.Stop();
 }
 
-BOOST_AUTO_TEST_CASE(http_request_shutdown_external_thread_clean_rc0) {
-    auto box = StartApp(std::chrono::milliseconds{30000},
-                        std::chrono::milliseconds{5000}, {}, {},
-                        [](AppBox& box) {
-                            box.host->InstallRpcHandler({});
-                            box.host->InstallHandler([](inf::IncomingCallContext, inf::http::IncomingRequest) {
-                                return fw::result<inf::http::Response>::ok(inf::http::Response{200, {}, "ok"});
-                            });
-                        });
-    auto engine = box.host->SharedEngine();
-    BOOST_REQUIRE(engine);
-    BOOST_CHECK(engine->Phase() == inf::net::EnginePhase::Running);
-    BOOST_CHECK(!box.host->http_owner_released());
-
-    auto reply = CallHttp(box, "/probe");
-    BOOST_REQUIRE(reply);
-    BOOST_CHECK_EQUAL(reply.value().status_code, 200);
-    BOOST_CHECK_EQUAL(reply.value().body, "ok");
-    BOOST_CHECK(box.App()->State() == fw::AppState::Running);
-
-    /**
-     * 关闭请求来自独立于受管任务与测试主线程的外部线程。
-     */
-    std::thread supervisor([&box] { box.App()->RequestShutdown(); });
-    supervisor.join();
-
-    JoinRun(box.run);
-    BOOST_CHECK(box.run->rc == kExitOk);
-    BOOST_CHECK(box.App()->State() == fw::AppState::Stopped);
-    BOOST_CHECK(box.host->http_owner_released());
-    BOOST_CHECK(engine->Phase() == inf::net::EnginePhase::Running);
-    BOOST_REQUIRE(!box.server_engine->Finish());
-    BOOST_CHECK(engine->Phase() == inf::net::EnginePhase::Stopped);
-    BOOST_CHECK(!box.host->SharedEngine());
-    BOOST_CHECK(box.App()->PendingCleanup().empty());
-    BOOST_CHECK(box.App()->LifecycleFailures().empty());
-}
-
-BOOST_AUTO_TEST_CASE(http_handler_cannot_stop_its_own_app) {
-    auto box = StartApp(std::chrono::seconds{30}, std::chrono::seconds{5}, {}, {}, [](AppBox& box) {
-        box.host->InstallRpcHandler({});
-        box.host->InstallHandler(
-            [slot = std::weak_ptr{box.app_slot}](inf::IncomingCallContext, inf::http::IncomingRequest request) {
-                if (request.target == "/stop-self") {
-                    auto app_slot = slot.lock();
-                    if (!app_slot || co::GetLocalCoroutineId() == 0)
-                        return HttpReply::err(fw::MakeError(fw::ErrorCode::InternalError, "no managed HTTP handler"));
-                    auto code = bbt_co_await StopFromHandler(**app_slot);
-                    return HttpReply::ok(inf::http::Response{200, {}, std::to_string(code)});
-                }
-                return HttpReply::ok(inf::http::Response{200, {}, "ok"});
-            });
-    });
-    auto rejected = CallHttp(box, "/stop-self");
-    BOOST_REQUIRE(rejected);
-    BOOST_CHECK_EQUAL(rejected.value().status_code, 200);
-    BOOST_CHECK_EQUAL(rejected.value().body, std::to_string(static_cast<int>(fw::ErrorCode::InvalidContext)));
-    BOOST_CHECK(box.App()->State() == fw::AppState::Running);
-
-    auto ping = CallHttp(box, "/probe");
-    BOOST_REQUIRE(ping);
-    BOOST_CHECK_EQUAL(ping.value().status_code, 200);
-    BOOST_CHECK_EQUAL(ping.value().body, "ok");
-    box.App()->RequestShutdown();
-    JoinRun(box.run);
-    BOOST_CHECK_EQUAL(box.run->rc, kExitOk);
-    BOOST_CHECK(box.App()->State() == fw::AppState::Stopped);
-    BOOST_CHECK(box.host->http_owner_released());
-    BOOST_CHECK(!box.host->SharedEngine());
-}
-
 BOOST_AUTO_TEST_CASE(concurrent_rpc_handler_cannot_stop_its_own_app) {
     CheckRpcSelfStop(false);
 }
@@ -1420,14 +1330,15 @@ BOOST_AUTO_TEST_CASE(actor_mailbox_handler_cannot_stop_its_own_app) {
     CheckRpcSelfStop(true);
 }
 
-BOOST_AUTO_TEST_CASE(http_stop_retry_requires_handler_to_finish) {
-    auto pause = std::make_shared<PausedHttpHandler>();
+BOOST_AUTO_TEST_CASE(rpc_stop_retry_requires_handler_to_finish) {
+    auto pause = std::make_shared<PausedRpcHandler>();
     auto box = StartApp(std::chrono::seconds{30}, std::chrono::seconds{5}, {}, {},
-                        [pause](AppBox& box) { InstallPausedHttpHandler(*box.host, pause); });
+                        [pause](AppBox& box) { InstallPausedRpcHandler(*box.host, pause); });
     auto unblock = boost::scope::make_scope_exit([pause] { pause->release.Open(); });
     auto engine = box.host->SharedEngine();
     BOOST_REQUIRE(engine);
-    auto reply = StartHttpRequest(box.egress_rt->Dialer(), box.endpoint, "/paused");
+    auto tc = StartClient(Limits(std::chrono::seconds{30}));
+    auto reply = StartRpcRequest(tc, box.endpoint);
     BOOST_REQUIRE(pause->entered.WaitFor(kWait));
 
     BOOST_REQUIRE(StopFromControl(box.App(), std::chrono::milliseconds{300}));
@@ -1448,20 +1359,21 @@ BOOST_AUTO_TEST_CASE(http_stop_retry_requires_handler_to_finish) {
     BOOST_CHECK(box.App()->State() == fw::AppState::Stopped);
     BOOST_CHECK(pause->resumed.load());
     BOOST_CHECK(box.App()->PendingCleanup().empty());
-    BOOST_CHECK(box.host->http_owner_released());
+    BOOST_CHECK(box.host->rpc_owner_released());
     BOOST_REQUIRE(!box.server_engine->Finish());
     BOOST_CHECK(engine->Phase() == inf::net::EnginePhase::Stopped);
     BOOST_REQUIRE(reply.wait_for(kWait) == std::future_status::ready);
+    tc.Stop();
 }
 
-BOOST_AUTO_TEST_CASE(last_app_and_http_host_owners_released_in_coroutine_after_stop_timeout) {
+BOOST_AUTO_TEST_CASE(last_app_and_rpc_host_owners_released_in_coroutine_after_stop_timeout) {
     struct Scenario {
         std::promise<std::pair<std::string, std::shared_ptr<inf::net::Engine>>> listening;
         CoGate start_stop;
         std::promise<std::pair<bool, bool>> owners_released;
     };
     auto scenario = std::make_shared<Scenario>();
-    auto pause = std::make_shared<PausedHttpHandler>();
+    auto pause = std::make_shared<PausedRpcHandler>();
     auto limits = Limits(std::chrono::seconds{30});
     auto tc = StartClient(limits);
     framework_test::TestEngineFixture server_engine;
@@ -1475,7 +1387,7 @@ BOOST_AUTO_TEST_CASE(last_app_and_http_host_owners_released_in_coroutine_after_s
     bool submitted = false;
     g_scheduler->RegistCoroutineTask(
         [scenario, pause, limits, host = std::move(test_host)]() mutable {
-            InstallPausedHttpHandler(*host, pause);
+            InstallPausedRpcHandler(*host, pause);
             auto app = fw::MakeCoAppForTest(AppOpts(limits, std::chrono::seconds{5}, {}, "shutdown-release-owner"),
                                             fw::CoAppSeam{host, {}});
             if (auto started = bbt_co_await app->CoStart(); !started) {
@@ -1507,7 +1419,7 @@ BOOST_AUTO_TEST_CASE(last_app_and_http_host_owners_released_in_coroutine_after_s
     auto [endpoint, engine] = listening.get();
     BOOST_REQUIRE(!endpoint.empty());
     BOOST_REQUIRE(engine);
-    auto reply = StartHttpRequest(tc.rt->Dialer(), endpoint, "/paused");
+    auto reply = StartRpcRequest(tc, endpoint);
     BOOST_REQUIRE(pause->entered.WaitFor(kWait));
     scenario->start_stop.Open();
 
@@ -1871,13 +1783,13 @@ BOOST_AUTO_TEST_CASE(wait_handlers_budget_exhaustion) {
                     Limits(std::chrono::milliseconds{30000}),
                     std::chrono::milliseconds{300}, {}, "shutdown-stub");
                 auto app = fw::MakeCoAppForTest(opts, fw::CoAppSeam{host, {}});
-                auto r = bbt_co_await app->CoInstallService<RelaySvc>(
+                auto installed = bbt_co_await app->CoInstallService<RelaySvc>(
                     ConcurrentOpts());
-                if (!r) {
+                if (!installed) {
                     set_rc(kExitStartFailed);
                     return;
                 }
-                r = bbt_co_await app->CoStart();
+                auto r = bbt_co_await app->CoStart();
                 if (!r) {
                     set_rc(kExitStartFailed);
                     return;
@@ -2354,7 +2266,7 @@ void InstallHopProbeHandler(const std::shared_ptr<fw::InfraHttpHost>& host,
                             const std::shared_ptr<std::shared_ptr<fw::CoApp>>& app_slot) {
     host->InstallRpcHandler(
         [app_slot](const inf::rpc::Request& request,
-                   const std::function<void()>& dispatched)
+                   const std::function<void()>& dispatched, std::uint64_t)
             -> fw::result<inf::rpc::Response> {
             if (g_hop)
                 g_hop->RecordIngress(request.Service(), request.Method(),
@@ -2394,7 +2306,7 @@ fw::RpcSendAppFn HopSeamSend(std::shared_ptr<EndpointSlot> eps,
  * 只有「出站实现」与「endpoint 解析」两点，见上方口径声明。
  */
 AppBox PrepareHopApp(std::chrono::milliseconds incoming_timeout, std::chrono::milliseconds step_budget,
-                     std::vector<fw::StaticRoute> routes, std::function<fw::result<void>(fw::CoApp&)> register_fn) {
+                     std::vector<fw::StaticRoute> routes, std::function<fw::result<fw::ObjectHandle>(fw::CoApp&)> register_fn) {
     AppBox box;
     const auto limits = Limits(incoming_timeout);
     box.host = box.server_engine->MakeHost(
@@ -2608,7 +2520,7 @@ BOOST_AUTO_TEST_CASE(v2_host_small_limits_start) {
         limits, inf::ListenAddress{"127.0.0.1", 0}, "shutdown-small");
     host->InstallRpcHandler(
         [](const inf::rpc::Request& request,
-           const std::function<void()>& dispatched)
+           const std::function<void()>& dispatched, std::uint64_t)
             -> fw::result<inf::rpc::Response> {
             dispatched();
             return fw::result<inf::rpc::Response>::ok(
@@ -2647,7 +2559,7 @@ BOOST_AUTO_TEST_CASE(v2_engine_start_occupied_port_fails_fast) {
     auto limits = Limits(std::chrono::milliseconds{30000});
 
     auto handler = [](const inf::rpc::Request& request,
-                      const std::function<void()>& dispatched)
+                      const std::function<void()>& dispatched, std::uint64_t)
         -> fw::result<inf::rpc::Response> {
         dispatched();
         return fw::result<inf::rpc::Response>::ok(

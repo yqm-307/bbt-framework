@@ -20,8 +20,6 @@ class ISource;
 
 namespace bbt::framework {
 
-class MonitorWriter;
-
 /**
  * @brief 可由 CoApp 安装、启动和停止的组件。
  *
@@ -82,14 +80,6 @@ protected:
         bbt::co::Deadline deadline = bbt::co::Deadline::max());
 
     /**
-     * @brief 在组件处于 Running 时向 CoObserve 订阅者派发轻量重载通知。
-     *
-     * 状态保持 Running 不变，revision 单调递增；回调在 Registry 锁外执行。
-     * 非协程上下文、未运行或已封门时静默忽略。
-     */
-    bbt_co_async void NotifyReloaded(bbt::co::Deadline deadline = bbt::co::Deadline::max());
-
-    /**
      * @brief 在 OnStart 的受管协程内借用所属 App 的出站拨号源，不取得网络关闭权。
      * 初次启动时只装配拨号源，CoStart 完成后才可拨号；热装时按本次启动期限等待就绪。
      *
@@ -146,10 +136,6 @@ protected:
      * @brief OnStop 之后、移除组件之前调用。抛出的异常记入 LifecycleFailures。
      */
     virtual void OnUninstall() {}
-    /**
-     * @brief 预留的监控回调；框架目前不会自动调用。
-     */
-    virtual void OnMonitorCollect(MonitorWriter&) {}
 
 private:
     friend class detail::Registry;

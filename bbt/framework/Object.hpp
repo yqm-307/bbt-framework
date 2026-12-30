@@ -649,26 +649,6 @@ private:
 };
 
 /**
- * @brief 服务级组件绑定声明（类型擦除值）。
- *
- * ServiceOptions::BindComponent<C>(name) 只声明「允许+指向已安装项」；
- * InstallService 展开时按声明做 BindComponent。
- */
-namespace detail {
-struct ComponentBindingDecl {
-    /**
-     * &typeid(C)
-     */
-    const std::type_info* component_type;
-    /**
-     * 组件逻辑名
-     */
-    std::string name;
-    std::string role;
-};
-}
-
-/**
  * @brief 接收端有序流授权的服务级上限（OrderedIngress 的装配来源）。
  *
  * enabled=false 时三项上限必须为 0；enabled=true 时三项必须为有限正值，
@@ -768,20 +748,6 @@ public:
     }
 
     /**
-     * @brief 声明本服务允许绑定组件 C（名 name）。
-     * @tparam C 组件类型，应同时出现在 Service<Components...> 声明集合内。
-     * @param name 目标组件逻辑名（指向已安装项）。
-     */
-    template <class C>
-    ServiceOptions& BindComponent(std::string name);
-
-    /**
-     * @brief 安装时将共享组件实例绑定到指定角色。
-     */
-    template <class C>
-    ServiceOptions& BindComponent(std::string role, std::string target_name);
-
-    /**
      * @brief 生命周期选项。
      */
     const LifecycleOptions& Life() const noexcept { return m_life; }
@@ -809,11 +775,6 @@ public:
     const OrderedIngressOptions& OrderedIngress() const noexcept {
         return m_ordered_ingress;
     }
-    /**
-     * @brief 已声明的组件绑定列表。
-     */
-    const std::vector<detail::ComponentBindingDecl>& ComponentBindings()
-        const noexcept { return m_component_bindings; }
 
     /**
      * @brief 校验选项（执行策略矩阵，见类注释）。
@@ -832,30 +793,6 @@ private:
     std::size_t m_max_serial_keys = 0;
     std::size_t m_serial_queue_capacity = 0;
     OrderedIngressOptions m_ordered_ingress;
-    std::vector<detail::ComponentBindingDecl> m_component_bindings;
-};
-
-/**
- * @brief 实例创建选项（本切片最小形态：仅 deadline）。
- */
-class CreateOptions {
-public:
-    /**
-     * @brief 设置创建期限。
-     */
-    CreateOptions& SetDeadline(bbt::co::Deadline d) {
-        m_deadline = d;
-        return *this;
-    }
-    /**
-     * @brief 已设期限；未设为空。
-     */
-    std::optional<bbt::co::Deadline> Deadline() const noexcept {
-        return m_deadline;
-    }
-
-private:
-    std::optional<bbt::co::Deadline> m_deadline;
 };
 
 /**
@@ -921,5 +858,3 @@ struct LifecycleFailure {
 };
 
 }
-
-#include <bbt/framework/__TObject.hpp>

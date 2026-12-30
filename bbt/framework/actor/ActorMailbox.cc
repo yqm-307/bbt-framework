@@ -49,11 +49,7 @@ ActorMailbox::SPtr ActorMailbox::Create(std::size_t mailbox_capacity,
 }
 
 ActorMailbox::ActorMailbox(std::size_t capacity, ErrorHook on_abnormal)
-    :
-#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-      m_diag_flag(0),
-#endif
-      m_capacity(capacity),
+    : m_capacity(capacity),
       m_on_abnormal(std::move(on_abnormal)) {
 }
 
@@ -105,7 +101,7 @@ result<void> ActorMailbox::TryEnqueue(Task task) {
         const auto depth = SampleDepth(m_queue.size());
         queued.diag_token = diag::RecordRelationBegin(
             gen, RelationKind::MailboxTask, RelationPhase::Queued, m_diag_service_name, m_diag_service_gen,
-            {}, 0, 0, 0, 0, 0, {}, m_diag_actor_key, depth, false, &queued.enqueued_ns);
+            {}, 0, 0, 0, 0, 0, {}, m_diag_actor_key, depth, &queued.enqueued_ns);
         if (m_diag_service_name[0] != '\0') {
             const auto sampled_ns = diag::RecordMailboxHotspotSample(
                 gen, m_diag_key_hash, m_diag_service_name, m_diag_service_gen, m_diag_actor_key,

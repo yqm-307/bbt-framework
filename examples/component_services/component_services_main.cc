@@ -112,11 +112,11 @@ bbt_co_async void RunShared(const std::string& cart_target) {
         }
         return false;
     };
-    auto observer = Require(bbt_co_await app->CoObserve(app->Handle(), shared,
-        [obs](const fw::ObjectStateEvent& event) {
-            std::lock_guard lock(obs->mtx);
-            obs->events.push_back(event);
-        }));
+    auto observer = Require(app->CoObserve(app->Handle(), shared,
+                                           [obs](const fw::ObjectStateEvent& event) {
+                                               std::lock_guard lock(obs->mtx);
+                                               obs->events.push_back(event);
+                                           }));
     const auto placement = fw::ComponentOptions{}.SetScope(fw::ComponentScope::Service).SetOwner(cart).SetCascadeLifecycle(true);
     auto cart_private = Require(bbt_co_await app->CoCreateComponent(prices, "cart-private", shop::PriceBook::Options{2, 1500}, placement));
     auto alternate = Require(bbt_co_await app->CoCreateComponent("shop.price_book", "warehouse-alternate", shop::PriceBook::Options{3, 1800}));
@@ -125,18 +125,18 @@ bbt_co_async void RunShared(const std::string& cart_target) {
     Require(bbt_co_await app->CoStartObject(cart_private, Deadline()));
     Require(bbt_co_await app->CoStartObject(alternate, Deadline()));
 
-    const auto forbidden = bbt_co_await app->CoBindRole(catalog, shop::kPricingSlot, cart_private);
+    const auto forbidden = app->CoBindRole(catalog, shop::kPricingSlot, cart_private);
     Check(!forbidden, "catalog_cannot_use_cart_private");
 
     const auto target = Require(app->FindComponent(cart_target, cart_target == "cart-private" ? placement : fw::ComponentOptions{}));
-    Require(bbt_co_await app->CoBindRole(catalog, shop::kPricingSlot, shared));
-    Require(bbt_co_await app->CoBindRole(cart, shop::kPricingSlot, target));
+    Require(app->CoBindRole(catalog, shop::kPricingSlot, shared));
+    Require(app->CoBindRole(cart, shop::kPricingSlot, target));
     Require(bbt_co_await app->CoStartObject(catalog, Deadline()));
     Require(bbt_co_await app->CoStartObject(cart, Deadline()));
     Check(StateOf(cart) == fw::ObjectState::Running && StateOf(catalog) == fw::ObjectState::Running, "both_services_running");
 
-    const auto late_bind = bbt_co_await app->CoBindRole(cart, shop::kPricingSlot, alternate);
-    const auto late_unbind = bbt_co_await app->CoUnbindRole(cart, shop::kPricingSlot);
+    const auto late_bind = app->CoBindRole(cart, shop::kPricingSlot, alternate);
+    const auto late_unbind = app->CoUnbindRole(cart, shop::kPricingSlot);
     const auto busy_stop = bbt_co_await app->CoStopObject(shared, Deadline());
     Check(!late_bind && late_bind.error().code == fw::ErrorCode::InvalidArgument &&
               !late_unbind && late_unbind.error().code == fw::ErrorCode::InvalidArgument &&
@@ -204,8 +204,8 @@ bbt_co_async void RunNode(int price) {
     auto book = Require(bbt_co_await app->CoCreateComponent(prices, "warehouse-local", shop::PriceBook::Options{1, price}));
     auto catalog = Require(bbt_co_await app->CoCreateService("shop.catalog", "catalog-node"));
     auto cart = Require(bbt_co_await app->CoCreateService("shop.cart", "cart-node"));
-    Require(bbt_co_await app->CoBindRole(catalog, shop::kPricingSlot, book));
-    Require(bbt_co_await app->CoBindRole(cart, shop::kPricingSlot, book));
+    Require(app->CoBindRole(catalog, shop::kPricingSlot, book));
+    Require(app->CoBindRole(cart, shop::kPricingSlot, book));
     Require(bbt_co_await app->CoStart());
     Require(bbt_co_await app->CoStop(Deadline()));
     Check(app->State() == fw::AppState::Stopped && shop::PriceBook::s_live == 0, "node_clean_stop");

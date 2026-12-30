@@ -47,7 +47,6 @@ private:
     std::uint64_t co_id_{0};
     std::uint64_t token_{0};
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-    [[maybe_unused]] std::uint8_t m_diag_flag : 1;
     diagnostics::detail::RelationToken diag_token_;
 #endif
 };

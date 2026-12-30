@@ -34,9 +34,6 @@ public:
     bbt_co_async result<bbt::infra::rpc::Response> Call(std::string_view target,
                                                         const bbt::infra::rpc::Request& request,
                                                         const bbt::infra::CallOptions& options);
-    bbt_co_async result<void> Send(std::string_view target,
-                                   const bbt::infra::rpc::Request& request,
-                                   const bbt::infra::rpc::SendOptions& options);
 
 private:
     std::weak_ptr<InfraHttpHost> m_host;

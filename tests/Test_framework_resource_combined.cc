@@ -422,10 +422,13 @@ CombinedBox StartCombined(std::chrono::milliseconds incoming_timeout,
         box.app = fw::MakeCoAppWithHostGateForTest(
             AppOpts(incoming_timeout, shutdown_budget), "combined-server", box.server_engine->Gate());
         RegisterResources(box.app);
-        BOOST_REQUIRE(bbt_co_await box.app->CoInstallService<KvSvc>(
-            ConcurrentOpts()
-                .BindComponent<fw::RedisNetResource>("cache")
-                .BindComponent<fw::MongoDbResource>("docs")));
+        auto svc_h = bbt_co_await box.app->CoInstallService<KvSvc>(ConcurrentOpts());
+        BOOST_REQUIRE(svc_h);
+        auto cache_h = box.app->FindComponent<fw::RedisNetResource>("cache");
+        auto docs_h = box.app->FindComponent<fw::MongoDbResource>("docs");
+        BOOST_REQUIRE(cache_h && docs_h);
+        BOOST_REQUIRE(box.app->CoBindRole(svc_h.value(), "cache", cache_h.value()));
+        BOOST_REQUIRE(box.app->CoBindRole(svc_h.value(), "docs", docs_h.value()));
         BOOST_REQUIRE(bbt_co_await box.app->CoStart(
             fw::LifecycleOptions{}.SetDeadline(
                 Clock::now() + std::chrono::seconds(30))));

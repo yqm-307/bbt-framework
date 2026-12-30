@@ -8,7 +8,6 @@
 #include <type_traits>
 #include <typeinfo>
 
-#include <bbt/framework/Address.hpp>
 #include <bbt/framework/Component.hpp>
 #include <bbt/framework/Object.hpp>
 #include <bbt/framework/Result.hpp>
@@ -16,8 +15,6 @@
 #include <bbt/framework/internal/ServiceBase.hpp>
 
 namespace bbt::framework {
-
-class MonitorWriter;
 
 /**
  * @brief 声明服务可以使用哪些组件。

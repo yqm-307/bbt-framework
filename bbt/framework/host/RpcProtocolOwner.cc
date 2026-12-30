@@ -211,7 +211,6 @@ bbt_co_async result<void> InfraHttpHost::_ServeRpc(const std::shared_ptr<Handler
             state->close_reason = reason;
     }
     state->rpc_work.Notify();
-    state->http_stop.Notify();
     state->drain_waiter.Notify();
 
     if (server)
@@ -269,21 +268,5 @@ bbt_co_async result<rpc::Response> InfraHttpHost::RpcCall(
         return result<rpc::Response>::err(MakeError(ErrorCode::RuntimeUnavailable, "rpc egress: host client unavailable"));
     auto release = boost::scope::make_scope_exit([&] { slot->Release(); });
     return bbt_co_await invoker->Call(target, request, options);
-}
-
-bbt_co_async result<void> InfraHttpHost::RpcSend(
-    std::string_view target, const rpc::Request& request, const rpc::SendOptions& options) {
-    if (!bbt::co::IsInCoroutineContext())
-        return result<void>::err(MakeError(ErrorCode::InvalidContext, "RPC send requires coroutine context"));
-    std::shared_ptr<RpcEgressSlot> slot;
-    {
-        std::lock_guard<std::mutex> lock(m_state->mtx);
-        slot = m_state->rpc_egress;
-    }
-    auto invoker = slot ? slot->Acquire() : std::nullopt;
-    if (!invoker)
-        return result<void>::err(MakeError(ErrorCode::RuntimeUnavailable, "rpc egress: host client unavailable"));
-    auto release = boost::scope::make_scope_exit([&] { slot->Release(); });
-    return bbt_co_await invoker->Send(target, request, options);
 }
 }

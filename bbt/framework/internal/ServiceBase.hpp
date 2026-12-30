@@ -22,8 +22,6 @@
 
 namespace bbt::framework {
 
-class MonitorWriter;
-
 /**
  * @brief Service 的类型擦除基类。
  *
@@ -145,11 +143,6 @@ protected:
      * 异常由框架捕获并记入 LifecycleFailures。
      */
     virtual void OnUninstall() {}
-
-    /**
-     * @brief 预留的监控回调；框架目前不会自动调用。
-     */
-    virtual void OnMonitorCollect(MonitorWriter&) {}
 
     /**
      * @brief 判定类型是否属于派生模板声明的组件能力集合。

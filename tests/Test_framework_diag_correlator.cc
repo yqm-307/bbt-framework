@@ -466,7 +466,7 @@ template <class Service>
 Service& InstalledService(fw::CoApp& app) {
     const auto registry = fw::RegistryForTest(app);
     const std::lock_guard lock(registry->Mutex());
-    const auto* entry = registry->FindByTypeNameLocked(fw::ObjectKind::Service, Service::kServiceName);
+    const auto* entry = registry->FindServiceLocked(Service::kServiceName);
     BOOST_REQUIRE(entry != nullptr);
     return *static_cast<Service*>(entry->object.get());
 }

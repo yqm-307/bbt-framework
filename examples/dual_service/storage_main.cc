@@ -508,14 +508,22 @@ int bbtco_main(int argc, char* argv[]) {
          * Redis 的拨号源在 CoStart 完成后才可用；服务 OnStart 仍须建连成功才发布。
          */
         auto installed = bbt_co_await app->CoInstallService<StorageSvc>(
-            fw::ServiceOptions{}.SetExecution(fw::ExecutionPolicy::Concurrent).SetMaxInflight(64).BindComponent<fw::RedisNetResource>("cache").BindComponent<fw::MongoDbResource>("docs"));
+            fw::ServiceOptions{}.SetExecution(fw::ExecutionPolicy::Concurrent).SetMaxInflight(64));
         if (!installed) {
             std::fprintf(stderr, "[svc_a] CoInstallService failed: %s\n", installed.error().message.c_str());
             return 2;
         }
-        auto service = app->FindService(StorageSvc::kServiceName);
-        auto activated = service ? bbt_co_await app->CoStartObject(service.value(), startup)
-                                 : fw::result<void>::err(std::move(service.error()));
+        auto bind_cache = app->CoBindRole(installed.value(), "cache", cache.value());
+        if (!bind_cache) {
+            std::fprintf(stderr, "[svc_a] CoBindRole(cache) failed: %s\n", bind_cache.error().message.c_str());
+            return 2;
+        }
+        auto bind_docs = app->CoBindRole(installed.value(), "docs", docs.value());
+        if (!bind_docs) {
+            std::fprintf(stderr, "[svc_a] CoBindRole(docs) failed: %s\n", bind_docs.error().message.c_str());
+            return 2;
+        }
+        auto activated = bbt_co_await app->CoStartObject(installed.value(), startup);
         if (!activated) {
             std::fprintf(stderr, "[svc_a] storage start failed: %s\n", activated.error().message.c_str());
             return 2;

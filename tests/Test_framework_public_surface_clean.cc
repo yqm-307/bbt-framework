@@ -75,8 +75,6 @@ CHECK_REMOVED_MEMBER(fw::CoApp, EntityLookup, &T::REMOVED_NAME(Find, Actor));
 CHECK_REMOVED_MEMBER(fw::CoApp, EntityInstall, &T::template REMOVED_NAME(CoInstall, Actor) < int >);
 CHECK_REMOVED_MEMBER(fw::CoApp, EntityRegister, &T::template REMOVED_NAME(CoRegister, ActorType) < int >);
 CHECK_REMOVED_MEMBER(fw::CoApp, EntityUninstall, &T::template REMOVED_NAME(CoUninstall, Actor) < int >);
-CHECK_REMOVED_MEMBER(fw::AppObjectAddress, EntityAddress, T::Actor(std::string{}, std::string{}));
-CHECK_REMOVED_MEMBER(fw::AppObjectAddress, EntityAddressWithApp, T::Actor(std::string{}, std::string{}, std::string{}));
 CHECK_REMOVED_MEMBER(fw::CoApp, LegacyRegistry, std::declval<const T&>().RegistryForTest());
 CHECK_REMOVED_MEMBER(fw::CoApp, MutableLegacyRegistry, std::declval<T&>().RegistryForTest());
 CHECK_REMOVED_MEMBER(fw::OrderedSession, LegacyOpen, T::OpenForTest(std::declval<const fw::OrderedGrant&>(), std::uint64_t{}));
@@ -337,6 +335,9 @@ BOOST_AUTO_TEST_CASE(legacy_bridge_headers_are_gone) {
     BOOST_CHECK(!fs::exists(root / "bbt/framework/ShutdownState.hpp"));
     BOOST_CHECK(!fs::exists(root / "bbt/framework/host/HostLifecycle.cc"));
     BOOST_CHECK(!fs::exists(root / "bbt/framework/host/App.cc"));
+    BOOST_CHECK(!fs::exists(root / "bbt/framework/Address.hpp"));
+    BOOST_CHECK(!fs::exists(root / "bbt/framework/__TObject.hpp"));
+    BOOST_CHECK(!fs::exists(root / "bbt/framework/host/HttpProtocolOwner.cc"));
 
     /**
      * 唯一聚合头与新接线在场。

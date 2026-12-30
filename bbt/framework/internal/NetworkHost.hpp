@@ -53,7 +53,6 @@ public:
      * Close 后等待协议 owner 释放且在途请求归零；到期保留同一代供续等。
      */
     bbt_co_async virtual result<void> CoWaitOwnersReleased(bbt::co::Deadline deadline) = 0;
-    virtual bool IsCurrentHandler() const { return false; }
 
     /**
      * Close 发布的原因；未 Close 为空。排空等待用「原因是否存在」这个

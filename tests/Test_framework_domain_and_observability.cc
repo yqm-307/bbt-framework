@@ -147,7 +147,7 @@ struct Fixture {
         CHECK(bbt_co_await app->CoInstallComponent<Cache>("next", Cache::Options{22, {}}));
         old = Value(app->FindComponent("old"));
         next = Value(app->FindComponent("next"));
-        CHECK(bbt_co_await app->CoBindRole(service, "cache", old));
+        CHECK(app->CoBindRole(service, "cache", old));
         CHECK(bbt_co_await app->CoStart());
         CHECK(app->PublishComponentMethod<&Cache::Read>(service, "cache", "read"));
     }
@@ -277,7 +277,7 @@ bbt_co_async void VerifyDrain(bool uninstall) {
     const auto worker = std::this_thread::get_id();
     Gate observer;
     Signal event_done;
-    auto token = Value(bbt_co_await f.app->CoObserve(f.service, f.next, [&](const fw::ObjectStateEvent&) {
+    auto token = Value(f.app->CoObserve(f.service, f.next, [&](const fw::ObjectStateEvent&) {
         CHECK(std::this_thread::get_id() == worker);
         observer.entered.Notify();
         bbt_co_await Wait(observer.release);
@@ -356,12 +356,12 @@ bbt_co_async void VerifyCompetition() {
         bbt_co_await Wait(sampled);
         const auto before = reads.load();
         std::atomic<unsigned> stopped_events{0};
-        auto token = Value(bbt_co_await f.app->CoObserve(f.app->Handle(), f.service, [&](const fw::ObjectStateEvent& event) {
+        auto token = Value(f.app->CoObserve(f.app->Handle(), f.service, [&](const fw::ObjectStateEvent& event) {
             if (event.state == fw::ObjectState::Stopped)
                 ++stopped_events;
         }));
-        CheckError(bbt_co_await f.app->CoBindRole(f.service, "extra", f.next), Code::InvalidArgument);
-        auto temporary = Value(bbt_co_await f.app->CoObserve(f.source, f.service, [](const fw::ObjectStateEvent&) {}));
+        CheckError(f.app->CoBindRole(f.service, "extra", f.next), Code::InvalidArgument);
+        auto temporary = Value(f.app->CoObserve(f.source, f.service, [](const fw::ObjectStateEvent&) {}));
         CHECK(bbt_co_await temporary.CoRevoke(Clock::now() + 2s));
         CheckError(bbt_co_await f.Call(), Code::Overloaded);
         CHECK(bbt_co_await f.app->CoStop(Deadline(35ms)));
@@ -403,7 +403,7 @@ bbt_co_async void VerifyBlockers() {
         returned.Notify();
     };
     bbt_co_await Wait(f.call->entered);
-    CheckError(bbt_co_await f.app->CoBindRole(f.service, "extra", f.next), Code::InvalidArgument);
+    CheckError(f.app->CoBindRole(f.service, "extra", f.next), Code::InvalidArgument);
     Gate task;
     CHECK(Instance<Service>(*f.app, f.service).SpawnTask("held-task", [&](fw::ObjectStopToken) {
         task.entered.Notify();
@@ -426,7 +426,7 @@ bbt_co_async void VerifyBlockers() {
     CHECK(ReadValue(bbt_co_await f.Call()) == 11);
 
     unsigned incomplete_events = 0;
-    auto observer = Value(bbt_co_await f.app->CoObserve(f.app->Handle(), f.service, [&](const fw::ObjectStateEvent& event) {
+    auto observer = Value(f.app->CoObserve(f.app->Handle(), f.service, [&](const fw::ObjectStateEvent& event) {
         if (event.state != fw::ObjectState::StopIncomplete)
             return;
         CHECK(event.id == f.service.Id() && event.generation == f.service.Generation());
@@ -552,7 +552,7 @@ bbt_co_async void VerifySlowObserver() {
     Fixture f(fw::AppOptions{}.SetAppLimits(limits));
     bbt_co_await f.Start();
     Gate observer;
-    auto slow = Value(bbt_co_await f.app->CoObserve(f.app->Handle(), f.next, [&](const fw::ObjectStateEvent& event) {
+    auto slow = Value(f.app->CoObserve(f.app->Handle(), f.next, [&](const fw::ObjectStateEvent& event) {
         CHECK(event.id == f.next.Id() && event.generation == f.next.Generation());
         observer.entered.Notify();
         bbt_co_await Wait(observer.release);
@@ -567,7 +567,7 @@ bbt_co_async void VerifySlowObserver() {
     CHECK(f.app->GetRegistryStats().observer_callbacks_inflight == 1);
     std::atomic<unsigned> delivered{0};
     Signal other_delivered;
-    auto other = Value(bbt_co_await f.app->CoObserve(f.app->Handle(), f.service, [&](const fw::ObjectStateEvent&) {
+    auto other = Value(f.app->CoObserve(f.app->Handle(), f.service, [&](const fw::ObjectStateEvent&) {
         delivered.fetch_add(1, std::memory_order_acq_rel);
         other_delivered.Notify();
     }));
@@ -599,7 +599,7 @@ bbt_co_async void VerifySlowObserver() {
     });
     auto closure_marker = std::make_shared<int>(42);
     std::weak_ptr<int> closure_weak = closure_marker;
-    auto drop_obs = Value(bbt_co_await f.app->CoObserve(
+    auto drop_obs = Value(f.app->CoObserve(
         f.app->Handle(), f.service, [marker = std::move(closure_marker)](const fw::ObjectStateEvent&) {
             (void)*marker;
         }));
@@ -633,7 +633,7 @@ bbt_co_async void VerifySlowObserver() {
     auto copy_fail_arm = std::make_shared<std::atomic<bool>>(false);
     auto copy_fail_marker = std::make_shared<int>(7);
     std::weak_ptr<int> copy_fail_weak = copy_fail_marker;
-    auto copy_fail_obs = Value(bbt_co_await f.app->CoObserve(
+    auto copy_fail_obs = Value(f.app->CoObserve(
         f.app->Handle(), f.service,
         fw::ObjectObserver(ThrowOnDispatchCopy(copy_fail_arm, std::move(copy_fail_marker)))));
     copy_fail_arm->store(true, std::memory_order_release);
@@ -647,7 +647,7 @@ bbt_co_async void VerifySlowObserver() {
 
     /* 验证自身状态转换（CoPauseObject）也不被目标上的慢观察者无限阻塞。 */
     Gate pause_observer;
-    auto slow_pause = Value(bbt_co_await f.app->CoObserve(f.app->Handle(), f.service, [&](const fw::ObjectStateEvent&) {
+    auto slow_pause = Value(f.app->CoObserve(f.app->Handle(), f.service, [&](const fw::ObjectStateEvent&) {
         pause_observer.entered.Notify();
         bbt_co_await Wait(pause_observer.release);
     }));

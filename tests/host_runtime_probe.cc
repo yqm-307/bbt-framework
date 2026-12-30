@@ -189,8 +189,8 @@ bbt_co_async int RunHotServices(const std::shared_ptr<fw::CoApp>& app) {
     std::puts("hot-installed");
     if (!(bbt_co_await ReadCommand('a')))
         return Fail("missing hot activation command");
-    if (!(bbt_co_await app->CoBindRole(good.value(), "cache", dep.value())) ||
-        !(bbt_co_await app->CoBindRole(bad.value(), "cache", dep.value())) ||
+    if (!(app->CoBindRole(good.value(), "cache", dep.value())) ||
+        !(app->CoBindRole(bad.value(), "cache", dep.value())) ||
         !(bbt_co_await app->CoStartObject(dep.value())))
         return Fail("wire or start hot dependency");
     auto failed = bbt_co_await app->CoStartObject(bad.value());
@@ -243,7 +243,7 @@ bbt_co_async int RunServices(const std::shared_ptr<fw::CoApp>& app) {
     std::puts("first-stopped");
     if (!(bbt_co_await ReadCommand('u')))
         return Fail("missing uninstall command");
-    auto removed = bbt_co_await app->CoUninstallService<ProbeService<17>>();
+    auto removed = bbt_co_await app->CoUninstall(first.value());
     if (!removed || app->FindService("probe.first") || !app->FindService("probe.second"))
         return Fail(removed ? "service registry not updated" : removed.error().message.c_str());
     std::puts("first-uninstalled");

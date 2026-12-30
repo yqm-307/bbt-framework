@@ -119,7 +119,6 @@ private:
     bool m_draining = false;
     bool m_closed = false;
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-    [[maybe_unused]] std::uint8_t m_diag_flag : 1;
     char m_diag_service_name[48]{};
     char m_diag_actor_key[48]{};
     std::size_t m_diag_key_hash{0};
