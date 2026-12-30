@@ -537,14 +537,17 @@ private:
 
     result<void> _BindNamedComponent(
         const std::type_info& ctype, const ObjectHandle& subject, std::string_view role,
-        std::string_view target_name, const ComponentOptions& placement);
+        std::string_view target_name, const ComponentOptions& placement,
+        bool allow_installing = false);
     result<void> _BindRoleImpl(
         const ObjectHandle& subject, std::string_view role,
         const ObjectHandle* target, const std::type_info* named_type = nullptr,
-        std::string_view target_name = {}, const ComponentOptions* placement = nullptr);
+        std::string_view target_name = {}, const ComponentOptions* placement = nullptr,
+        bool allow_installing = false);
     result<void> _UnbindComponentImpl(
         const std::type_info* ctype, const ObjectHandle& subject,
-        std::string_view slot, const ComponentOptions* placement);
+        std::string_view slot, const ComponentOptions* placement,
+        bool allow_installing = false);
     result<std::shared_ptr<CoComponent>> _GetComponentByNameImpl(
         const std::type_info& ctype, std::string_view name,
         const ComponentOptions& placement) const;
@@ -572,10 +575,12 @@ private:
     };
     bbt_co_async result<void> _TransitionOne(const ObjectHandle& handle, const LifecycleOptions& life, ObjectTransition transition);
     bbt_co_async result<void> _TransitionObject(const ObjectHandle& handle, bbt::co::Deadline deadline,
-                                                ObjectTransition transition, bool* dependency_rejected = nullptr);
+                                                ObjectTransition transition, bool* dependency_rejected = nullptr,
+                                                bool allow_paused_users = false);
     bbt_co_async result<ObjectKind> _BeginObjectTransition(const ObjectHandle& handle, ObjectTransition transition,
                                                            const char* phase, bbt::co::Deadline deadline,
-                                                           bool& acquired, bool* dependency_rejected);
+                                                           bool& acquired, bool* dependency_rejected,
+                                                           bool allow_paused_users = false);
     bbt_co_async result<void> _FinishObjectTransition(const ObjectHandle& handle, ObjectTransition transition,
                                                       const char* phase, bbt::co::Deadline deadline,
                                                       ObjectKind kind, result<void> outcome);
@@ -644,7 +649,8 @@ private:
     class ComponentClosePass;
 
     bbt_co_async result<void> _DestroyComponent(const ObjectId& id,
-                                                bbt::co::Deadline deadline, bool uninstall = false, bool retain = false);
+                                                bbt::co::Deadline deadline, bool uninstall = false, bool retain = false,
+                                                const ObjectId* cascade_owner_id = nullptr);
     bbt_co_async result<void> _DrainObject(const ObjectId& id, bbt::co::Deadline deadline,
                                            const char* operation, ObjectState incomplete);
     bbt_co_async void _FinishStop(const ObjectId& id, bbt::co::Deadline deadline);

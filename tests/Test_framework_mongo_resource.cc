@@ -164,6 +164,11 @@ bbt_co_async int VerifySlowStop() {
             Clock::now() + 500ms);
         Check(!bad_reload && bad_reload.error().code == fw::ErrorCode::InvalidArgument,
               "invalid Mongo CoReload must return InvalidArgument");
+        auto expired_reload = bbt_co_await resource->CoReload(
+            fw::MongoDbResource::Options{}.SetConfig(config).SetDatabase("qa").SetCollection("expired"),
+            Clock::now() - 10ms);
+        Check(!expired_reload && expired_reload.error().code == fw::ErrorCode::TimedOut,
+              "expired Mongo CoReload must return TimedOut");
         auto after_coll = Take(resource->DefaultCollection(), "after invalid reload");
         Check(before_coll.get() == after_coll.get(), "failed Mongo CoReload must keep live handles");
         Check(events.empty(), "failed Mongo CoReload must not emit Reloaded");

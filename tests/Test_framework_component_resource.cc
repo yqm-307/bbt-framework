@@ -274,6 +274,15 @@ static void redis_reload_semantics_and_exclusion_body(const framework_test::Test
         BOOST_REQUIRE(still2);
         BOOST_CHECK(still2.value().get() == snap1.value().get());
         BOOST_CHECK_EQUAL(last_event().revision, running_rev);
+
+        auto expired = bbt_co_await owner.value()->CoReload(
+            fw::RedisNetResource::Options{}.SetAddress(slow_addr),
+            fw::RedisNetResource::ReloadOptions{}.SetVerifyConnect(false).SetDeadline(Clock::now() - 10ms));
+        BOOST_CHECK(!expired && expired.error().code == ErrorCode::TimedOut);
+        auto still3 = owner.value()->Client();
+        BOOST_REQUIRE(still3);
+        BOOST_CHECK(still3.value().get() == snap1.value().get());
+        BOOST_CHECK_EQUAL(last_event().revision, running_rev);
     }
 
     /**
@@ -319,6 +328,13 @@ static void redis_reload_semantics_and_exclusion_body(const framework_test::Test
 
         BOOST_REQUIRE(bbt_co_await app->CoStop(fw::LifecycleOptions{}.SetDeadline(Clock::now() + 40ms)));
         BOOST_CHECK(app->State() == fw::AppState::StopIncomplete);
+
+        /**
+         * P1-02: 停止等待重载超时返回 StopIncomplete 后，资源须已立即封口拒新
+         */
+        BOOST_CHECK(owner.value()->IsClosed());
+        auto closed_cli = owner.value()->Client();
+        BOOST_CHECK(!closed_cli && closed_cli.error().code == ErrorCode::Closed);
 
         const auto until = Clock::now() + 2s;
         while (!reload_done.load(std::memory_order_acquire) && Clock::now() < until)

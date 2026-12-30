@@ -426,6 +426,9 @@ enum class ObjectEventKind {
 
 /**
  * @brief 对象状态与重载事件（owning 值），Observe 回调的唯一载荷。
+ *
+ * Reloaded 事件在对象处于 Running 且未封门时原子生成（revision 递增、state 保持 Running），
+ * 与 StateChanged 共用相同的锁外异步派发模型。
  */
 struct ObjectStateEvent {
     /**

@@ -70,12 +70,16 @@ bbt_co_async result<void> RedisNetResource::OnStart() {
 }
 
 bbt_co_async result<void> RedisNetResource::CoReload(Options options) {
-    return CoReload(std::move(options), ReloadOptions{});
+    return bbt_co_await CoReload(std::move(options), ReloadOptions{});
 }
 
 bbt_co_async result<void> RedisNetResource::CoReload(Options options, ReloadOptions reload) {
     if (!bbt::co::IsInCoroutineContext())
         return result<void>::err(MakeError(ErrorCode::InvalidContext, "Redis CoReload requires coroutine context"));
+
+    const auto effective_deadline = EffectiveDeadline(reload.Deadline());
+    if (std::chrono::steady_clock::now() >= effective_deadline)
+        return result<void>::err(MakeError(ErrorCode::TimedOut, "Redis reload deadline expired"));
 
     std::shared_ptr<bbt::infra::net::ISource> source;
     {
@@ -99,6 +103,9 @@ bbt_co_async result<void> RedisNetResource::CoReload(Options options, ReloadOpti
             to_notify->Notify();
     });
 
+    if (!IsAcceptingReload())
+        return result<void>::err(MakeError(ErrorCode::Closed, "Redis component is stopping or not running"));
+
     if (!source)
         return result<void>::err(MakeError(ErrorCode::Closed, "Redis network source is closed"));
 
@@ -109,40 +116,59 @@ bbt_co_async result<void> RedisNetResource::CoReload(Options options, ReloadOpti
     auto candidate = std::move(created).value();
 
     if (reload.VerifyConnect()) {
-        const bbt::infra::CallOptions connect_opts{EffectiveDeadline(reload.Deadline())};
+        const bbt::infra::CallOptions connect_opts{effective_deadline};
         if (auto connected = bbt_co_await candidate->Connect(connect_opts); !connected) {
             (void)candidate->Close();
             return connected;
         }
     }
 
-    std::shared_ptr<bbt::infra::redis::CoRedisCli> old_client;
+    if (std::chrono::steady_clock::now() >= effective_deadline) {
+        (void)candidate->Close();
+        return result<void>::err(MakeError(ErrorCode::TimedOut, "Redis reload deadline expired before commit"));
+    }
+
     {
-        std::lock_guard<std::mutex> lk(m_reload_gate->mutex);
+        std::unique_lock<std::mutex> lk(m_reload_gate->mutex);
         if (m_reload_gate->stopping || !m_reload_gate->open) {
+            lk.unlock();
             (void)candidate->Close();
             return result<void>::err(MakeError(ErrorCode::Closed, "Redis component stopped during reload"));
         }
-        old_client = std::atomic_exchange(&m_client, std::move(candidate));
     }
 
-    if (old_client)
-        (void)old_client->Close();
-    bbt_co_await NotifyReloaded(reload.Deadline());
+    std::shared_ptr<bbt::infra::redis::CoRedisCli> old_client;
+    const bool committed = bbt_co_await CoCommitReload(
+        [&] {
+            old_client = std::atomic_exchange(&m_client, candidate);
+        },
+        [&] {
+            if (old_client)
+                (void)old_client->Close();
+        },
+        reload.Deadline());
+    if (!committed) {
+        (void)candidate->Close();
+        return result<void>::err(MakeError(ErrorCode::Closed, "Redis component stopped during reload"));
+    }
     return result<void>::ok();
 }
 
 bbt_co_async result<void> RedisNetResource::OnStop(bbt::co::Deadline deadline) {
     std::shared_ptr<bbt::co::sync::CoWaiter> waiter;
+    std::shared_ptr<bbt::infra::redis::CoRedisCli> to_close;
     {
         std::lock_guard<std::mutex> lk(m_reload_gate->mutex);
         m_reload_gate->stopping = true;
         m_reload_gate->open = false;
+        to_close = std::atomic_exchange(&m_client, decltype(m_client){});
         if (m_reload_gate->reloading) {
             waiter = bbt::co::sync::CoWaiter::Create();
             m_reload_gate->stop_waiter = waiter;
         }
     }
+    if (to_close)
+        (void)to_close->Close();
     if (waiter) {
         bbt::co::WaitOptions wait;
         wait.deadline = deadline;

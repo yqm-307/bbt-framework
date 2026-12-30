@@ -27,12 +27,19 @@ class CoComponent;
 namespace detail {
 
 /**
- * @brief 对象自身的冻结绑定表项；仅在 subject 非激活态受 Registry 锁保护写入。
+ * @brief 对象自身的冻结绑定表项；经 COW 不可变快照发布。
  */
-struct BoundComponentSlot {
+struct BoundComponentSlot : public bbt::co::CoRuntimeOnly {
     std::string role;
     const std::type_info* type = nullptr;
     CoComponent* component = nullptr;
+};
+
+/**
+ * @brief 不可变绑定表快照；修改时在 Registry 锁内复制并原子替换。
+ */
+struct BoundComponentTable : public bbt::co::CoRuntimeOnly {
+    std::vector<BoundComponentSlot> slots;
 };
 
 }
@@ -104,7 +111,7 @@ private:
     bbt::co::CoObjectInfo m_object_info;
     ObjectHandle m_handle;
     std::weak_ptr<CoApp> m_app;
-    std::vector<detail::BoundComponentSlot> m_bound_components;
+    std::shared_ptr<const detail::BoundComponentTable> m_bound_components;
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
     [[maybe_unused]] std::uint8_t m_diag_flag : 1;
 #endif

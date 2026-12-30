@@ -1072,14 +1072,21 @@ CO_TEST_CASE(uninstall_pause_stop_component_busy_with_active_user) {
     BOOST_CHECK(comp_h.value().Info().value().state == fw::ObjectState::Running);
 
     /**
+     * P1-02: 单服务暂停进入 Paused 后，仍保护其绑定组件不被单独暂停或停止
+     */
+    BOOST_REQUIRE(bbt_co_await app->CoPauseObject(svc_h.value()));
+    BOOST_CHECK(svc_h.value().Info().value().state == fw::ObjectState::Paused);
+    auto paused_comp_pause = bbt_co_await app->CoPauseObject(comp_h.value());
+    BOOST_CHECK(!paused_comp_pause && paused_comp_pause.error().code == ErrorCode::Overloaded);
+    auto paused_stop = bbt_co_await app->CoStopObject(comp_h.value());
+    BOOST_CHECK(!paused_stop && paused_stop.error().code == ErrorCode::Overloaded);
+    BOOST_REQUIRE(bbt_co_await app->CoResumeObject(svc_h.value()));
+
+    /**
      * CoApp::CoPause 仍可按服务先、组件后顺序暂停
      */
     BOOST_REQUIRE(bbt_co_await app->CoPause());
     BOOST_CHECK(comp_h.value().Info().value().state == fw::ObjectState::Paused);
-
-    /* Paused 服务仍保护组件不被单独停止或卸载 */
-    auto paused_stop = bbt_co_await app->CoStopObject(comp_h.value());
-    BOOST_CHECK(!paused_stop && paused_stop.error().code == ErrorCode::Overloaded);
     BOOST_REQUIRE(bbt_co_await app->CoResume());
     BOOST_REQUIRE(bbt_co_await app->CoStop());
 }

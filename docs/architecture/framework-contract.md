@@ -23,11 +23,11 @@
 
 `ObjectHandle` 持非拥有的 Registry 引用以及实例 ID 与 generation。`IsValid()` 是瞬时观察，不授予解引用权；`Info()` 返回不携带实例引用的 `ObjectInfo` 值快照，含类型、实例名、scope、owner、状态、错误摘要和观察时间。实例失败不等于 owner 已释放；服务寻址值也不是实例句柄。
 
-`CoObserve` 发布 `ObjectStateEvent` 值事件，带 ID、generation、revision、状态、错误摘要和 `kind`（`ObjectEventKind::StateChanged` 或 `ObjectEventKind::Reloaded`）。回调在锁外执行，由框架记账和捕获异常；`ObserverToken::Revoke` 阻止新派发，不强杀已进入的回调。观察者收口等待其在途回调，判断实例失效仍以真实句柄与状态为准。
+`CoObserve` 发布 `ObjectStateEvent` 值事件，带 ID、generation、revision、状态、错误摘要和 `kind`（`ObjectEventKind::StateChanged` 或 `ObjectEventKind::Reloaded`）。`Reloaded` 事件在目标处于 `Running` 且未封门时原子生成，与 `StateChanged` 共用相同的锁外异步派发模型。回调在锁外执行，由框架记账和捕获异常；`ObserverToken::Revoke` 阻止新派发，不强杀已进入的回调。观察者收口等待其在途回调，判断实例失效仍以真实句柄与状态为准。
 
 ### 3.1 必须实现的实际寿命规则
 
-1. 组件绑定关系在绑定发起方进入激活态（`Starting` / `Running` / `Pausing` / `Paused`）前冻结，并同步写入对象自身的只读绑定表。服务/组件在受管协程内调用 `GetComponent<C>(role)` 无锁、零堆分配返回 `result<C*>`（`CoService<Components...>` 在编译期校验 `C` 属于声明列表，运行期未绑定返回 `NotFound`，原生线程返回 `InvalidContext`）。
+1. 组件绑定关系在绑定发起方进入激活态（`Starting` / `Running` / `Pausing` / `Paused`）或存在在途 hook/任务时冻结，并通过 COW 不可变快照同步发布。服务/组件在受管协程内调用 `GetComponent<C>(role)` 在成功命中路径上无锁、零堆分配返回 `result<C*>`（`CoService<Components...>` 在编译期校验 `C` 属于声明列表，运行期未绑定返回 `NotFound`，原生线程返回 `InvalidContext`）；返回的非拥有指针仅在受保护的生命周期 hook、RPC 或受管任务执行期间有效。
 2. 控制面需要直接触发组件 `CoReload` 或观测终态时，通过 `CoApp::GetComponent<C>` 取得 `result<std::shared_ptr<C>>`；持有该强引用不阻塞 `CoStop`，对象关闭后调用其资源方法诚实返回 `Closed`。
 3. 只要存在处于激活态（`Starting` / `Running` / `Pausing` / `Paused`）的绑定使用者，拒绝单独 `CoPauseObject` 或 `CoStopObject` 目标组件（返回 `Overloaded`）；只要仍有未摘除的绑定边（除随宿主联动收口且宿主已完成 `stop_hook_done` 的私有组件外），拒绝 `CoUninstall`（返回 `Overloaded`）。
 4. 停服与服务联动卸载按逆拓扑保证组件寿命：先关闭新入站并等待在途 RPC 与受管任务退出、执行服务 `OnStop()`，再停止和销毁所绑定的组件。
@@ -60,8 +60,8 @@
 
 ### 5.2 内置资源的直接快照与热重载
 
-- `RedisNetResource` 借用宿主的共享网络拨号源。调用方通过 `Client() const` 直接取得当前生效 `std::shared_ptr<bbt::infra::redis::CoRedisCli>` 快照（未开启或已停止返回 `Closed`），与 `MongoDbResource::DefaultCollection()` 对称；组件只关闭自己的客户端，不关闭共享 Engine。`CoReload(Options, ReloadOptions)` 预建候选客户端并默认执行 `Connect` 探活，原子切换后关闭旧客户端并派发 `Reloaded` 事件；失败保留旧连接，并发重载返回 `Overloaded`，与 `OnStop` 经内部门禁互斥。
-- `MongoDbResource` 提供 `Database` / `DefaultDatabase` / `Collection` / `DefaultCollection` / `Stats`，不转移底层客户端关闭权。`CoReload(Options, deadline)` 预建新客户端并原子切换后触发 `Reloaded`、关闭并回收旧客户端；若旧客户端 `Shutdown` 超时，则暂存到退役列表供后续 `CoReload` 或 `OnStop` 续等并如实返回错误。停止先撤发布并封口拒新，再用本轮 `deadline` 等底层与退役客户端关闭；逻辑 `IsClosed()` 不等于 `IsReclaimed()`。
+- `RedisNetResource` 借用宿主的共享网络拨号源。调用方通过 `Client() const` 直接取得当前生效 `std::shared_ptr<bbt::infra::redis::CoRedisCli>` 快照（未开启或已停止返回 `Closed`；共享指针仅保活对象避免 UAF，不阻止切换/停止时对旧客户端执行逻辑 `Close`），与 `MongoDbResource::DefaultCollection()` 对称；组件只关闭自己的客户端，不关闭共享 Engine。`CoReload(Options, ReloadOptions)` 预检期限并预建候选客户端（默认执行 `Connect` 探活），经生命周期门禁原子切换后锁外关闭旧客户端并派发 `Reloaded` 事件；失败或超时保留旧连接，并发重载返回 `Overloaded`，与 `OnStop` 经内部门禁互斥（停止超时前即刻撤除已发布快照拒新）。
+- `MongoDbResource` 提供 `Database` / `DefaultDatabase` / `Collection` / `DefaultCollection` / `Stats`，不转移底层客户端关闭权。`CoReload(Options, deadline)` 预检期限并预建新客户端，经生命周期门禁原子切换后锁外关闭旧句柄、派发 `Reloaded`、再 `Shutdown` 旧客户端与历史退役客户端；若旧客户端 `Shutdown` 超时，新快照已生效且未回收客户端暂存退役列表供后续 `CoReload` 或 `OnStop` 续等并如实返回错误。停止先撤发布并封口拒新，再用本轮 `deadline` 等重载退出与底层/退役客户端关闭；逻辑 `IsClosed()` 不等于 `IsReclaimed()`。
 
 ### 5.3 核心头文件、模板与注释组织
 

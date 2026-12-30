@@ -460,6 +460,44 @@ ObserverEvents Registry::RecordReloadedLocked(RegistryEntry& e) {
     return out;
 }
 
+bool Registry::IsAcceptingReload(const ObjectHandle& handle) const noexcept {
+    std::lock_guard<std::mutex> lk(m_mtx);
+    const auto* e = FindEntryLocked(handle.Id());
+    return e && e->generation == handle.Generation() &&
+           e->state == ObjectState::Running && !e->gate_closed;
+}
+
+bbt_co_async bool Registry::CoCommitReload(
+    const ObjectHandle& handle,
+    std::function<void()> commit_swap,
+    std::function<void()> after_swap_unlocked,
+    bbt::co::Deadline deadline) {
+    if (!bbt::co::IsInCoroutineContext())
+        return false;
+    ObserverEvents events;
+    {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        auto resolved = ResolveHandleLocked(handle);
+        if (!resolved)
+            return false;
+        auto* e = resolved.value();
+        if (e->state != ObjectState::Running || e->gate_closed)
+            return false;
+        if (commit_swap)
+            commit_swap();
+        events = RecordReloadedLocked(*e);
+    }
+    if (after_swap_unlocked)
+        after_swap_unlocked();
+    if (!events.empty()) {
+        const auto wait_limit = deadline == bbt::co::Deadline::max()
+                                    ? std::optional<bbt::co::Deadline>{std::nullopt}
+                                    : std::optional<bbt::co::Deadline>{deadline};
+        bbt_co_await CoDispatchEvents(std::move(events), wait_limit);
+    }
+    return true;
+}
+
 bbt_co_async void Registry::CoNotifyReloaded(const ObjectHandle& handle, bbt::co::Deadline deadline) {
     if (!bbt::co::IsInCoroutineContext())
         return;
@@ -947,9 +985,9 @@ result<void> Registry::ValidateActivationLocked(const RegistryEntry& subject) {
     return result<void>::ok();
 }
 
-result<std::uint64_t> Registry::BindLocked(RegistryEntry& target,
-                                           RegistryEntry& subject,
-                                           std::string_view slot) {
+bbt_co_domain_only result<std::uint64_t> Registry::BindLocked(RegistryEntry& target,
+                                                              RegistryEntry& subject,
+                                                              std::string_view slot) {
     using BindResult = result<std::uint64_t>;
     if (target.gate_closed)
         return BindResult::err(MakeError(ErrorCode::Closed,
@@ -972,8 +1010,17 @@ result<std::uint64_t> Registry::BindLocked(RegistryEntry& target,
     const auto generation = m_next_generation++;
     target.bindings.push_back(Binding{subject.id, generation, std::string(slot)});
     try {
-        base->m_bound_components.push_back(detail::BoundComponentSlot{
-            std::string(slot), target.object_type, static_cast<CoComponent*>(target.object.get())});
+        auto prev = std::atomic_load(&base->m_bound_components);
+        auto next = std::make_shared<detail::BoundComponentTable>();
+        if (prev)
+            next->slots = prev->slots;
+        detail::BoundComponentSlot entry_slot;
+        entry_slot.role = std::string(slot);
+        entry_slot.type = target.object_type;
+        entry_slot.component = static_cast<CoComponent*>(target.object.get());
+        next->slots.push_back(std::move(entry_slot));
+        std::atomic_store(&base->m_bound_components,
+                          std::const_pointer_cast<const detail::BoundComponentTable>(std::move(next)));
     } catch (...) {
         target.bindings.pop_back();
         throw;
@@ -987,9 +1034,9 @@ result<std::uint64_t> Registry::BindLocked(RegistryEntry& target,
     return BindResult::ok(generation);
 }
 
-bool Registry::UnbindLocked(RegistryEntry& target,
-                            RegistryEntry& subject,
-                            std::string_view slot) {
+bbt_co_domain_only bool Registry::UnbindLocked(RegistryEntry& target,
+                                               RegistryEntry& subject,
+                                               std::string_view slot) {
     auto& bindings = target.bindings;
     auto it = std::find_if(bindings.begin(), bindings.end(), [&](const Binding& b) {
         return b.subject_id == subject.id && b.slot == slot;
@@ -1001,19 +1048,28 @@ bool Registry::UnbindLocked(RegistryEntry& target,
 #endif
     bindings.erase(it);
     if (auto* base = EntryObjectBase(subject)) {
-        auto& slots = base->m_bound_components;
-        slots.erase(std::remove_if(slots.begin(), slots.end(), [&](const BoundComponentSlot& s) {
-                        return s.role == slot;
-                    }),
-                    slots.end());
+        auto prev = std::atomic_load(&base->m_bound_components);
+        if (prev) {
+            auto next = std::make_shared<detail::BoundComponentTable>();
+            next->slots.reserve(prev->slots.size());
+            for (const auto& s : prev->slots) {
+                if (s.role != slot)
+                    next->slots.push_back(s);
+            }
+            if (next->slots.empty())
+                std::atomic_store(&base->m_bound_components, std::shared_ptr<const detail::BoundComponentTable>{});
+            else
+                std::atomic_store(&base->m_bound_components,
+                                  std::const_pointer_cast<const detail::BoundComponentTable>(std::move(next)));
+        }
     }
     return true;
 }
 
-void Registry::RemoveSubjectBindingsLocked(const ObjectId& subject_id) {
+bbt_co_domain_only void Registry::RemoveSubjectBindingsLocked(const ObjectId& subject_id) {
     if (auto* subject = FindEntryLocked(subject_id)) {
         if (auto* base = EntryObjectBase(*subject))
-            base->m_bound_components.clear();
+            std::atomic_store(&base->m_bound_components, std::shared_ptr<const detail::BoundComponentTable>{});
     }
     for (auto& target : m_entries) {
         auto& bindings = target.bindings;
@@ -1029,27 +1085,44 @@ void Registry::RemoveSubjectBindingsLocked(const ObjectId& subject_id) {
     }
 }
 
-bool Registry::HasUnpausedBindingUsersLocked(const RegistryEntry& component) const {
+bool Registry::HasUnpausedBindingUsersLocked(const RegistryEntry& component,
+                                             bool allow_paused_users) const {
     for (const auto& binding : component.bindings) {
         const auto* subj = FindEntryLocked(binding.subject_id);
         if (!subj)
             continue;
-        if (IsSubjectActiveForPause(subj->state))
+        if (subj->hooks_in_flight > 0 || subj->managed_tasks_in_flight > 0)
+            return true;
+        if (subj->state == ObjectState::Installing || IsSubjectActiveForPause(subj->state))
+            return true;
+        if (!allow_paused_users && subj->state == ObjectState::Paused)
             return true;
     }
     return false;
 }
 
-bool Registry::HasActiveBindingUsersForStopLocked(const RegistryEntry& component) const {
+bool Registry::HasActiveBindingUsersForStopLocked(const RegistryEntry& component,
+                                                  const ObjectId* cascade_owner_id) const {
     const auto* owner = component.cascade_lifecycle ? FindEntryLocked(component.owner_id) : nullptr;
     for (const auto& binding : component.bindings) {
         const auto* subj = FindEntryLocked(binding.subject_id);
         if (!subj)
             continue;
-        if (owner && binding.subject_id == owner->id && owner->stop_hook_done)
+        if (subj->hooks_in_flight > 0 || subj->managed_tasks_in_flight > 0)
+            return true;
+        if (cascade_owner_id && owner && binding.subject_id == *cascade_owner_id &&
+            owner->id == *cascade_owner_id && owner->stop_hook_done)
             continue;
-        if (IsSubjectActiveForStop(subj->state) || subj->hooks_in_flight > 0 ||
-            subj->managed_tasks_in_flight > 0)
+        if (IsSubjectActiveForStop(subj->state) || subj->state == ObjectState::Installing)
+            return true;
+    }
+    return false;
+}
+
+bool Registry::HasLiveNonAppObjects() const {
+    std::lock_guard<std::mutex> lk(m_mtx);
+    for (const auto& entry : m_entries) {
+        if (entry.kind != ObjectKind::App)
             return true;
     }
     return false;
@@ -1236,7 +1309,8 @@ std::vector<ObjectId> Registry::ComponentStartOrderLocked(
     return order;
 }
 
-result<RegistryEntry*> Registry::BeginDestroyLocked(std::string_view id, bool retain) {
+result<RegistryEntry*> Registry::BeginDestroyLocked(std::string_view id, bool retain,
+                                                    const ObjectId* cascade_owner_id) {
     RegistryEntry* e = FindEntryLocked(id);
     if (!e)
         return result<RegistryEntry*>::err(MakeError(ErrorCode::NotFound,
@@ -1246,7 +1320,7 @@ result<RegistryEntry*> Registry::BeginDestroyLocked(std::string_view id, bool re
         if (!retain && !e->bindings.empty())
             return result<RegistryEntry*>::err(MakeError(ErrorCode::Overloaded,
                                                          "UninstallComponent: active bindings remain"));
-        if (retain && HasActiveBindingUsersForStopLocked(*e))
+        if (retain && HasActiveBindingUsersForStopLocked(*e, cascade_owner_id))
             return result<RegistryEntry*>::err(MakeError(ErrorCode::Overloaded,
                                                          "StopObject: active binding users remain"));
     }
@@ -1259,8 +1333,8 @@ result<RegistryEntry*> Registry::BeginDestroyLocked(std::string_view id, bool re
     return result<RegistryEntry*>::ok(e);
 }
 
-std::pair<std::shared_ptr<void>,
-          ObserverEvents>
+bbt_co_domain_only std::pair<std::shared_ptr<void>,
+                             ObserverEvents>
 Registry::FinishDestroyLocked(RegistryEntry& e) {
     auto events = SetStateLocked(e, ObjectState::Destroyed);
     RemoveSubjectBindingsLocked(e.id);
@@ -1514,8 +1588,9 @@ bbt_co_domain_only result<CoComponent*> ResolveBoundComponentForDispatch(
     auto resolved = reg->ResolveHandleLocked(service);
     if (!resolved)
         return ResolveResult::err(std::move(resolved.error()));
-    if (resolved.value()->gate_closed)
-        return ResolveResult::err(MakeError(ErrorCode::Closed, "Dispatch: service gate closed"));
+    auto* svc = resolved.value();
+    if (svc->kind != ObjectKind::Service || svc->gate_closed || svc->state != ObjectState::Running)
+        return ResolveResult::err(MakeError(ErrorCode::Closed, "Dispatch: service is not running"));
     auto [target, binding] = reg->FindBindingLocked(service.Id(), nullptr, role);
     if (!target)
         return ResolveResult::err(MakeError(ErrorCode::NotFound, "Dispatch: component role is not bound"));

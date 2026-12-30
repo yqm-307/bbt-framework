@@ -33,13 +33,16 @@ result<void> ObjectBase::_CheckGetComponentContext() {
 
 result<CoComponent*> ObjectBase::_GetComponentLookup(
     const std::type_info& type, std::string_view role) const {
-    for (const auto& slot : m_bound_components) {
-        if (slot.role == role) {
-            if (!slot.type || *slot.type != type)
-                return result<CoComponent*>::err(MakeError(
-                    ErrorCode::InvalidArgument,
-                    "GetComponent: component bound to role '" + std::string(role) + "' has the wrong type"));
-            return result<CoComponent*>::ok(slot.component);
+    auto table = std::atomic_load(&m_bound_components);
+    if (table) {
+        for (const auto& slot : table->slots) {
+            if (slot.role == role) {
+                if (!slot.type || *slot.type != type)
+                    return result<CoComponent*>::err(MakeError(
+                        ErrorCode::InvalidArgument,
+                        "GetComponent: component bound to role '" + std::string(role) + "' has the wrong type"));
+                return result<CoComponent*>::ok(slot.component);
+            }
         }
     }
     return result<CoComponent*>::err(MakeError(
@@ -49,6 +52,24 @@ result<CoComponent*> ObjectBase::_GetComponentLookup(
 
 ObjectInfo CoComponent::Info() const {
     return _ObjectInfo();
+}
+
+bool CoComponent::IsAcceptingReload() const noexcept {
+    if (auto reg = detail::Registry::FromObjectHandle(_ObjectHandle()))
+        return reg->IsAcceptingReload(_ObjectHandle());
+    return false;
+}
+
+bbt_co_async bool CoComponent::CoCommitReload(
+    std::function<void()> commit_swap,
+    std::function<void()> after_swap_unlocked,
+    bbt::co::Deadline deadline) {
+    if (!bbt::co::IsInCoroutineContext())
+        return false;
+    if (auto reg = detail::Registry::FromObjectHandle(_ObjectHandle()))
+        return bbt_co_await reg->CoCommitReload(
+            _ObjectHandle(), std::move(commit_swap), std::move(after_swap_unlocked), deadline);
+    return false;
 }
 
 bbt_co_async void CoComponent::NotifyReloaded(bbt::co::Deadline deadline) {

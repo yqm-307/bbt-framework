@@ -88,10 +88,11 @@ public:
     /**
      * @brief 在受管协程中热重载 Mongo 客户端配置与默认库集合。
      *
-     * 执行顺序：参数校验 → 预建并启动候选客户端 → 原子切换生效快照 → 触发 Reloaded
-     * 观察事件 → 关闭并 Shutdown 旧客户端。并发重载返回 Overloaded，非协程返回
-     * InvalidContext，未开启或停止中返回 Closed；旧客户端回收超时将留存至后续
-     * CoReload/OnStop 继续推进并如实返回错误。
+     * 执行顺序：参数与 deadline 预检 → 预建并启动候选客户端 → 复查期限与框架生命周期
+     * 门禁并原子切换生效快照 → 锁外关闭旧句柄 → 派发 Reloaded 观察事件 → Shutdown 旧
+     * 客户端与历史退役客户端。并发重载返回 Overloaded，非协程返回 InvalidContext，
+     * 未开启或停止中返回 Closed；若旧客户端回收超时，新快照已生效且未回收客户端留在
+     * 退役列表中供后续 CoReload/OnStop 继续推进并如实返回错误。
      */
     bbt_co_async result<void> CoReload(Options options, bbt::co::Deadline deadline = bbt::co::Deadline::max());
 

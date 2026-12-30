@@ -338,6 +338,21 @@ public:
                          std::optional<ObjectError> err = std::nullopt);
 
     /**
+     * 查询目标对象当前是否处于 Running 且未封门（允许提交重载）。
+     */
+    bool IsAcceptingReload(const ObjectHandle& handle) const noexcept;
+
+    /**
+     * 在锁内校验 Running && !gate_closed 后执行 commit_swap 并记录 Reloaded 事件，
+     * 解锁后执行 after_swap_unlocked，再向订阅者派发事件。
+     */
+    bbt_co_async bool CoCommitReload(
+        const ObjectHandle& handle,
+        std::function<void()> commit_swap,
+        std::function<void()> after_swap_unlocked,
+        bbt::co::Deadline deadline);
+
+    /**
      * 在 Running 状态下向目标组件的 CoObserve 订阅者锁外派发 Reloaded 事件。
      */
     bbt_co_async void CoNotifyReloaded(const ObjectHandle& handle, bbt::co::Deadline deadline);
@@ -405,15 +420,18 @@ public:
         std::string_view slot, const ComponentOptions* placement = nullptr);
     const DependencySpec* FindDependencyLocked(const RegistryEntry& subject, std::string_view role) const;
     result<void> ValidateActivationLocked(const RegistryEntry& subject);
-    result<std::uint64_t> BindLocked(RegistryEntry& target,
-                                     RegistryEntry& subject,
-                                     std::string_view slot);
-    bool UnbindLocked(RegistryEntry& target,
-                      RegistryEntry& subject,
-                      std::string_view slot);
-    void RemoveSubjectBindingsLocked(const ObjectId& subject_id);
-    bool HasUnpausedBindingUsersLocked(const RegistryEntry& component) const;
-    bool HasActiveBindingUsersForStopLocked(const RegistryEntry& component) const;
+    bbt_co_domain_only result<std::uint64_t> BindLocked(RegistryEntry& target,
+                                                        RegistryEntry& subject,
+                                                        std::string_view slot);
+    bbt_co_domain_only bool UnbindLocked(RegistryEntry& target,
+                                         RegistryEntry& subject,
+                                         std::string_view slot);
+    bbt_co_domain_only void RemoveSubjectBindingsLocked(const ObjectId& subject_id);
+    bool HasUnpausedBindingUsersLocked(const RegistryEntry& component,
+                                       bool allow_paused_users = false) const;
+    bool HasActiveBindingUsersForStopLocked(const RegistryEntry& component,
+                                            const ObjectId* cascade_owner_id = nullptr) const;
+    bool HasLiveNonAppObjects() const;
 
     result<void> SpawnTask(const ObjectHandle& handle, std::string_view name,
                            std::function<void(ObjectStopToken)> task);
@@ -502,13 +520,14 @@ public:
      * retain=false（销毁）时要求组件无任何绑定边；retain=true（CoStopObject）时
      * 要求无激活态使用者（除已完成 stop_hook 的联动 owner 外）。
      */
-    result<RegistryEntry*> BeginDestroyLocked(std::string_view id, bool retain = false);
+    result<RegistryEntry*> BeginDestroyLocked(std::string_view id, bool retain = false,
+                                              const ObjectId* cascade_owner_id = nullptr);
     /**
      * 从表中移除并发布 Destroyed；返回 (object, events)：object 由调用方
      * 锁外释放（业务析构不得在锁内执行），events 锁外派发。
      */
-    std::pair<std::shared_ptr<void>,
-              ObserverEvents>
+    bbt_co_domain_only std::pair<std::shared_ptr<void>,
+                                 ObserverEvents>
     FinishDestroyLocked(RegistryEntry& e);
 
     /**

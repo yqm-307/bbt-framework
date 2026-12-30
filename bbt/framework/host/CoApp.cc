@@ -851,7 +851,8 @@ bbt_co_async result<void> CoApp::_TransitionOne(const ObjectHandle& handle, cons
 }
 
 bbt_co_async result<void> CoApp::_TransitionObject(const ObjectHandle& handle, bbt::co::Deadline deadline,
-                                                   ObjectTransition transition, bool* dependency_rejected) {
+                                                   ObjectTransition transition, bool* dependency_rejected,
+                                                   bool allow_paused_users) {
     const auto& id = handle.Id();
     const bool start = transition == ObjectTransition::Start;
     const bool pause = transition == ObjectTransition::Pause;
@@ -882,7 +883,7 @@ bbt_co_async result<void> CoApp::_TransitionObject(const ObjectHandle& handle, b
         if (aborted)
             aborted->ready.Notify();
     });
-    auto prepared = bbt_co_await _BeginObjectTransition(handle, transition, phase, deadline, acquired, dependency_rejected);
+    auto prepared = bbt_co_await _BeginObjectTransition(handle, transition, phase, deadline, acquired, dependency_rejected, allow_paused_users);
     if (!prepared)
         return result<void>::err(std::move(prepared.error()));
     const auto kind = prepared.value();
@@ -899,7 +900,8 @@ bbt_co_async result<void> CoApp::_TransitionObject(const ObjectHandle& handle, b
 
 bbt_co_async result<ObjectKind> CoApp::_BeginObjectTransition(const ObjectHandle& handle, ObjectTransition transition,
                                                               const char* phase, bbt::co::Deadline deadline,
-                                                              bool& acquired, bool* dependency_rejected) {
+                                                              bool& acquired, bool* dependency_rejected,
+                                                              bool allow_paused_users) {
     const bool start = transition == ObjectTransition::Start;
     const bool pause = transition == ObjectTransition::Pause;
     std::unique_lock lk(m_registry->Mutex());
@@ -927,7 +929,7 @@ bbt_co_async result<ObjectKind> CoApp::_BeginObjectTransition(const ObjectHandle
                 *dependency_rejected = true;
             return result<ObjectKind>::err(std::move(valid.error()));
         }
-    } else if (kind == ObjectKind::Component && m_registry->HasUnpausedBindingUsersLocked(*entry)) {
+    } else if (kind == ObjectKind::Component && m_registry->HasUnpausedBindingUsersLocked(*entry, allow_paused_users)) {
         return result<ObjectKind>::err(MakeError(ErrorCode::Overloaded, "PauseObject: active binding users remain"));
     }
     if (start || pause) {
@@ -1008,7 +1010,8 @@ bbt_co_async result<void> CoApp::_TransitionBatch(bbt::co::Deadline deadline, Ob
                                                   StartProgress* startup) {
     for (const auto& object : _SnapshotTransitionBatch(transition)) {
         bool dependency_rejected = false;
-        auto r = bbt_co_await _TransitionObject(object, deadline, transition, &dependency_rejected);
+        auto r = bbt_co_await _TransitionObject(object, deadline, transition, &dependency_rejected,
+                                                transition == ObjectTransition::Pause);
         if (r) {
             if (startup)
                 startup->started.push_back(object.Id());
@@ -1241,7 +1244,7 @@ bbt_co_async result<void> CoApp::_StopImpl(const LifecycleOptions& life) {
     m_net->runtime->Release();
     bbt_co_await _StopAll(deadline);
     network_closed = network_closed || (bbt_co_await _CloseNetwork(deadline, reason));
-    const bool incomplete = !network_closed || !m_registry->PendingCleanup().empty();
+    const bool incomplete = !network_closed || !m_registry->PendingCleanup().empty() || m_registry->HasLiveNonAppObjects();
     m_state.store(incomplete ? AppState::StopIncomplete : AppState::Stopped);
     return result<void>::ok();
 }
@@ -1305,14 +1308,15 @@ public:
 
     bbt_co_async std::optional<Error> Run(CoApp& app, const std::vector<ObjectId>& order,
                                           bbt::co::Deadline deadline, bool retain = false,
-                                          const std::vector<const ObjectId*>* ready = nullptr) {
+                                          const std::vector<const ObjectId*>* ready = nullptr,
+                                          const ObjectId* cascade_owner_id = nullptr) {
         std::optional<Error> first_error;
         for (const auto& id : order) {
             if (m_kept.count(id))
                 continue;
             auto r = ready && !ServiceOwnerReady(*app.m_registry, id, *ready)
                          ? result<void>::err(MakeError(ErrorCode::Overloaded, "component cleanup: service owner not settled"))
-                         : bbt_co_await app._DestroyComponent(id, deadline, false, retain);
+                         : bbt_co_await app._DestroyComponent(id, deadline, false, retain, cascade_owner_id);
             if (!r) {
                 KeepDependencies(id);
                 if (!first_error)
@@ -1594,8 +1598,13 @@ bbt_co_async result<void> CoApp::_DestroyService(const ObjectId& id,
         std::unique_lock publication_lock(m_net->publication_mutex);
         std::unique_lock<std::mutex> lk(m_registry->Mutex());
         auto r = m_registry->BeginDestroyLocked(id, retain);
-        if (!r)
+        if (!r) {
+            if (!uninstall) {
+                if (auto* e = m_registry->FindEntryLocked(id); e && e->op_in_progress && e->destroy_phase.empty())
+                    e->destroy_phase = operation;
+            }
             return result<void>::err(std::move(r.error()));
+        }
         acquired = true;
         auto* e = r.value();
         const auto service_address = e->service_address;
@@ -1655,7 +1664,8 @@ bbt_co_async result<void> CoApp::_FinishService(const ObjectId& id, bbt::co::Dea
 }
 
 bbt_co_async result<void> CoApp::_DestroyComponent(const ObjectId& id,
-                                                   bbt::co::Deadline deadline, bool uninstall, bool retain) {
+                                                   bbt::co::Deadline deadline, bool uninstall, bool retain,
+                                                   const ObjectId* cascade_owner_id) {
     const char* operation = uninstall ? "uninstall" : "stop";
     const auto incomplete = uninstall ? ObjectState::UninstallIncomplete : ObjectState::StopIncomplete;
     bool acquired = false;
@@ -1670,7 +1680,7 @@ bbt_co_async result<void> CoApp::_DestroyComponent(const ObjectId& id,
             return result<void>::ok();
         if (e && retain && e->state == ObjectState::Stopped)
             return result<void>::ok();
-        auto r = m_registry->BeginDestroyLocked(id, retain);
+        auto r = m_registry->BeginDestroyLocked(id, retain, cascade_owner_id);
         if (!r) {
             if (!uninstall && e && e->op_in_progress && e->destroy_phase.empty())
                 e->destroy_phase = operation;
@@ -1829,7 +1839,12 @@ result<void> CoApp::_RunHook(
             return result<void>::ok();
         object = static_cast<T*>(e->object.get());
         owner = e->object;
+        ++e->hooks_in_flight;
     }
+    auto settled = boost::scope::make_scope_exit([&] {
+        owner.reset();
+        m_registry->NoteHookSettled(id);
+    });
     auto r = RunHookCaught([&] { return (object->*hook)(); });
     if (!r) {
         LifecycleFailure f;
@@ -2218,10 +2233,10 @@ result<void> CoApp::_ApplyServiceBindings(
     std::vector<const detail::ComponentBindingDecl*> done;
     const ComponentOptions shared;
     for (const auto& d : decls) {
-        auto r = _BindNamedComponent(*d.component_type, svc_handle, d.role, d.name, shared);
+        auto r = _BindNamedComponent(*d.component_type, svc_handle, d.role, d.name, shared, true);
         if (!r) {
             for (const auto* x : done)
-                (void)_UnbindComponentImpl(x->component_type, svc_handle, x->role, &shared);
+                (void)_UnbindComponentImpl(x->component_type, svc_handle, x->role, &shared, true);
             return result<void>::err(std::move(r.error()));
         }
         done.push_back(&d);
@@ -2281,7 +2296,7 @@ bbt_co_async result<void> CoApp::_CloseService(const ObjectId& id, bbt::co::Dead
         }
     }
     ComponentClosePass pass(deps);
-    if (auto failure = bbt_co_await pass.Run(*this, owned, deadline, !uninstall)) {
+    if (auto failure = bbt_co_await pass.Run(*this, owned, deadline, !uninstall, nullptr, &id)) {
         bbt_co_await _AbortDestroy(id, operation, "owned_components", *failure, incomplete);
         release.set_active(false);
         return result<void>::err(std::move(*failure));
@@ -2336,8 +2351,9 @@ result<std::shared_ptr<CoComponent>> CoApp::_GetComponentByHandleImpl(
 
 result<void> CoApp::_BindNamedComponent(
     const std::type_info& ctype, const ObjectHandle& subject, std::string_view role,
-    std::string_view target_name, const ComponentOptions& placement) {
-    return _BindRoleImpl(subject, role, nullptr, &ctype, target_name, &placement);
+    std::string_view target_name, const ComponentOptions& placement,
+    bool allow_installing) {
+    return _BindRoleImpl(subject, role, nullptr, &ctype, target_name, &placement, allow_installing);
 }
 
 bbt_co_async result<void> CoApp::CoBindRole(const ObjectHandle& subject, std::string_view role, const ObjectHandle& target) {
@@ -2368,7 +2384,8 @@ bbt_co_async result<void> CoApp::CoUnbindRole(const ObjectHandle& subject, std::
 result<void> CoApp::_BindRoleImpl(
     const ObjectHandle& subject, std::string_view role,
     const ObjectHandle* target_handle, const std::type_info* named_type,
-    std::string_view target_name, const ComponentOptions* placement) {
+    std::string_view target_name, const ComponentOptions* placement,
+    bool allow_installing) {
     std::lock_guard publication_lock(m_net->publication_mutex);
     std::lock_guard<std::mutex> lk(m_registry->Mutex());
     if (IsStopState(m_state.load()))
@@ -2391,7 +2408,13 @@ result<void> CoApp::_BindRoleImpl(
     if (IsActiveOrPausingState(subj->state))
         return result<void>::err(MakeError(ErrorCode::InvalidArgument,
                                            "BindRole: topology is frozen while subject is active or paused"));
-    if (subj->op_in_progress && subj->state != ObjectState::Installing)
+    if (subj->hooks_in_flight > 0 || subj->managed_tasks_in_flight > 0)
+        return result<void>::err(MakeError(ErrorCode::Overloaded,
+                                           "BindRole: subject has in-flight hooks or tasks"));
+    if (subj->state == ObjectState::Installing && !allow_installing)
+        return result<void>::err(MakeError(ErrorCode::Overloaded,
+                                           "BindRole: subject is installing"));
+    if (subj->op_in_progress && !(allow_installing && subj->state == ObjectState::Installing))
         return result<void>::err(MakeError(ErrorCode::Overloaded,
                                            "BindRole: subject operation in progress"));
 
@@ -2473,7 +2496,8 @@ result<void> CoApp::_BindRoleImpl(
 
 result<void> CoApp::_UnbindComponentImpl(
     const std::type_info* ctype, const ObjectHandle& subject,
-    std::string_view slot, const ComponentOptions* placement) {
+    std::string_view slot, const ComponentOptions* placement,
+    bool allow_installing) {
     if (slot.empty())
         return result<void>::err(MakeError(ErrorCode::InvalidArgument, "UnbindRole: empty role"));
 
@@ -2494,7 +2518,13 @@ result<void> CoApp::_UnbindComponentImpl(
     if (IsActiveOrPausingState(subj->state))
         return result<void>::err(MakeError(ErrorCode::InvalidArgument,
                                            "UnbindRole: topology is frozen while subject is active or paused"));
-    if (subj->op_in_progress && subj->state != ObjectState::Installing)
+    if (subj->hooks_in_flight > 0 || subj->managed_tasks_in_flight > 0)
+        return result<void>::err(MakeError(ErrorCode::Overloaded,
+                                           "UnbindRole: subject has in-flight hooks or tasks"));
+    if (subj->state == ObjectState::Installing && !allow_installing)
+        return result<void>::err(MakeError(ErrorCode::Overloaded,
+                                           "UnbindRole: subject is installing"));
+    if (subj->op_in_progress && !(allow_installing && subj->state == ObjectState::Installing))
         return result<void>::err(MakeError(ErrorCode::Overloaded,
                                            "UnbindRole: subject operation in progress"));
 
