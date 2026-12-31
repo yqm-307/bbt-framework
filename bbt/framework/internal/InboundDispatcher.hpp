@@ -9,10 +9,7 @@
  * rpc::Request；业务 custom 只允许出现在 route.* 键下。
  * - metadata 中 route.* 与受限 fw.* 白名单之外的键一律拒绝
  * （err(InvalidArgument)），不静默忽略、不转写进上下文。
- * - 白名单 fw.*：fw.trace_id 落入上下文 trace_id；有序流四元组
- * （fw.producer_id/producer_epoch/sequence/receiver_epoch）此处
- * 只做存在性与格式校验（非空、sequence 为无符号十进制）——有序
- * 入口的执行语义在 OrderedIngress，不提前消费。
+ * - 白名单 fw.*：fw.trace_id 落入上下文 trace_id。
  *
  * 绑定语义：RequestContext 随逻辑请求/协程绑定（RequestScope），
  * 不用 thread_local 跨挂起缓存；Service 并发处理多请求互不串扰——
@@ -52,8 +49,6 @@
 
 namespace bbt::framework {
 
-class OrderedIngress;
-
 class InboundDispatcher : public bbt::co::CoRuntimeOnly {
     struct RequestCounters {
         std::atomic_size_t executing{0};
@@ -67,7 +62,6 @@ class InboundDispatcher : public bbt::co::CoRuntimeOnly {
         std::atomic_uint64_t rejected_overloaded_total{0};
         std::atomic_uint64_t rejected_closed_total{0};
         std::atomic_uint64_t rejected_invalid_total{0};
-        std::atomic_uint64_t ordered_replayed_total{0};
 
         void StartExecution() noexcept;
 
@@ -93,20 +87,17 @@ public:
     };
 
     /**
-     * @brief 安装簿与各次发布共享；有序入口随安装存活，保留流授权与序号状态。
+     * @brief 安装簿与各次发布共享。
      *
-     * options 安装后只读。table 由安装簿持有并在 Registry 锁下替换；分发只读自己的快照。
-     * ordered_ingress 在本实例首次发布时设置，此后只读。
+     * options 与 table 在安装完成后只读。
      */
     struct ServiceDescription : public bbt::co::CoRuntimeOnly {
         ServiceDescription() = default;
-        ServiceDescription(ServiceOptions opts, std::shared_ptr<const RpcMethodTable> methods,
-                           std::shared_ptr<OrderedIngress> ingress = {})
-            : options(std::move(opts)), table(std::move(methods)), ordered_ingress(std::move(ingress)) {}
+        ServiceDescription(ServiceOptions opts, std::shared_ptr<const RpcMethodTable> methods)
+            : options(std::move(opts)), table(std::move(methods)) {}
 
         ServiceOptions options;
         std::shared_ptr<const RpcMethodTable> table;
-        std::shared_ptr<OrderedIngress> ordered_ingress;
     };
 
     /**
@@ -124,7 +115,6 @@ public:
               accepting(std::move(can_accept)) {}
 
         CoServiceBase* instance = nullptr;
-        ObjectHandle handle;
         std::function<bool()> lease_acquire;
         std::function<void()> lease_release;
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
@@ -165,7 +155,6 @@ public:
      */
     void RemoveService(const std::string& service);
     bool AddService(const std::string& service, ServiceBinding binding);
-    void UpdateServiceMethods(const std::string& service_addr, std::shared_ptr<const RpcMethodTable> table);
 
     /**
      * 在受管协程内调用（infra 派发的 handler 上下文）。完成 envelope
@@ -188,7 +177,7 @@ private:
      */
     struct PerService : public bbt::co::CoRuntimeOnly {
         explicit PerService(ServiceBinding service)
-            : binding(std::move(service)), methods(binding.description->table) {}
+            : binding(std::move(service)) {}
 
         /**
          * 只为成功占到接纳位的请求更新在途峰值。
@@ -196,9 +185,6 @@ private:
         bool TryAdmit(std::size_t limit) noexcept;
 
         const ServiceBinding binding;
-
-        /* m_services_mtx 保护当前快照的替换和读取。 */
-        std::shared_ptr<const RpcMethodTable> methods;
         std::atomic_size_t inflight{0};
         std::atomic_size_t peak_inflight{0};
         RequestCounters counts;

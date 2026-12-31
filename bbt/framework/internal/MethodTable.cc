@@ -29,16 +29,6 @@ void RpcMethodTable::Add(RpcMethod m) {
     m_methods.push_back(std::move(m));
 }
 
-bool RpcMethodTable::Remove(std::string_view name) {
-    for (auto it = m_methods.begin(); it != m_methods.end(); ++it) {
-        if (it->name == name) {
-            m_methods.erase(it);
-            return true;
-        }
-    }
-    return false;
-}
-
 bbt_co_domain_only result<void> ValidateSerialKeying(const RpcMethodTable& table,
                                                      ExecutionPolicy execution) {
     if (execution != ExecutionPolicy::SerialByKey)

@@ -842,14 +842,8 @@ ObjectBase* EntryObjectBase(const RegistryEntry& entry) noexcept {
     return nullptr;
 }
 
-bool IsSubjectActiveForPause(ObjectState state) noexcept {
-    return state == ObjectState::Starting || state == ObjectState::Running ||
-           state == ObjectState::Pausing;
-}
-
 bool IsSubjectActiveForStop(ObjectState state) noexcept {
     return state == ObjectState::Starting || state == ObjectState::Running ||
-           state == ObjectState::Pausing || state == ObjectState::Paused ||
            state == ObjectState::Stopping || state == ObjectState::StopIncomplete ||
            state == ObjectState::Uninstalling || state == ObjectState::UninstallIncomplete;
 }
@@ -980,22 +974,6 @@ bbt_co_domain_only void Registry::RemoveSubjectBindingsLocked(const ObjectId& su
                        }),
                        bindings.end());
     }
-}
-
-bool Registry::HasUnpausedBindingUsersLocked(const RegistryEntry& component,
-                                             bool allow_paused_users) const {
-    for (const auto& binding : component.bindings) {
-        const auto* subj = FindEntryLocked(binding.subject_id);
-        if (!subj)
-            continue;
-        if (subj->hooks_in_flight > 0 || subj->managed_tasks_in_flight > 0)
-            return true;
-        if (subj->state == ObjectState::Installing || IsSubjectActiveForPause(subj->state))
-            return true;
-        if (!allow_paused_users && subj->state == ObjectState::Paused)
-            return true;
-    }
-    return false;
 }
 
 bool Registry::HasActiveBindingUsersForStopLocked(const RegistryEntry& component,
@@ -1473,8 +1451,6 @@ RegistryStats Registry::_StatsLocked() const noexcept {
             case ObjectState::Installing:
             case ObjectState::Installed:
             case ObjectState::Starting:
-            case ObjectState::Pausing:
-            case ObjectState::Paused:
             case ObjectState::Stopping:
             case ObjectState::Uninstalling:
                 ++inventory->transitional;

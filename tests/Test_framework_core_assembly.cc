@@ -209,9 +209,6 @@ protected:
         if (bbt::co::GetLocalCoroutineId() != 0)
             ++s_onstart_co;
         if (s_app) {
-            auto r = bbt_co_await s_app->CoPause();
-            if (!r && r.error().code == ErrorCode::InvalidContext)
-                ++s_invalid_ctx;
             auto cr = bbt_co_await s_app->CoStop();
             if (!cr && cr.error().code == ErrorCode::InvalidContext)
                 ++s_invalid_ctx;
@@ -1017,7 +1014,7 @@ CO_TEST_CASE(bind_component_and_get_component) {
     BOOST_CHECK_EQUAL(comp.value()->Get(), 9);
 }
 
-CO_TEST_CASE(uninstall_pause_stop_component_busy_with_active_user) {
+CO_TEST_CASE(uninstall_stop_component_busy_with_active_user) {
     auto app = fw::CoApp::Create(MakeAppOptions());
     CounterComponent::Options opts;
     BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>("c", opts));
@@ -1029,25 +1026,11 @@ CO_TEST_CASE(uninstall_pause_stop_component_busy_with_active_user) {
     BOOST_REQUIRE(app->CoBindRole(svc_h.value(), "c", comp_h.value()));
     BOOST_REQUIRE(bbt_co_await app->CoStart());
 
-    auto pause_r = bbt_co_await app->CoPauseObject(comp_h.value());
-    BOOST_CHECK(!pause_r && pause_r.error().code == ErrorCode::Overloaded);
     auto stop_r = bbt_co_await app->CoStopObject(comp_h.value());
     BOOST_CHECK(!stop_r && stop_r.error().code == ErrorCode::Overloaded);
     auto uninstall_r = bbt_co_await app->CoUninstall(comp_h.value());
     BOOST_CHECK(!uninstall_r && uninstall_r.error().code == ErrorCode::Overloaded);
     BOOST_CHECK(comp_h.value().Info().value().state == fw::ObjectState::Running);
-
-    BOOST_REQUIRE(bbt_co_await app->CoPauseObject(svc_h.value()));
-    BOOST_CHECK(svc_h.value().Info().value().state == fw::ObjectState::Paused);
-    auto paused_comp_pause = bbt_co_await app->CoPauseObject(comp_h.value());
-    BOOST_CHECK(!paused_comp_pause && paused_comp_pause.error().code == ErrorCode::Overloaded);
-    auto paused_stop = bbt_co_await app->CoStopObject(comp_h.value());
-    BOOST_CHECK(!paused_stop && paused_stop.error().code == ErrorCode::Overloaded);
-    BOOST_REQUIRE(bbt_co_await app->CoResumeObject(svc_h.value()));
-
-    BOOST_REQUIRE(bbt_co_await app->CoPause());
-    BOOST_CHECK(comp_h.value().Info().value().state == fw::ObjectState::Paused);
-    BOOST_REQUIRE(bbt_co_await app->CoResume());
     BOOST_REQUIRE(bbt_co_await app->CoStop());
 }
 
@@ -1486,7 +1469,7 @@ std::shared_ptr<CoGate> GateService::s_gate;
 std::shared_ptr<CoGate> GateService::s_start_gate;
 
 /**
- * Co* 入口真实受管协程路径：CoStart/CoPause/CoResume/CoStop 在业务
+ * Co* 入口真实受管协程路径：CoStart/CoStop 在业务
  * 协程内成功完成；hook 仍在受管协程中执行。
  */
 CO_TEST_CASE(co_lifecycle_entries_in_managed_coroutine) {
@@ -1501,16 +1484,6 @@ CO_TEST_CASE(co_lifecycle_entries_in_managed_coroutine) {
     }));
     BOOST_CHECK(ProbeService::s_onstart_co.load() >= 1);
 
-    BOOST_REQUIRE(RunInManagedCoroutine([&] {
-        auto r = bbt_co_await app->CoPause();
-        BOOST_CHECK(r);
-        BOOST_CHECK(app->State() == fw::AppState::Paused);
-    }));
-    BOOST_REQUIRE(RunInManagedCoroutine([&] {
-        auto r = bbt_co_await app->CoResume();
-        BOOST_CHECK(r);
-        BOOST_CHECK(app->State() == fw::AppState::Running);
-    }));
     BOOST_REQUIRE(RunInManagedCoroutine([&] {
         auto r = bbt_co_await app->CoStop();
         BOOST_CHECK(r);
@@ -1721,9 +1694,7 @@ CO_TEST_CASE(co_start_deadline_returns_timeout) {
  * (b) 同一轮收口不重设：再次 CoStop 带明确更晚期限 → 等前序挂起
  *     OnStop 到真实终态并推进至 Stopped（重复 CoStop 可推进、
  *     保留明确 deadline）；
- * (c) CoPause 未设 deadline → 仍以 lifecycle_budget（而非
- *     shutdown_budget）回填（suspend 300ms × lifecycle 3000ms →
- *     等满自然完成，Paused；若误用 shutdown_budget 则超期 Failed）。
+ *     等满自然完成；若误用 shutdown_budget 则超期）。
  * 预算区分前提：lifecycle 显式 3000ms > OnStop 挂起 300ms。
  */
 CO_TEST_CASE(co_stop_consumes_shutdown_budget_not_lifecycle) {
@@ -1764,29 +1735,37 @@ CO_TEST_CASE(co_stop_consumes_shutdown_budget_not_lifecycle) {
 }
 
 /**
- * (c) lifecycle_budget 的对应对照：CoPause/CoResume 未设 deadline 仍用
+ * (c) lifecycle_budget 的对应对照：CoStart 未设 deadline 仍用
  * lifecycle_budget（显式 3000ms）回填，不被 shutdown_budget 误伤。
  */
-CO_TEST_CASE(co_pause_consumes_lifecycle_budget_not_shutdown) {
+CO_TEST_CASE(co_start_consumes_lifecycle_budget_not_shutdown) {
     auto app = fw::CoApp::Create(MakeAppOptions()
                                      .SetShutdownBudget(
                                          std::chrono::milliseconds(60))
                                      .SetLifecycleBudget(
                                          std::chrono::milliseconds(3000)));
     GateService::s_gate.reset();
+    GateService::s_start_gate = std::make_shared<CoGate>();
     GateService::s_onstop_entered = 0;
+    auto clear_start_gate = boost::scope::make_scope_exit([]() noexcept {
+        if (GateService::s_start_gate)
+            GateService::s_start_gate->Open();
+        GateService::s_start_gate.reset();
+    });
     BOOST_REQUIRE(bbt_co_await app->CoInstallService<GateService>(
         fw::ServiceOptions{}.SetMaxInflight(1)));
+    auto release_task = std::make_shared<std::atomic<bool>>(false);
+    auto gate = GateService::s_start_gate;
+    bool submitted = false;
+    g_scheduler->RegistCoroutineTask([gate, release_task] {
+        bbtco_sleep(120);
+        release_task->store(true, std::memory_order_release);
+        gate->Open();
+    },
+                                     submitted);
+    BOOST_REQUIRE(submitted);
     BOOST_REQUIRE(bbt_co_await app->CoStart());
-
-    /**
-     * CoPause 无 suspend：lifecycle_budget=3000ms 内即刻完成 → Paused。
-     * （区分语义入口；若 CoPause 误用 shutdown_budget=60ms，挂起中的
-     * OnPause 会超期——本用例走「未挂起」路径只验证回填选择。）
-     */
-    BOOST_REQUIRE(bbt_co_await app->CoPause());
-    BOOST_CHECK(app->State() == fw::AppState::Paused);
-    BOOST_REQUIRE(bbt_co_await app->CoResume());
+    BOOST_CHECK(release_task->load(std::memory_order_acquire));
     BOOST_CHECK(app->State() == fw::AppState::Running);
     BOOST_REQUIRE(bbt_co_await app->CoStop(
         fw::LifecycleOptions{}.SetDeadline(
@@ -1834,8 +1813,6 @@ BOOST_AUTO_TEST_CASE(non_co_rejected_before_registry_or_hook_side_effects) {
     BOOST_CHECK(!observed && observed.error().code == ErrorCode::InvalidContext);
     const auto started = app->CoStart();
     BOOST_CHECK(!started && started.error().code == ErrorCode::InvalidContext);
-    (void)app->CoPause();
-    (void)app->CoResume();
     (void)app->CoStop();
     (void)app->CoWaitShutdownRequest();
     BOOST_CHECK(app->State() == fw::AppState::Created);
@@ -2435,11 +2412,11 @@ CO_TEST_CASE(observer_auto_revoke_with_inflight_callback) {
     BOOST_REQUIRE(token);
 
     /**
-     * 触发一次目标状态变更让 callback 真实派发并进入在途（svc Pause）。
+     * 触发一次目标状态变更让 callback 真实派发并进入在途（svc Stop）。
      */
     auto pause = std::async(std::launch::async, [&] {
         return RunInManagedCoroutine([&] {
-            auto r = bbt_co_await app->CoPause();
+            auto r = bbt_co_await app->CoStopObject(svc_h.value());
             (void)r;
         });
     });
@@ -3082,44 +3059,6 @@ CO_TEST_CASE(role_graph_rejects_missing_supply_and_three_node_cycle) {
 
 namespace {
 
-class SlowPauseRequiredService final : public fw::CoService<CounterComponent> {
-public:
-    static constexpr std::string_view kServiceName = "slow_pause_req";
-    struct PauseGate {
-        bbt::co::sync::CoSignal entered;
-        bbt::co::sync::CoSignal release;
-    };
-
-    static void SetPauseGate(std::shared_ptr<PauseGate> gate) {
-        std::lock_guard<std::mutex> lk(s_pause_mtx);
-        s_pause_gate = std::move(gate);
-    }
-
-    explicit SlowPauseRequiredService(fw::detail::ConstructKey key) : CoService(key) {}
-
-protected:
-    ~SlowPauseRequiredService() noexcept override = default;
-    bbt_co_async result<void> OnPause() override {
-        std::shared_ptr<PauseGate> gate;
-        {
-            std::lock_guard<std::mutex> lk(s_pause_mtx);
-            gate = s_pause_gate;
-        }
-        if (gate) {
-            gate->entered.Notify();
-            bbt::co::WaitOptions opts;
-            opts.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-            (void)bbt_co_await gate->release.Wait(opts);
-        }
-        return result<void>::ok();
-    }
-
-private:
-    inline static std::mutex s_pause_mtx;
-    inline static std::shared_ptr<PauseGate> s_pause_gate;
-    friend class fw::detail::Registry;
-};
-
 class RoleMethodProbeComponent final : public fw::CoComponent {
 public:
     struct Options {};
@@ -3180,10 +3119,10 @@ public:
 }
 
 /**
- * 强类型未注册 Running 服务新增绑定须拒绝；Pausing/Paused 中摘除必需角色须拒绝；
- * 静态 RoleMethod 对已注册类型未声明角色须与动态发布一致拒绝。
+ * 强类型未注册 Running 服务新增绑定须拒绝；
+ * 静态 RoleMethod 对已注册类型未声明角色须拒绝。
  */
-CO_TEST_CASE(role_validation_frozen_across_running_pausing_and_static_publish) {
+CO_TEST_CASE(role_validation_frozen_across_running_and_static_publish) {
     auto app = fw::CoApp::Create(MakeAppOptions());
     auto c1 = AssemblyValue(bbt_co_await app->CoInstallComponent<CounterComponent>("c1", CounterComponent::Options{1}));
     auto echo = AssemblyValue(bbt_co_await app->CoInstallService<EchoService>(
@@ -3195,39 +3134,6 @@ CO_TEST_CASE(role_validation_frozen_across_running_pausing_and_static_publish) {
     auto bad_bind = app->CoBindRole(echo, "extra_unstarted", c2);
     BOOST_CHECK(!bad_bind && bad_bind.error().code == ErrorCode::InvalidArgument);
     BOOST_REQUIRE(bbt_co_await app->CoStartObject(c2));
-
-    fw::ServiceTypeSpec req_spec;
-    req_spec.RequireRole<CounterComponent>("store");
-    auto req_type = AssemblyValue(app->RegisterServiceType<SlowPauseRequiredService>("slow.pause.req", req_spec));
-    auto slow_svc = AssemblyValue(bbt_co_await app->CoCreateService(req_type, "slow_pause_req", fw::ServiceOptions{}));
-    BOOST_REQUIRE(app->CoBindRole(slow_svc, "store", c2));
-    BOOST_REQUIRE(bbt_co_await app->CoStartObject(slow_svc));
-    auto pause_gate = std::make_shared<SlowPauseRequiredService::PauseGate>();
-    SlowPauseRequiredService::SetPauseGate(pause_gate);
-    auto pause_done = std::make_shared<bbt::co::sync::CoSignal>();
-    auto pause_outcome = std::make_shared<result<void>>(result<void>::ok());
-    auto cleanup_pause_gate = boost::scope::make_scope_exit([pause_gate]() noexcept {
-        pause_gate->release.Notify();
-        SlowPauseRequiredService::SetPauseGate({});
-    });
-    bbtco [app, slow_svc, pause_done, pause_outcome]() {
-        *pause_outcome = bbt_co_await app->CoPauseObject(slow_svc);
-        pause_done->Notify();
-    };
-    bbt::co::WaitOptions wait_opts;
-    wait_opts.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    BOOST_REQUIRE(bbt_co_await pause_gate->entered.Wait(wait_opts) == bbt::co::WaitStatus::Completed);
-    BOOST_CHECK(AssemblyValue(slow_svc.Info()).state == fw::ObjectState::Pausing);
-    auto unbind_while_pausing = app->CoUnbindRole(slow_svc, "store");
-    BOOST_CHECK(!unbind_while_pausing && unbind_while_pausing.error().code == ErrorCode::InvalidArgument);
-    pause_gate->release.Notify();
-    BOOST_REQUIRE(bbt_co_await pause_done->Wait(wait_opts) == bbt::co::WaitStatus::Completed);
-    BOOST_REQUIRE(*pause_outcome);
-    cleanup_pause_gate.set_active(false);
-    SlowPauseRequiredService::SetPauseGate({});
-
-    auto unbind_while_paused = app->CoUnbindRole(slow_svc, "store");
-    BOOST_CHECK(!unbind_while_paused && unbind_while_paused.error().code == ErrorCode::InvalidArgument);
 
     fw::ServiceTypeSpec empty_spec;
     auto static_type = AssemblyValue(app->RegisterServiceType<StaticRoleMethodService>("static.role.check", empty_spec));
@@ -3304,14 +3210,6 @@ CO_TEST_CASE(app_handle_info_tracks_app_state) {
     BOOST_CHECK(AssemblyValue(app->Handle().Info()).state == fw::ObjectState::Created);
 
     BOOST_REQUIRE(bbt_co_await app->CoStart());
-    BOOST_CHECK(app->State() == fw::AppState::Running);
-    BOOST_CHECK(AssemblyValue(app->Handle().Info()).state == fw::ObjectState::Running);
-
-    BOOST_REQUIRE(bbt_co_await app->CoPause());
-    BOOST_CHECK(app->State() == fw::AppState::Paused);
-    BOOST_CHECK(AssemblyValue(app->Handle().Info()).state == fw::ObjectState::Paused);
-
-    BOOST_REQUIRE(bbt_co_await app->CoResume());
     BOOST_CHECK(app->State() == fw::AppState::Running);
     BOOST_CHECK(AssemblyValue(app->Handle().Info()).state == fw::ObjectState::Running);
 

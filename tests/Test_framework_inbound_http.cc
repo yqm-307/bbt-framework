@@ -106,7 +106,6 @@
  * 机器面（宿主/线桥/测试缝构造/边界校验）显式走 internal 头。
  */
 #include <bbt/framework/internal/CoAppSeam.hpp>
-#include <bbt/framework/internal/ErrorDomainRule.hpp>
 #include <bbt/framework/internal/InfraHttpHost.hpp>
 #include "TestNetworkHostStub.hpp"
 #include "TestEngineFixture.hpp"
@@ -997,7 +996,7 @@ void ServerTaskBody(
 
 /**
  * 测试侧入站接线复刻器：与生产 InstallRpcAdmission 同一纪律——同步派发门
- * 在任何可挂起动作之前释放，回复经 ValidateErrorAtBoundary 边界校验。
+ * 在任何可挂起动作之前释放，回复经 ValidateErrorDetails 边界校验。
  * 生产入口需要 app.m_runtime（候选公开面无访问口），测试侧经 app 槽位
  * 转发 DispatchInboundForTest（不透传 on_dispatched 是候选缝签名缺口）。
  */
@@ -1015,7 +1014,7 @@ void InstallAdmissionForTest(
                     fw::ErrorCode::RuntimeUnavailable, "test app unavailable"));
             auto reply = fw::DispatchInboundForTest(**app_slot, request);
             if (!reply) {
-                if (auto valid = fw::ValidateErrorAtBoundary(reply.error()); !valid)
+                if (auto valid = inf::ValidateErrorDetails(reply.error()); !valid)
                     return fw::result<inf::rpc::Response>::err(
                         std::move(valid.error()));
             }

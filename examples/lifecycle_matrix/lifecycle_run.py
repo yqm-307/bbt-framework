@@ -69,11 +69,11 @@ def check(cond, label, scenario):
 
 # fixture journal 的 state 值 = bbt::framework::AppState 枚举序（唯一 API 的
 # 应用状态面，替代旧 ShutdownState 四态）：
-#   0=Created 1=Starting 2=Running 3=Paused 4=Stopping
-#   5=StopIncomplete(收口未竟,保留 owner 可再推进) 6=Stopped(收口完成)
-APPSTATE_STOPPING = "4"
-APPSTATE_STOP_INCOMPLETE = "5"
-APPSTATE_STOPPED = "6"
+#   0=Created 1=Starting 2=Running 3=Stopping
+#   4=StopIncomplete(收口未竟,保留 owner 可再推进) 5=Stopped(收口完成)
+APPSTATE_STOPPING = "3"
+APPSTATE_STOP_INCOMPLETE = "4"
+APPSTATE_STOPPED = "5"
 
 
 def finish(scenario, ok, extra=None):

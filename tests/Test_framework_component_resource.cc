@@ -182,8 +182,6 @@ static void resource_close_releases_published_client_body(const framework_test::
     BOOST_CHECK(!blocked && blocked.error().code == ErrorCode::Overloaded);
     auto blocked_stop = bbt_co_await app->CoStopObject(comp_h.value());
     BOOST_CHECK(!blocked_stop && blocked_stop.error().code == ErrorCode::Overloaded);
-    auto blocked_pause = bbt_co_await app->CoPauseObject(comp_h.value());
-    BOOST_CHECK(!blocked_pause && blocked_pause.error().code == ErrorCode::Overloaded);
 
     BOOST_REQUIRE(bbt_co_await app->CoStop());
     BOOST_CHECK(app->State() == fw::AppState::Stopped);

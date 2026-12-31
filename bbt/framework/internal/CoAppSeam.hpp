@@ -24,7 +24,6 @@
 #include <bbt/coroutine/syntax/Async.hpp>
 
 #include <bbt/framework/Object.hpp>
-#include <bbt/framework/OrderedSession.hpp>
 #include <bbt/framework/Result.hpp>
 
 namespace bbt::infra::net {
@@ -88,11 +87,5 @@ bbt_co_async result<bbt::infra::rpc::Response> DispatchInboundForTest(
  * 访问真实 Registry，供测试在其锁内断言簿记不变量。
  */
 bbt_co_domain_only std::shared_ptr<detail::Registry> RegistryForTest(const CoApp& app);
-
-/**
- * 指定首个待分配序号（至少为 1），以测试序号空间上界。
- */
-bbt_co_domain_only result<OrderedSession::SPtr> OpenOrderedSessionForTest(
-    const OrderedGrant& grant, std::uint64_t first_sequence);
 
 }

@@ -4,8 +4,6 @@
 add_library(bbt_framework STATIC
     internal/MethodTable.cc
     actor/ActorMailbox.cc
-    actor/OrderedSession.cc
-    actor/OrderedIngress.cc
     host/AppOptions.cc
     host/AppRuntimeState.cc
     host/CallOptionsAdapter.cc

@@ -436,7 +436,7 @@ BOOST_AUTO_TEST_CASE(actor_dispatch_timeout_keeps_running_relation_until_exit) {
         const auto release_on_exit = boost::scope::make_scope_exit([gate]() noexcept { gate->release.Notify(); });
         auto description = std::make_shared<const fw::InboundDispatcher::ServiceDescription>(
             fw::InboundDispatcher::ServiceDescription{
-                options, std::make_shared<const fw::RpcMethodTable>(fw::BuildMethodTable<GatedService>()), {}});
+                options, std::make_shared<const fw::RpcMethodTable>(fw::BuildMethodTable<GatedService>())});
         fw::InboundDispatcher::ServiceTarget target{};
         target.instance = service;
         target.service_generation = service_generation;
@@ -540,7 +540,7 @@ BOOST_AUTO_TEST_CASE(dispatch_local_attempt_id_and_actor_serial_child_scope) {
         });
         auto description = std::make_shared<const fw::InboundDispatcher::ServiceDescription>(
             fw::InboundDispatcher::ServiceDescription{
-                options, std::make_shared<const fw::RpcMethodTable>(fw::BuildMethodTable<AttemptService>()), {}});
+                options, std::make_shared<const fw::RpcMethodTable>(fw::BuildMethodTable<AttemptService>())});
         fw::InboundDispatcher::ServiceTarget target{};
         target.instance = service;
         target.service_generation = service_generation;

@@ -52,34 +52,6 @@ add_test(NAME framework.actor_mailbox COMMAND Test_framework_actor_mailbox)
 set_tests_properties(framework.actor_mailbox PROPERTIES
     TIMEOUT 30 LABELS "smoke;unit")
 
-# OrderedSession 发送侧：授权流校验、票据绑定、序号签发。
-add_executable(Test_framework_ordered_egress Test_framework_ordered_egress.cc)
-target_link_libraries(Test_framework_ordered_egress PRIVATE bbt::framework)
-target_compile_options(Test_framework_ordered_egress PRIVATE -Wall -Wextra)
-add_test(NAME framework.ordered_egress COMMAND Test_framework_ordered_egress)
-set_tests_properties(framework.ordered_egress PROPERTIES
-    TIMEOUT 30 LABELS "smoke;unit")
-
-# 有序入口接收侧：授权流校验、每流序号状态机与去重终态缓存；
-# 缺口/在途/冲突/淘汰/epoch 切换/无票据均由组件语义核直接断言，
-# 不依赖入站接线（接线见 framework.ordered_ingress_rpc）。
-add_executable(Test_framework_ordered_ingress Test_framework_ordered_ingress.cc)
-target_link_libraries(Test_framework_ordered_ingress PRIVATE bbt::framework)
-target_compile_options(Test_framework_ordered_ingress PRIVATE -Wall -Wextra)
-add_test(NAME framework.ordered_ingress COMMAND Test_framework_ordered_ingress)
-set_tests_properties(framework.ordered_ingress PROPERTIES
-    TIMEOUT 30 LABELS "smoke;unit")
-
-# 有序入口真实 V2 会话接线验收（InstallRpcAdmission + 真实 TCP loopback）。
-add_executable(Test_framework_ordered_ingress_rpc
-    Test_framework_ordered_ingress_rpc.cc)
-target_link_libraries(Test_framework_ordered_ingress_rpc PRIVATE bbt::framework)
-target_compile_options(Test_framework_ordered_ingress_rpc PRIVATE -Wall -Wextra)
-add_test(NAME framework.ordered_ingress_rpc
-    COMMAND Test_framework_ordered_ingress_rpc)
-set_tests_properties(framework.ordered_ingress_rpc PROPERTIES
-    TIMEOUT 60 LABELS "smoke;integration")
-
 # 框架公开面编译对照 + 文本层扫描 bbt/framework/（含 CMake），
 # 断言旧桥/旧值类型/x-bbt 信封头族/旧能力宏零命中。源码根以编译定义注入，
 # 不靠相对 cwd。

@@ -7,9 +7,9 @@
 
 - **公共面唯一**：业务只使用 `bbt::framework`。聚合头 `bbt/framework/Framework.hpp`，宿主头
   `bbt/framework/CoApp.hpp` 与标准入口 `bbt/framework/HostRuntime.hpp`（`BBT_FRAMEWORK_MAIN*`）。机器面头在 `bbt/framework/internal/`，业务不直接包含。
-- **装配与寿命**：服务与组件由 `CoApp` 管理，支持按类型注册、启动前静态绑定与按实例 `CoStartObject`/`CoPauseObject`/`CoStopObject`；
+- **装配与寿命**：服务与组件由 `CoApp` 管理，支持按类型注册、启动前静态绑定与按实例 `CoStartObject`/`CoStopObject`；
   `GetComponent<C>(role)` 无锁返回 `result<C*>`，`CoApp::GetComponent` 供控制面调用资源 `CoReload`，`InspectApp`/`InspectObject`、`CoObserve`（含 `ObjectEventKind::Reloaded`）、`PendingCleanup` 与 `LifecycleFailures` 提供状态与阻塞者证据。
-- **发布与调用**：服务使用通用逻辑地址，可以显式发布及撤销绑定角色的方法。`CallTarget::Local`、
+- **发布与调用**：服务使用通用逻辑地址，并在 `kRpcMethods` 中静态声明自身与绑定角色的方法（安装后只读）。`CallTarget::Local`、
   `CallTarget::Remote`、`CallTarget::Route` 选择调用目标；`ServiceCaller` 可显式交给组件，沿用相同的调用边界。
   服务可用 `ExecutionPolicy::SerialByKey` 按请求键串行执行，执行键不是服务地址。
 

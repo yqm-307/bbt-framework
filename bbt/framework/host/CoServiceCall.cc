@@ -9,7 +9,6 @@
 #include <utility>
 
 #include <bbt/coroutine/coroutine.hpp>
-#include <bbt/framework/OrderedSession.hpp>
 #include <bbt/framework/RequestContext.hpp>
 #include <bbt/framework/internal/AppRuntimeState.hpp>
 #include <bbt/framework/internal/CallOptionsAdapter.hpp>
@@ -20,24 +19,6 @@ namespace bbt::framework {
 namespace {
 
 std::atomic<std::uint64_t> call_sequence{0};
-
-result<void> BindOrderedCall(OrderedSession& session, const OrderedStamp& stamp,
-                             const bbt::infra::rpc::Request& env) {
-    OrderedTicket::BoundContent content;
-    content.service = env.Service();
-    content.method = env.Method();
-    content.actor_key = session.grant().actor_key;
-    for (const auto& [k, v] : env.Metadata()) {
-        if (k.compare(0, 6, "route.") == 0) {
-            content.custom += k;
-            content.custom += '=';
-            content.custom += v;
-            content.custom += '\n';
-        }
-    }
-    content.request_bytes.assign(env.Payload().begin(), env.Payload().end());
-    return session.BindForSend(stamp, content);
-}
 
 }
 
@@ -88,7 +69,7 @@ bbt_co_async result<std::vector<std::uint8_t>> ServiceCaller::_CallSend(
     env.SetRequestSchema(std::string(request_schema))
         .SetResponseSchema(std::string(response_schema))
         .SetPayload(std::move(payload))
-        .SetRequestId(options.ordered ? options.ordered->request_id() : "req-" + m_source.Id() + "-" + std::to_string(call_sequence.fetch_add(1, std::memory_order_relaxed) + 1))
+        .SetRequestId("req-" + m_source.Id() + "-" + std::to_string(call_sequence.fetch_add(1, std::memory_order_relaxed) + 1))
         .SetTraffic(bbt::infra::rpc::TrafficClass::Service)
         .SetReply(bbt::infra::rpc::ReplyMode::Required);
     bbt::infra::rpc::Metadata metadata;
@@ -100,33 +81,7 @@ bbt_co_async result<std::vector<std::uint8_t>> ServiceCaller::_CallSend(
         metadata.emplace_back("route." + k, v);
     }
 
-    /**
-     * 有序请求的 fw.* 字段取自票据和签发会话，不信任业务传入的路由字段。
-     */
-    std::shared_ptr<OrderedSession> ordered_session;
-    if (options.ordered.has_value()) {
-        ordered_session = OrderedSession::LockFromStamp(*options.ordered);
-        if (!ordered_session)
-            return Err::err(MakeError(ErrorCode::InvalidArgument,
-                                      "call: ordered stamp has no live session"));
-        const auto& g = ordered_session->grant();
-        metadata.emplace_back("fw.producer_id", g.producer_id);
-        metadata.emplace_back("fw.producer_epoch", g.producer_epoch);
-        metadata.emplace_back("fw.receiver_epoch", g.receiver_epoch);
-        metadata.emplace_back(
-            "fw.sequence", std::to_string(options.ordered->sequence()));
-    }
-
     env.SetMetadata(std::move(metadata));
-
-    /**
-     * 票据在查路由和执行策略前绑定，重试仍校验同一份请求内容。
-     */
-    if (ordered_session) {
-        auto bound = BindOrderedCall(*ordered_session, *options.ordered, env);
-        if (!bound)
-            return Err::err(std::move(bound.error()));
-    }
 
     const bbt::infra::CallOptions send_options{deadline.value()};
     auto reply = bbt_co_await egress->Send(env, send_options, options.target);

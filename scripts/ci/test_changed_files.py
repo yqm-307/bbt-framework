@@ -136,8 +136,7 @@ class FocusedMapTests(unittest.TestCase):
         cases = {
             ("bbt/framework/actor/ActorMailbox.cc",):
                 "^framework\\.actor_mailbox$|^framework\\.coapp_lifecycle$|"
-                "^framework\\.ordered_egress$|^framework\\.ordered_ingress$|"
-                "^framework\\.ordered_ingress_rpc$|^framework\\.resource_lifecycle$|"
+                "^framework\\.resource_lifecycle$|"
                 "^framework\\.rpc_codec$|^framework\\.rpc_matrix$|"
                 "^framework\\.rpc_surface$",
             ("bbt/framework/ExecutionPolicy.cc",):
@@ -152,8 +151,6 @@ class FocusedMapTests(unittest.TestCase):
                 "^framework\\.domain_competition_single$|^framework\\.domain_drain_stop$|^framework\\.domain_drain_uninstall$|"
                 "^framework\\.egress_request_phase$|^framework\\.host_runtime$|^framework\\.inbound_http$|^framework\\.managed_tasks$|"
                 "^framework\\.observability_blockers$|^framework\\.observability_redaction$|^framework\\.observability_slow_observer$|"
-                "^framework\\.ordered_egress$|"
-                "^framework\\.ordered_ingress$|^framework\\.ordered_ingress_rpc$|"
                 "^framework\\.request_context$|^framework\\.resource_lifecycle$|"
                 "^framework\\.rpc_codec$|^framework\\.rpc_matrix$|"
                 "^framework\\.rpc_surface$|^framework\\.shutdown$",

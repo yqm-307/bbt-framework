@@ -421,8 +421,6 @@ public:
                                          RegistryEntry& subject,
                                          std::string_view slot);
     bbt_co_domain_only void RemoveSubjectBindingsLocked(const ObjectId& subject_id);
-    bool HasUnpausedBindingUsersLocked(const RegistryEntry& component,
-                                       bool allow_paused_users = false) const;
     bool HasActiveBindingUsersForStopLocked(const RegistryEntry& component,
                                             const ObjectId* cascade_owner_id = nullptr) const;
     bool HasLiveNonAppObjects() const;

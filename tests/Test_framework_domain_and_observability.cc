@@ -94,6 +94,8 @@ private:
 class Service final : public fw::CoService<Cache> {
 public:
     static constexpr std::string_view kServiceName = "stage6-service";
+    static constexpr auto kRpcMethods = fw::RpcMethods(
+        fw::RoleMethod<&Cache::Read>("cache", "read"));
     explicit Service(fw::detail::ConstructKey key) : CoService(key) {}
     auto LookupCache() const { return GetComponent<Cache>("cache"); }
     auto Caller() const { return CreateServiceCaller(); }
@@ -149,7 +151,6 @@ struct Fixture {
         next = Value(app->FindComponent("next"));
         CHECK(app->CoBindRole(service, "cache", old));
         CHECK(bbt_co_await app->CoStart());
-        CHECK(app->PublishComponentMethod<&Cache::Read>(service, "cache", "read"));
     }
 
     bbt_co_async fw::result<fw::CoRpcResp> Call(bool hold = false) const {
@@ -185,27 +186,6 @@ bbt_co_async void VerifyDomain() {
     CHECK(bbt_co_await f.app->CoInstallComponent<Cache>("standby", Cache::Options{33, {}}));
     const auto standby = Value(f.app->FindComponent("standby"));
     CHECK(Value(Instance<Service>(*f.app, f.service).LookupCache()) != nullptr);
-    fw::OrderedGrant grant;
-    grant.service = "svc";
-    grant.actor_key = "actor";
-    grant.producer_id = "producer";
-    grant.producer_epoch = "producer-epoch";
-    grant.receiver_epoch = "receiver-epoch";
-    grant.peer_principal = "peer";
-    {
-        std::thread native([&] { CheckError(fw::OrderedSession::Open(grant), Code::InvalidContext); });
-        native.join();
-    }
-    const auto session = Value(fw::OrderedSession::Open(grant));
-    const auto first = Value(session->prepare());
-    CHECK(first.sequence() == 1);
-    fw::OrderedTicket::BoundContent content;
-    content.service = grant.service;
-    content.actor_key = grant.actor_key;
-    content.method = "read";
-    content.request_bytes = "different from rejected content";
-    auto rejected = content;
-    rejected.request_bytes = "rejected";
 
     const auto before = f.app->InspectApp();
     const auto object = Value(f.app->InspectObject(f.service.Id()));
@@ -223,10 +203,6 @@ bbt_co_async void VerifyDomain() {
         CheckError(f.app->GetComponent<Cache>(f.old), Code::InvalidContext);
         CheckError(svc_ptr->LookupCache(), Code::InvalidContext);
         CheckError(cache_ptr->LookupExtra(), Code::InvalidContext);
-        CheckError(session->prepare(), Code::InvalidContext);
-        CheckError(session->BindForSend(first, rejected), Code::InvalidContext);
-        CheckError(f.app->PublishComponentMethod<&Cache::Read>(f.service, "cache", "illegal"), Code::InvalidContext);
-        CheckError(f.app->UnpublishMethod(f.service, "read"), Code::InvalidContext);
         CheckError(f.app->CoBindRole(f.service, "extra", f.next), Code::InvalidContext);
         CheckError(f.app->CoUnbindRole(f.service, "cache"), Code::InvalidContext);
         CheckError(f.app->CoStartObject(standby), Code::InvalidContext);
@@ -250,11 +226,6 @@ bbt_co_async void VerifyDomain() {
         f.app->RequestShutdown();
     });
     bbt_co_await Wait(native_done);
-    CHECK(!session->IsTicketSent(first));
-    const auto second = Value(session->prepare());
-    CHECK(second.sequence() == 2);
-    CHECK(!session->BindForSend(second, content));
-    CHECK(session->BindForSend(first, content) && session->BindForSend(second, content));
     CHECK(ReadValue(bbt_co_await f.Call()) == 11);
     CHECK(bbt_co_await f.app->CoStartObject(standby, Deadline()));
     CHECK(Value(f.app->InspectObject(standby.Id())).state == fw::ObjectState::Running);
@@ -434,7 +405,6 @@ bbt_co_async void VerifyBlockers() {
         CHECK(event.error && event.error->code == Code::TimedOut && event.error->message.empty());
         ++incomplete_events;
     }));
-    CheckError(bbt_co_await f.app->CoPauseObject(f.old, Deadline()), Code::Overloaded);
     CheckError(bbt_co_await f.app->CoStopObject(f.old, Deadline()), Code::Overloaded);
     CheckError(bbt_co_await f.app->CoStopObject(f.service, Deadline(35ms)), Code::TimedOut);
     CHECK(incomplete_events == 1);
@@ -574,8 +544,8 @@ bbt_co_async void VerifySlowObserver() {
     }));
     const auto dropped = f.app->GetRegistryStats().observer_events_dropped_total;
     for (int i = 0; i < 8; ++i) {
-        CHECK(bbt_co_await f.app->CoPauseObject(f.service, Deadline()));
-        CHECK(bbt_co_await f.app->CoResumeObject(f.service, Deadline()));
+        CHECK(bbt_co_await f.app->CoStopObject(f.service, Deadline()));
+        CHECK(bbt_co_await f.app->CoStartObject(f.service, Deadline()));
         CHECK(ReadValue(bbt_co_await f.Call()) == 11);
     }
     CHECK(f.app->GetRegistryStats().observer_callbacks_inflight == 1 &&
@@ -584,10 +554,10 @@ bbt_co_async void VerifySlowObserver() {
     observer.release.Notify();
     CHECK(bbt_co_await slow.CoRevoke(Clock::now() + 2s));
     CHECK(f.app->GetRegistryStats().observer_callbacks_inflight == 0);
-    CHECK(bbt_co_await f.app->CoPauseObject(f.service, Deadline()));
+    CHECK(bbt_co_await f.app->CoStopObject(f.service, Deadline()));
     bbt_co_await Wait(other_delivered);
     CHECK(delivered.load(std::memory_order_acquire) > 0);
-    CHECK(bbt_co_await f.app->CoResumeObject(f.service, Deadline()));
+    CHECK(bbt_co_await f.app->CoStartObject(f.service, Deadline()));
     CHECK(bbt_co_await other.CoRevoke(Clock::now() + 2s));
 
     /* 验证已接纳但未执行即被调度器销毁的观察者任务能幂等释放租约并析构业务闭包。 */
@@ -604,7 +574,7 @@ bbt_co_async void VerifySlowObserver() {
         f.app->Handle(), f.service, [marker = std::move(closure_marker)](const fw::ObjectStateEvent&) {
             (void)*marker;
         }));
-    CHECK(bbt_co_await f.app->CoPauseObject(f.service, Deadline()));
+    CHECK(bbt_co_await f.app->CoStopObject(f.service, Deadline()));
     CHECK(held_delivery.has_value());
     CHECK(f.app->GetRegistryStats().observer_callbacks_inflight == 1);
     CHECK(!closure_weak.expired());
@@ -614,7 +584,7 @@ bbt_co_async void VerifySlowObserver() {
     CHECK(closure_weak.expired());
     CHECK(bbt_co_await drop_obs.CoRevoke(Clock::now() + 2s));
     reg->SetObserverSubmitterForTest({});
-    CHECK(bbt_co_await f.app->CoResumeObject(f.service, Deadline()));
+    CHECK(bbt_co_await f.app->CoStartObject(f.service, Deadline()));
 
     /**
      * 验证派发期业务闭包复制抛异常时先清闭包再归还租约，不泄漏在途计数且可立即排空。
@@ -639,21 +609,21 @@ bbt_co_async void VerifySlowObserver() {
         fw::ObjectObserver(ThrowOnDispatchCopy(copy_fail_arm, std::move(copy_fail_marker)))));
     copy_fail_arm->store(true, std::memory_order_release);
     const auto dropped_before_copy_fail = f.app->GetRegistryStats().observer_events_dropped_total;
-    CHECK(bbt_co_await f.app->CoPauseObject(f.service, Deadline()));
+    CHECK(bbt_co_await f.app->CoStopObject(f.service, Deadline()));
     CHECK(f.app->GetRegistryStats().observer_callbacks_inflight == 0);
     CHECK(f.app->GetRegistryStats().observer_events_dropped_total > dropped_before_copy_fail);
     CHECK(bbt_co_await copy_fail_obs.CoRevoke(Clock::now() + 2s));
     CHECK(copy_fail_weak.expired());
-    CHECK(bbt_co_await f.app->CoResumeObject(f.service, Deadline()));
+    CHECK(bbt_co_await f.app->CoStartObject(f.service, Deadline()));
 
-    /* 验证自身状态转换（CoPauseObject）也不被目标上的慢观察者无限阻塞。 */
+    /* 验证自身状态转换（CoStopObject）也不被目标上的慢观察者无限阻塞。 */
     Gate pause_observer;
     auto slow_pause = Value(f.app->CoObserve(f.app->Handle(), f.service, [&](const fw::ObjectStateEvent&) {
         pause_observer.entered.Notify();
         bbt_co_await Wait(pause_observer.release);
     }));
     const auto pause_started = Clock::now();
-    CHECK(bbt_co_await f.app->CoPauseObject(f.service, Deadline(250ms)));
+    CHECK(bbt_co_await f.app->CoStopObject(f.service, Deadline(250ms)));
     CHECK(Clock::now() - pause_started < 200ms);
     bbt_co_await Wait(pause_observer.entered);
     pause_observer.release.Notify();

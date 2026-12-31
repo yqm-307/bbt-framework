@@ -89,8 +89,6 @@ set(BBT_FRAMEWORK_PUBLIC_HEADERS
     HostRuntime.hpp
     Route.hpp
     CallOptions.hpp
-    OrderedTypes.hpp
-    OrderedSession.hpp
     RequestContext.hpp
     ExecutionPolicy.hpp
     RpcMethods.hpp
@@ -142,11 +140,9 @@ set(BBT_FRAMEWORK_INTERNAL_HEADERS
     internal/InboundDispatcher.hpp
     internal/InfraHttpHost.hpp
     internal/ActorMailbox.hpp
-    internal/OrderedIngress.hpp
     internal/Registry.hpp
     internal/ResourceReloadGate.hpp
     internal/CoAppSeam.hpp
-    internal/ErrorDomainRule.hpp
     internal/ObjectBase.hpp
     internal/ServiceBase.hpp)
 set(_selfcheck_dir "${CMAKE_CURRENT_BINARY_DIR}/header_selfcheck")

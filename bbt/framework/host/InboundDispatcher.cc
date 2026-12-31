@@ -4,7 +4,6 @@
 #include <boost/scope/scope_exit.hpp>
 #include <cstdint>
 #include <shared_mutex>
-#include <limits>
 #include <new>
 #include <optional>
 #include <string_view>
@@ -15,10 +14,8 @@
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 
-#include <bbt/framework/internal/OrderedIngress.hpp>
 #include <bbt/framework/internal/CallOptionsAdapter.hpp>
 
-#include <bbt/framework/internal/ErrorDomainRule.hpp>
 #include <bbt/framework/internal/Registry.hpp>
 #include <bbt/framework/internal/RequestScope.hpp>
 #include <bbt/framework/Route.hpp>
@@ -55,57 +52,6 @@ constexpr std::string_view kFwTraceId = "fw.trace_id";
  * 紧预算 handler 看到的是已过期 ctx，同样如实走 TimedOut 路径。
  */
 constexpr std::chrono::milliseconds kReplyDeliveryReserve{20};
-
-bool IsOrderedFwKey(std::string_view k) {
-    return k == "fw.producer_id" || k == "fw.producer_epoch" ||
-           k == "fw.sequence" || k == "fw.receiver_epoch";
-}
-
-bool IsUnsignedDecimal(std::string_view s) {
-    if (s.empty())
-        return false;
-    for (char c : s)
-        if (c < '0' || c > '9')
-            return false;
-    return true;
-}
-
-bool ParseUnsignedDecimal(std::string_view s, std::uint64_t& out) {
-    if (!IsUnsignedDecimal(s))
-        return false;
-    std::uint64_t value = 0;
-    for (char c : s) {
-        const auto digit = static_cast<std::uint64_t>(c - '0');
-        if (value > (std::numeric_limits<std::uint64_t>::max() - digit) / 10)
-            return false;
-        value = value * 10 + digit;
-    }
-    out = value;
-    return true;
-}
-
-/**
- * 长度前缀避免分隔符碰撞；这是协议内一致性标识，不宣称密码学哈希。
- */
-std::string OrderedRequestDigest(std::string_view method,
-                                 std::string_view actor_key,
-                                 const std::vector<std::uint8_t>& payload) {
-    std::string digest;
-    digest.reserve(method.size() + actor_key.size() + payload.size() + 32);
-    const auto append = [&digest](const void* data, std::size_t size) {
-        digest += std::to_string(size);
-        digest.push_back(':');
-        digest.append(static_cast<const char*>(data), size);
-        digest.push_back('|');
-    };
-    append(method.data(), method.size());
-    append(actor_key.data(), actor_key.size());
-    if (!payload.empty())
-        append(payload.data(), payload.size());
-    else
-        append("", 0);
-    return digest;
-}
 
 Error ErrInvalid(std::string what) {
     return MakeError(ErrorCode::InvalidArgument, std::move(what));
@@ -224,7 +170,6 @@ void InboundDispatcher::RequestCounters::ReadInto(StatsType& stats) const noexce
     stats.rejected_overloaded_total = rejected_overloaded_total.load(std::memory_order_relaxed);
     stats.rejected_closed_total = rejected_closed_total.load(std::memory_order_relaxed);
     stats.rejected_invalid_total = rejected_invalid_total.load(std::memory_order_relaxed);
-    stats.ordered_replayed_total = ordered_replayed_total.load(std::memory_order_relaxed);
 }
 
 void InboundDispatcher::RequestCounters::StartExecution() noexcept {
@@ -326,13 +271,6 @@ bool InboundDispatcher::AddService(const std::string& service, ServiceBinding bi
     return m_services.emplace(service, std::move(entry)).second;
 }
 
-void InboundDispatcher::UpdateServiceMethods(const std::string& service_addr, std::shared_ptr<const RpcMethodTable> table) {
-    std::unique_lock lock(m_services_mtx);
-    const auto entry = m_services.find(service_addr);
-    if (entry != m_services.end())
-        entry->second->methods = std::move(table);
-}
-
 void InboundDispatcher::RemoveService(const std::string& service) {
     std::shared_ptr<PerService> removed;
     {
@@ -395,11 +333,6 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
      */
     RouteFields custom;
     std::optional<std::string> trace_id;
-    std::string ordered_producer_id;
-    std::string ordered_producer_epoch;
-    std::string ordered_receiver_epoch;
-    std::uint64_t ordered_sequence = 0;
-    bool has_sequence_field = false;
     std::unordered_set<std::string> metadata_keys;
     if (request.Metadata().size() > 32)
         return reject_envelope("too many metadata entries");
@@ -416,25 +349,6 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
             custom.values.emplace_back(name, v);
         } else if (k == kFwTraceId) {
             trace_id = v;
-        } else if (IsOrderedFwKey(k)) {
-            /**
-             * 受限系统字段：格式校验（有序流语义由 OrderedIngress 消费）。
-             */
-            if (v.empty())
-                return reject_envelope("malformed " + k);
-            if (k == "fw.sequence") {
-                if (!IsUnsignedDecimal(v))
-                    return reject_envelope("fw.sequence must be unsigned decimal");
-                if (!ParseUnsignedDecimal(v, ordered_sequence))
-                    return reject_envelope("fw.sequence exceeds uint64 range");
-                has_sequence_field = true;
-            } else if (k == "fw.producer_id") {
-                ordered_producer_id = v;
-            } else if (k == "fw.producer_epoch") {
-                ordered_producer_epoch = v;
-            } else if (k == "fw.receiver_epoch") {
-                ordered_receiver_epoch = v;
-            }
         } else if (k.compare(0, 6, "trace.") != 0) {
             return reject_envelope("metadata key outside framework namespaces: " + k);
         }
@@ -451,7 +365,6 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
      * 经该记录使用安装描述与邮箱表。
      */
     std::shared_ptr<PerService> svc;
-    std::shared_ptr<const RpcMethodTable> methods;
     {
         std::shared_lock<std::shared_mutex> lk(m_services_mtx);
         auto svc_it = m_services.find(request.Service());
@@ -461,12 +374,12 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                                                    "inbound dispatch: unregistered service '" + request.Service() + "'"));
         }
         svc = svc_it->second;
-        methods = svc->methods;
     }
     const auto count = [&](std::atomic_uint64_t RequestCounters::* counter) noexcept {
         _CountRequest(*m_totals, svc.get(), counter);
     };
     const auto& description = *svc->binding.description;
+    const auto& methods = description.table;
     const auto& target = svc->binding.target;
     if (target.accepting && !target.accepting()) {
         count(&RequestCounters::rejected_closed_total);
@@ -556,7 +469,7 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
         }
     });
     const auto finish_error = [&](Error error) {
-        if (auto valid = ValidateErrorAtBoundary(error); !valid)
+        if (auto valid = bbt::infra::ValidateErrorDetails(error); !valid)
             error = std::move(valid.error());
         auto response = result<Response>::err(std::move(error));
         terminal_error = response.error().code;
@@ -593,8 +506,7 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
     /**
      * 入站「已过期不进 handler」在共享入口统一拒绝，串行与
      * Concurrent 两条策略一致——不再进入等待/内联执行，也不扩大 actor
-     * 路径职责。此处尚未做有序流接纳（Admit），故过期的请求不产生
-     * ordered 终态副作用；0 预算已在 wire 解码期拒绝，本门承载「可解码
+     * 路径职责；0 预算已在 wire 解码期拒绝，本门承载「可解码
      * 但 handler 可见期限已过」。
      */
     if (ctx->deadline <= std::chrono::steady_clock::now())
@@ -635,65 +547,15 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
         }
         ctx->actor_key = key.value();
 
-        std::shared_ptr<OrderedIngress> ordered_ingress;
-        std::optional<OrderedIngress::Admission> ordered_admission;
-        if (description.options.OrderedIngress().enabled) {
-            ordered_ingress = description.ordered_ingress;
-            if (!ordered_ingress)
-                return finish_error(MakeError(
-                    ErrorCode::RuntimeUnavailable,
-                    "ordered ingress is not bound for service '" +
-                        request.Service() + "'"));
-
-            OrderedIngressRequest ordered_request;
-            ordered_request.method = request.Method();
-            ordered_request.actor_key = key.value();
-            ordered_request.peer_principal = incoming.peer_principal;
-            ordered_request.has_ordered_stamp = has_sequence_field;
-            ordered_request.producer_id = ordered_producer_id;
-            ordered_request.producer_epoch = ordered_producer_epoch;
-            ordered_request.receiver_epoch = ordered_receiver_epoch;
-            ordered_request.sequence = ordered_sequence;
-            ordered_request.request_id = request.RequestId();
-            ordered_request.request_digest = OrderedRequestDigest(
-                request.Method(), key.value(), request.Payload());
-
-            auto admitted = ordered_ingress->Admit(ordered_request);
-            if (!admitted)
-                return finish_error(std::move(admitted.error()));
-            if (admitted.value().kind == OrderedIngress::DecisionKind::Replay) {
-                count(&RequestCounters::ordered_replayed_total);
-                const auto& replay = admitted.value().replay;
-                if (!replay.is_ok)
-                    return finish_error(replay.error);
-                return finish_success({replay.payload.begin(), replay.payload.end()});
-            }
-            ordered_admission = std::move(admitted.value());
-        }
-
-        auto finish_ordered_error = [&](Error error)
-            -> result<Response> {
-            if (!ordered_admission)
-                return finish_error(std::move(error));
-            OrderedTerminalReply terminal;
-            terminal.is_ok = false;
-            terminal.error = error;
-            auto completed = ordered_ingress->Complete(
-                *ordered_admission, std::move(terminal));
-            if (!completed)
-                return finish_error(std::move(completed.error()));
-            return finish_error(std::move(error));
-        };
-
         CoServiceBase* instance = target.instance;
         if (!instance)
-            return finish_ordered_error(MakeError(
+            return finish_error(MakeError(
                 ErrorCode::RuntimeUnavailable,
                 "service instance not bound"));
         auto mailbox = _MailboxFor(*svc, request.Service(), key.value());
         if (!mailbox) {
             count_mailbox_rejection(mailbox.error().code);
-            return finish_ordered_error(std::move(mailbox.error()));
+            return finish_error(std::move(mailbox.error()));
         }
         auto mb = std::move(mailbox.value());
 
@@ -722,7 +584,7 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
         try {
             waiter = bbt::co::sync::CoWaiter::Create();
         } catch (...) {
-            return finish_ordered_error(MakeError(
+            return finish_error(MakeError(
                 ErrorCode::RuntimeUnavailable,
                 "co waiter unavailable"));
         }
@@ -833,23 +695,14 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
             slot->diag.MarkDispatchExit(RelationPhase::Queued);
 #endif
         if (st != WaitStatus::Completed)
-            return finish_ordered_error(MapDispatchWaitStatus(
+            return finish_error(MapDispatchWaitStatus(
                 st,
                 "serial handler did not finish within request budget",
                 "inbound request cancelled while queued/running",
                 "runtime unavailable while waiting for serial result"));
         if (!slot->r)
-            return finish_ordered_error(std::move(slot->r.error()));
+            return finish_error(std::move(slot->r.error()));
         reply_payload = std::move(slot->r.value());
-        if (ordered_admission) {
-            OrderedTerminalReply terminal;
-            terminal.is_ok = true;
-            terminal.payload.assign(reply_payload.begin(), reply_payload.end());
-            auto completed = ordered_ingress->Complete(
-                *ordered_admission, std::move(terminal));
-            if (!completed)
-                return finish_error(std::move(completed.error()));
-        }
     } else {
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
         begin_relation(RelationPhase::Active, {});

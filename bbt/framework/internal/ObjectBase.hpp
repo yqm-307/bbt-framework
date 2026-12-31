@@ -112,16 +112,6 @@ protected:
     bbt_co_async virtual result<void> OnStart() { return result<void>::ok(); }
 
     /**
-     * @brief 新接纳已关，协作确认对象到达暂停安全点。失败不进入 Paused。
-     */
-    bbt_co_async virtual result<void> OnPause() { return result<void>::ok(); }
-
-    /**
-     * @brief 恢复对象；返回成功后重开接纳。
-     */
-    bbt_co_async virtual result<void> OnResume() { return result<void>::ok(); }
-
-    /**
      * @brief 停止应用或卸载对象时，在受管协程中停止该对象。
      */
     bbt_co_async virtual result<void> OnStop(bbt::co::Deadline deadline) {

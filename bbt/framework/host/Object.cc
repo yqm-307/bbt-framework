@@ -25,21 +25,6 @@ result<void> ServiceOptions::Validate() const {
             return result<void>::err(MakeError(ErrorCode::InvalidArgument,
                                                "ServiceOptions: Concurrent must not create serial queues"));
     }
-    if (m_ordered_ingress.enabled) {
-        if (m_execution != ExecutionPolicy::SerialByKey)
-            return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                               "ServiceOptions: ordered_ingress only allowed with SerialByKey"));
-        if (m_ordered_ingress.max_ordered_streams == 0 ||
-            m_ordered_ingress.max_cached_results == 0 ||
-            m_ordered_ingress.max_cached_result_bytes == 0)
-            return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                               "ServiceOptions: ordered_ingress limits must be finite positive values"));
-    } else if (m_ordered_ingress.max_ordered_streams != 0 ||
-               m_ordered_ingress.max_cached_results != 0 ||
-               m_ordered_ingress.max_cached_result_bytes != 0) {
-        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                           "ServiceOptions: disabled ordered_ingress requires all three limits to be 0"));
-    }
     return result<void>::ok();
 }
 

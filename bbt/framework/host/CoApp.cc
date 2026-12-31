@@ -105,9 +105,8 @@ bool IsStopState(AppState state) {
     return state == AppState::Stopping || state == AppState::StopIncomplete || state == AppState::Stopped;
 }
 
-bool IsActiveOrPausingState(ObjectState state) noexcept {
-    return state == ObjectState::Starting || state == ObjectState::Running ||
-           state == ObjectState::Pausing || state == ObjectState::Paused;
+bool IsActiveState(ObjectState state) noexcept {
+    return state == ObjectState::Starting || state == ObjectState::Running;
 }
 
 /**
@@ -188,8 +187,6 @@ ObjectState AppStateToObjectState(AppState state) noexcept {
         return ObjectState::Starting;
     case AppState::Running:
         return ObjectState::Running;
-    case AppState::Paused:
-        return ObjectState::Paused;
     case AppState::Stopping:
         return ObjectState::Stopping;
     case AppState::StopIncomplete:
@@ -787,22 +784,8 @@ CoApp::_BorrowNetworkSource(bbt::co::Deadline deadline) {
 }
 
 bbt_co_async result<void> CoApp::CoStartObject(const ObjectHandle& handle, const LifecycleOptions& life) {
-    return bbt_co_await _TransitionOne(handle, life, ObjectTransition::Start);
-}
-
-bbt_co_async result<void> CoApp::CoPauseObject(const ObjectHandle& handle, const LifecycleOptions& life) {
-    return bbt_co_await _TransitionOne(handle, life, ObjectTransition::Pause);
-}
-
-bbt_co_async result<void> CoApp::CoResumeObject(const ObjectHandle& handle, const LifecycleOptions& life) {
-    return bbt_co_await _TransitionOne(handle, life, ObjectTransition::Resume);
-}
-
-bbt_co_async result<void> CoApp::_TransitionOne(const ObjectHandle& handle, const LifecycleOptions& life, ObjectTransition transition) {
     if (auto ctx = _CheckCoContext(); !ctx)
         return ctx;
-    if (transition == ObjectTransition::Pause && m_registry->IsInboundExecution())
-        return result<void>::err(MakeError(ErrorCode::InvalidContext, "Pause: inbound handler cannot wait for itself"));
     if (m_lifecycle_active.exchange(true, std::memory_order_acq_rel))
         return result<void>::err(MakeError(ErrorCode::Overloaded, "app lifecycle transition in progress"));
     LifecycleActiveGuard release{m_lifecycle_active};
@@ -815,8 +798,7 @@ bbt_co_async result<void> CoApp::_TransitionOne(const ObjectHandle& handle, cons
      * 允许再次调用 CoStartObject 重试网络相位，而不重复执行对象自身的 OnStart。
      */
     bool already_running_for_deferred_network = false;
-    if (transition == ObjectTransition::Start &&
-        m_net->host != nullptr && _NeedsNetwork() && !m_net->network_published) {
+    if (m_net->host != nullptr && _NeedsNetwork() && !m_net->network_published) {
         std::lock_guard lock(m_registry->Mutex());
         if (auto resolved = m_registry->ResolveHandleLocked(handle); resolved) {
             const auto* entry = resolved.value();
@@ -827,9 +809,8 @@ bbt_co_async result<void> CoApp::_TransitionOne(const ObjectHandle& handle, cons
     }
     result<void> r = result<void>::ok();
     if (!already_running_for_deferred_network)
-        r = bbt_co_await _TransitionObject(handle, deadline, transition);
-    if (r && transition == ObjectTransition::Start &&
-        m_net->host != nullptr && _NeedsNetwork() && !m_net->network_published) {
+        r = bbt_co_await _StartObject(handle, deadline);
+    if (r && m_net->host != nullptr && _NeedsNetwork() && !m_net->network_published) {
         if (auto valid = _ValidateNetworkConfig(); !valid)
             return valid;
         if (auto started = bbt_co_await _StartNetworkPhase(deadline); !started)
@@ -838,14 +819,10 @@ bbt_co_async result<void> CoApp::_TransitionOne(const ObjectHandle& handle, cons
     return r;
 }
 
-bbt_co_async result<void> CoApp::_TransitionObject(const ObjectHandle& handle, bbt::co::Deadline deadline,
-                                                   ObjectTransition transition, bool* dependency_rejected,
-                                                   bool allow_paused_users) {
+bbt_co_async result<void> CoApp::_StartObject(const ObjectHandle& handle, bbt::co::Deadline deadline,
+                                              bool* dependency_rejected) {
     const auto& id = handle.Id();
-    const bool start = transition == ObjectTransition::Start;
-    const bool pause = transition == ObjectTransition::Pause;
-    const char* phase = start ? "start" : pause ? "pause"
-                                                : "resume";
+    constexpr const char* phase = "start";
     bool acquired = false;
     ObjectError interrupted{ErrorCode::InternalError, phase, {}};
     auto release = boost::scope::make_scope_exit([&]() noexcept {
@@ -859,7 +836,7 @@ bbt_co_async result<void> CoApp::_TransitionObject(const ObjectHandle& handle, b
             /**
              * 发布或失败记账抛出时仍须唤醒任务；正常路径在状态提交时已取走闸门。
              */
-            if (start && entry.state == ObjectState::Starting) {
+            if (entry.state == ObjectState::Starting) {
                 entry.start_hook_id = 0;
                 aborted = std::move(entry.start_gate);
                 entry.state = ObjectState::Failed;
@@ -871,25 +848,17 @@ bbt_co_async result<void> CoApp::_TransitionObject(const ObjectHandle& handle, b
         if (aborted)
             aborted->ready.Notify();
     });
-    auto prepared = bbt_co_await _BeginObjectTransition(handle, transition, phase, deadline, acquired, dependency_rejected, allow_paused_users);
+    auto prepared = bbt_co_await _BeginObjectStart(handle, deadline, acquired, dependency_rejected);
     if (!prepared)
         return result<void>::err(std::move(prepared.error()));
     const auto kind = prepared.value();
 
-    auto outcome = bbt_co_await _RunHookCo(
-        id,
-        start ? &ObjectBase::OnStart : pause ? &ObjectBase::OnPause
-                                             : &ObjectBase::OnResume,
-        phase, deadline);
-    return bbt_co_await _FinishObjectTransition(handle, transition, phase, deadline, kind, std::move(outcome));
+    auto outcome = bbt_co_await _RunHookCo(id, &ObjectBase::OnStart, phase, deadline);
+    return bbt_co_await _FinishObjectStart(handle, deadline, kind, std::move(outcome));
 }
 
-bbt_co_async result<ObjectKind> CoApp::_BeginObjectTransition(const ObjectHandle& handle, ObjectTransition transition,
-                                                              const char* phase, bbt::co::Deadline deadline,
-                                                              bool& acquired, bool* dependency_rejected,
-                                                              bool allow_paused_users) {
-    const bool start = transition == ObjectTransition::Start;
-    const bool pause = transition == ObjectTransition::Pause;
+bbt_co_async result<ObjectKind> CoApp::_BeginObjectStart(const ObjectHandle& handle, bbt::co::Deadline deadline,
+                                                         bool& acquired, bool* dependency_rejected) {
     std::unique_lock lk(m_registry->Mutex());
     auto resolved = m_registry->ResolveHandleLocked(handle);
     if (!resolved)
@@ -898,48 +867,39 @@ bbt_co_async result<ObjectKind> CoApp::_BeginObjectTransition(const ObjectHandle
     const auto kind = entry->kind;
     if (kind != ObjectKind::Service && kind != ObjectKind::Component)
         return result<ObjectKind>::err(MakeError(ErrorCode::InvalidArgument, "expected a service or component instance"));
-    const auto expected = start ? ObjectState::Installed : pause ? ObjectState::Running
-                                                                 : ObjectState::Paused;
-    const bool retry = start && entry->state == ObjectState::Failed && entry->last_error && entry->last_error->phase == "start";
-    const bool restart = start && kind == ObjectKind::Service && entry->state == ObjectState::Stopped;
-    if (!restart && (entry->gate_closed || (entry->state != expected && !retry)))
-        return result<ObjectKind>::err(MakeError(ErrorCode::Closed, std::string(phase) + ": invalid instance state: " + handle.Id()));
+    const bool retry = entry->state == ObjectState::Failed && entry->last_error && entry->last_error->phase == "start";
+    const bool restart = kind == ObjectKind::Service && entry->state == ObjectState::Stopped;
+    if (!restart && (entry->gate_closed || (entry->state != ObjectState::Installed && !retry)))
+        return result<ObjectKind>::err(MakeError(ErrorCode::Closed, "start: invalid instance state: " + handle.Id()));
     if (retry && (m_registry->HookInFlightLocked(*entry) || entry->managed_tasks_in_flight != 0))
         return result<ObjectKind>::err(MakeError(ErrorCode::Overloaded, "start: previous hook or tasks have not exited"));
     if (!m_registry->BeginOpLocked(*entry))
         return result<ObjectKind>::err(MakeError(ErrorCode::Overloaded, "instance operation in progress: " + handle.Id()));
     acquired = true;
-    if (!pause) {
-        if (auto valid = m_registry->ValidateActivationLocked(*entry); !valid) {
-            if (dependency_rejected)
-                *dependency_rejected = true;
-            return result<ObjectKind>::err(std::move(valid.error()));
-        }
-    } else if (kind == ObjectKind::Component && m_registry->HasUnpausedBindingUsersLocked(*entry, allow_paused_users)) {
-        return result<ObjectKind>::err(MakeError(ErrorCode::Overloaded, "PauseObject: active binding users remain"));
+    if (auto valid = m_registry->ValidateActivationLocked(*entry); !valid) {
+        if (dependency_rejected)
+            *dependency_rejected = true;
+        return result<ObjectKind>::err(std::move(valid.error()));
     }
-    if (start || pause) {
-        if (start && kind == ObjectKind::Service) {
-            if (restart) {
-                entry->gate_closed = false;
-                entry->stop_hook_done = false;
-                entry->stop_signal.reset();
-            }
-            ++entry->dispatch_epoch;
-            static_cast<CoServiceBase*>(entry->object.get())->_BindNetwork(m_net->runtime);
+    if (kind == ObjectKind::Service) {
+        if (restart) {
+            entry->gate_closed = false;
+            entry->stop_hook_done = false;
+            entry->stop_signal.reset();
         }
-        auto events = m_registry->SetStateLocked(*entry, start ? ObjectState::Starting : ObjectState::Pausing);
-        lk.unlock();
-        bbt_co_await m_registry->CoDispatchEvents(std::move(events), deadline);
+        ++entry->dispatch_epoch;
+        static_cast<CoServiceBase*>(entry->object.get())->_BindNetwork(m_net->runtime);
     }
+    auto events = m_registry->SetStateLocked(*entry, ObjectState::Starting);
+    lk.unlock();
+    bbt_co_await m_registry->CoDispatchEvents(std::move(events), deadline);
     return result<ObjectKind>::ok(kind);
 }
 
-bbt_co_async result<void> CoApp::_FinishObjectTransition(const ObjectHandle& handle, ObjectTransition transition,
-                                                         const char* phase, bbt::co::Deadline deadline,
-                                                         ObjectKind kind, result<void> outcome) {
+bbt_co_async result<void> CoApp::_FinishObjectStart(const ObjectHandle& handle, bbt::co::Deadline deadline,
+                                                    ObjectKind kind, result<void> outcome) {
     const auto& id = handle.Id();
-    if (transition == ObjectTransition::Start && kind == ObjectKind::Service) {
+    if (kind == ObjectKind::Service) {
         if (outcome) {
             std::lock_guard lock(m_registry->Mutex());
             if (auto dispatcher = m_net->runtime->GetDispatcher())
@@ -952,59 +912,43 @@ bbt_co_async result<void> CoApp::_FinishObjectTransition(const ObjectHandle& han
         }
     }
     if (!outcome) {
-        _RecordLifecycleFailure(id, handle.Generation(), phase, phase, outcome.error());
+        _RecordLifecycleFailure(id, handle.Generation(), "start", "start", outcome.error());
         bbt_co_await m_registry->CoSetStateAndDispatch(
-            id, ObjectState::Failed, ObjectError{outcome.error().code, phase, {}});
-        if (transition == ObjectTransition::Start)
-            (void)bbt_co_await m_registry->DrainManagedTasks(id, deadline);
+            id, ObjectState::Failed, ObjectError{outcome.error().code, "start", {}});
+        (void)bbt_co_await m_registry->DrainManagedTasks(id, deadline);
         return outcome;
     }
-    bbt_co_await m_registry->CoSetStateAndDispatch(
-        id, transition == ObjectTransition::Pause ? ObjectState::Paused : ObjectState::Running,
-        std::nullopt, deadline);
+    bbt_co_await m_registry->CoSetStateAndDispatch(id, ObjectState::Running, std::nullopt, deadline);
     return result<void>::ok();
 }
 
-std::vector<ObjectHandle> CoApp::_SnapshotTransitionBatch(ObjectTransition transition) {
-    const bool pause = transition == ObjectTransition::Pause;
-    const auto expected = pause ? ObjectState::Running : transition == ObjectTransition::Resume ? ObjectState::Paused
-                                                                                                : ObjectState::Installed;
+std::vector<ObjectHandle> CoApp::_SnapshotStartBatch() {
     std::vector<ObjectHandle> objects;
     std::lock_guard lock(m_registry->Mutex());
     const auto components = m_registry->ComponentStartOrderLocked(m_registry->ComponentDependenciesLocked());
-    const auto services = m_registry->ListIdsLocked(ObjectKind::Service, expected);
+    const auto services = m_registry->ListIdsLocked(ObjectKind::Service, ObjectState::Installed);
     const auto append = [&](const ObjectId& id) {
         const auto* e = m_registry->FindEntryLocked(id);
-        if (e->state == expected)
+        if (e->state == ObjectState::Installed)
             objects.push_back(m_registry->MakeHandleLocked(*e));
     };
-    if (pause) {
-        for (const auto& id : services)
-            append(id);
-        for (auto it = components.rbegin(); it != components.rend(); ++it)
-            append(*it);
-    } else {
-        for (const auto& id : components)
-            append(id);
-        for (const auto& id : services)
-            append(id);
-    }
+    for (const auto& id : components)
+        append(id);
+    for (const auto& id : services)
+        append(id);
     return objects;
 }
 
-bbt_co_async result<void> CoApp::_TransitionBatch(bbt::co::Deadline deadline, ObjectTransition transition,
-                                                  StartProgress* startup) {
-    for (const auto& object : _SnapshotTransitionBatch(transition)) {
+bbt_co_async result<void> CoApp::_StartBatch(bbt::co::Deadline deadline, StartProgress& startup) {
+    for (const auto& object : _SnapshotStartBatch()) {
         bool dependency_rejected = false;
-        auto r = bbt_co_await _TransitionObject(object, deadline, transition, &dependency_rejected,
-                                                transition == ObjectTransition::Pause);
+        auto r = bbt_co_await _StartObject(object, deadline, &dependency_rejected);
         if (r) {
-            if (startup)
-                startup->started.push_back(object.Id());
-        } else if (!startup || !dependency_rejected) {
+            startup.started.push_back(object.Id());
+        } else if (!dependency_rejected) {
             return r;
-        } else if (!startup->dependency_error) {
-            startup->dependency_error = std::move(r.error());
+        } else if (!startup.dependency_error) {
+            startup.dependency_error = std::move(r.error());
         }
     }
     return result<void>::ok();
@@ -1054,7 +998,7 @@ bbt_co_async result<void> CoApp::CoStart(const LifecycleOptions& life) {
     }
 
     _SetAppState(AppState::Starting);
-    auto activation = bbt_co_await _TransitionBatch(deadline, ObjectTransition::Start, &startup);
+    auto activation = bbt_co_await _StartBatch(deadline, startup);
     if (auto r = _PublishDispatch(); !r) {
         bbt_co_await _RollbackStart(startup.started, deadline);
         return r;
@@ -1081,48 +1025,6 @@ bbt_co_async result<void> CoApp::CoStart(const LifecycleOptions& life) {
     if (startup.dependency_error)
         return result<void>::err(std::move(*startup.dependency_error));
     return result<void>::ok();
-}
-
-bbt_co_async result<void> CoApp::CoPause(const LifecycleOptions& life) {
-    if (auto ctx = _CheckCoContext(); !ctx)
-        return result<void>::err(std::move(ctx.error()));
-    return bbt_co_await _PauseImpl(life);
-}
-
-bbt_co_async result<void> CoApp::_PauseImpl(const LifecycleOptions& life) {
-    if (m_registry->IsInboundExecution())
-        return result<void>::err(MakeError(ErrorCode::InvalidContext, "Pause: inbound handler cannot wait for itself"));
-    if (m_lifecycle_active.exchange(true, std::memory_order_acq_rel))
-        return result<void>::err(MakeError(ErrorCode::Overloaded,
-                                           "Pause: lifecycle transition in progress"));
-    LifecycleActiveGuard release{m_lifecycle_active};
-    if (m_state.load() != AppState::Running)
-        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                           "Pause: app not Running"));
-    auto outcome = bbt_co_await _TransitionBatch(m_registry->ResolveDeadline(life), ObjectTransition::Pause);
-    if (outcome)
-        _SetAppState(AppState::Paused);
-    return outcome;
-}
-
-bbt_co_async result<void> CoApp::CoResume(const LifecycleOptions& life) {
-    if (auto ctx = _CheckCoContext(); !ctx)
-        return result<void>::err(std::move(ctx.error()));
-    return bbt_co_await _ResumeImpl(life);
-}
-
-bbt_co_async result<void> CoApp::_ResumeImpl(const LifecycleOptions& life) {
-    if (m_lifecycle_active.exchange(true, std::memory_order_acq_rel))
-        return result<void>::err(MakeError(ErrorCode::Overloaded,
-                                           "Resume: lifecycle transition in progress"));
-    LifecycleActiveGuard release{m_lifecycle_active};
-    if (m_state.load() != AppState::Paused)
-        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                           "Resume: app not Paused"));
-    auto outcome = bbt_co_await _TransitionBatch(m_registry->ResolveDeadline(life), ObjectTransition::Resume);
-    if (outcome)
-        _SetAppState(AppState::Running);
-    return outcome;
 }
 
 bbt_co_async result<void> CoApp::CoStop(const LifecycleOptions& life) {
@@ -1589,7 +1491,7 @@ bbt_co_async result<void> CoApp::_FinishObject(const ObjectId& id, bbt::co::Dead
         return drained;
     }
     std::shared_ptr<void> obj;
-    std::shared_ptr<InboundDispatcher::ServiceDescription> desc;
+    std::shared_ptr<const InboundDispatcher::ServiceDescription> desc;
     detail::ObserverEvents events;
     {
         std::unique_lock<std::mutex> lk(m_registry->Mutex());
@@ -1605,7 +1507,6 @@ bbt_co_async result<void> CoApp::_FinishObject(const ObjectId& id, bbt::co::Dead
             desc = std::move(it->second);
             m_net->service_descriptions.erase(it);
         }
-        m_net->pending_ordered_grants.erase(id);
     }
     bbt_co_await m_registry->CoDispatchEvents(std::move(events), deadline);
     return result<void>::ok();
@@ -2142,8 +2043,8 @@ bbt_co_async result<ObjectHandle> CoApp::_InstallServiceImpl(
         return Installed::err(MakeError(ErrorCode::InternalError, "InstallService: construction failed (non-std)"));
     }
     options.SetConfig({});
-    auto description = std::make_shared<InboundDispatcher::ServiceDescription>(
-        InboundDispatcher::ServiceDescription{std::move(options), std::move(table), nullptr});
+    auto description = std::make_shared<const InboundDispatcher::ServiceDescription>(
+        InboundDispatcher::ServiceDescription{std::move(options), std::move(table)});
     const auto& service_options = description->options;
 
     ObjectId id;
@@ -2413,9 +2314,9 @@ result<detail::RegistryEntry*> CoApp::_ValidateMutableSubjectLocked(const Object
         (subj->gate_closed && subj->state != ObjectState::Stopped))
         return result<detail::RegistryEntry*>::err(MakeError(ErrorCode::Closed,
                                                              std::string(op) + ": subject is closing"));
-    if (IsActiveOrPausingState(subj->state))
+    if (IsActiveState(subj->state))
         return result<detail::RegistryEntry*>::err(MakeError(ErrorCode::InvalidArgument,
-                                                             std::string(op) + ": topology is frozen while subject is active or paused"));
+                                                             std::string(op) + ": topology is frozen while subject is active"));
     if (subj->hooks_in_flight > 0 || subj->managed_tasks_in_flight > 0)
         return result<detail::RegistryEntry*>::err(MakeError(ErrorCode::Overloaded,
                                                              std::string(op) + ": subject has in-flight hooks or tasks"));
@@ -2531,28 +2432,6 @@ bbt_co_async bool CoApp::_CloseNetwork(bbt::co::Deadline deadline, Error reason)
     return false;
 }
 
-result<detail::RegistryEntry*> CoApp::_ResolvePublicationServiceLocked(
-    const ObjectHandle& service) const {
-    auto resolved = m_registry->ResolveHandleLocked(service);
-    if (!resolved)
-        return result<detail::RegistryEntry*>::err(std::move(resolved.error()));
-    auto* entry = resolved.value();
-    if (entry->kind != ObjectKind::Service || !entry->object)
-        return result<detail::RegistryEntry*>::err(MakeError(
-            ErrorCode::InvalidArgument, "publish: handle must reference a Service"));
-    if (entry->gate_closed ||
-        entry->state == ObjectState::InstallFailed ||
-        entry->state == ObjectState::Stopping ||
-        entry->state == ObjectState::Stopped ||
-        entry->state == ObjectState::StopIncomplete ||
-        entry->state == ObjectState::Uninstalling ||
-        entry->state == ObjectState::UninstallIncomplete ||
-        entry->state == ObjectState::Destroyed)
-        return result<detail::RegistryEntry*>::err(MakeError(
-            ErrorCode::Closed, "publish: service is closed or stopping"));
-    return result<detail::RegistryEntry*>::ok(entry);
-}
-
 result<void> CoApp::_ValidateRoleTypeLocked(
     const CoServiceBase& service, const TypeInfo* type_info,
     std::string_view role, const std::type_info& type) const {
@@ -2592,92 +2471,6 @@ result<void> CoApp::_ValidateRoleTypeLocked(
                         std::string(role) + "'"));
         }
     }
-    return result<void>::ok();
-}
-
-void CoApp::_ReplaceServiceMethodsLocked(
-    const detail::RegistryEntry& service,
-    std::shared_ptr<const RpcMethodTable> table) {
-    m_net->service_descriptions.at(service.id)->table = table;
-    if (auto dispatcher = m_net->runtime->GetDispatcher())
-        dispatcher->UpdateServiceMethods(service.service_address, std::move(table));
-}
-
-bbt_co_domain_only result<void> CoApp::_PublishComponentMethod(const ObjectHandle& service, RpcMethod method) {
-    if (method.name.empty())
-        return result<void>::err(MakeError(
-            ErrorCode::InvalidArgument, "PublishComponentMethod: method name must not be empty"));
-    if (method.role.empty() || !method.component_type)
-        return result<void>::err(MakeError(
-            ErrorCode::InvalidArgument, "PublishComponentMethod: role and component type are required"));
-
-    std::lock_guard<std::mutex> lk(m_registry->Mutex());
-    auto resolved = _ResolvePublicationServiceLocked(service);
-    if (!resolved)
-        return result<void>::err(std::move(resolved.error()));
-    auto* entry = resolved.value();
-    const auto& descriptions = m_net->service_descriptions;
-    auto desc_it = descriptions.find(entry->id);
-    if (desc_it == descriptions.end())
-        return result<void>::err(MakeError(
-            ErrorCode::NotFound, "PublishComponentMethod: service description not found"));
-    auto& desc = *desc_it->second;
-    if (desc.options.MaxInflight() == 0)
-        return result<void>::err(MakeError(
-            ErrorCode::InvalidArgument,
-            "PublishComponentMethod: published RPC methods require max_inflight > 0"));
-    if (desc.options.Execution() == ExecutionPolicy::SerialByKey && !method.extract_key)
-        return result<void>::err(MakeError(
-            ErrorCode::InvalidArgument,
-            "PublishComponentMethod: SerialByKey method requires key extractor: '" + method.name + "'"));
-    if (!desc.table->AllowsRole(method.role, *method.component_type))
-        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                           "PublishComponentMethod: conflicting type for role '" + method.role + "'"));
-    if (desc.table->find(method.name) != nullptr)
-        return result<void>::err(MakeError(
-            ErrorCode::InvalidArgument,
-            "PublishComponentMethod: duplicate method name '" + method.name + "'"));
-
-    const auto* svc = static_cast<const CoServiceBase*>(entry->object.get());
-    if (auto valid = _ValidateRoleTypeLocked(*svc, entry->type_info.get(), method.role, *method.component_type); !valid)
-        return valid;
-    auto [bound_target, bound_edge] = m_registry->FindBindingLocked(entry->id, nullptr, method.role);
-    (void)bound_edge;
-    if (bound_target && bound_target->object_type && *bound_target->object_type != *method.component_type)
-        return result<void>::err(MakeError(
-            ErrorCode::InvalidArgument,
-            "PublishComponentMethod: bound component has wrong type for role '" + method.role + "'"));
-
-    auto next = std::make_shared<RpcMethodTable>(*desc.table);
-    next->Add(std::move(method));
-    _ReplaceServiceMethodsLocked(*entry, std::move(next));
-    return result<void>::ok();
-}
-
-bbt_co_domain_only result<void> CoApp::UnpublishMethod(const ObjectHandle& service, std::string_view method_name) {
-    if (auto ctx = _CheckCoContext(); !ctx)
-        return ctx;
-    if (method_name.empty())
-        return result<void>::err(MakeError(
-            ErrorCode::InvalidArgument, "UnpublishMethod: method name must not be empty"));
-
-    std::lock_guard<std::mutex> lk(m_registry->Mutex());
-    auto resolved = _ResolvePublicationServiceLocked(service);
-    if (!resolved)
-        return result<void>::err(std::move(resolved.error()));
-    auto* entry = resolved.value();
-    const auto& descriptions = m_net->service_descriptions;
-    auto desc_it = descriptions.find(entry->id);
-    if (desc_it == descriptions.end())
-        return result<void>::err(MakeError(
-            ErrorCode::NotFound, "UnpublishMethod: service description not found"));
-
-    auto next = std::make_shared<RpcMethodTable>(*desc_it->second->table);
-    if (!next->Remove(method_name))
-        return result<void>::err(MakeError(
-            ErrorCode::NotFound,
-            "UnpublishMethod: method not published: '" + std::string(method_name) + "'"));
-    _ReplaceServiceMethodsLocked(*entry, std::move(next));
     return result<void>::ok();
 }
 
