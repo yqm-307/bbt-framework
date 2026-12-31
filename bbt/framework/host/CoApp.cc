@@ -1,10 +1,10 @@
 /**
  * framework CoApp 生命周期与受管对象装配。
  *
- * 条目引用纪律：RegistryEntry* 只在「持锁取指针 + 同锁内读写」的同一临界区
- * 使用；任何锁外 hook/事件派发/析构都只携带 ObjectId 与对象 owner（
- * shared_ptr<void> 的 callback lease），回到锁内再 FindEntry 重查——deque
- * erase 会使全部指针/引用失效。
+ * 条目引用纪律：Registry 使用 std::list 存储条目，删除其他条目不使指针
+ * 失效；但任何锁外 hook/事件派发/析构仍只携带 ObjectId 与对象 owner（
+ * shared_ptr<void> 的 callback lease），回到锁内再 FindEntry 重查，防止
+ * 目标条目在解锁期间已被销毁。
  */
 
 #include <algorithm>
@@ -402,13 +402,14 @@ result<TypeId> CoApp::_RegisterType(detail::RegisteredType type) {
     auto entry = std::make_shared<detail::RegisteredType>(std::move(type));
     const auto& entry_key = entry->info.type_key;
     std::lock_guard<std::mutex> lk(m_registry->Mutex());
-    for (const auto& existing : m_net->types) {
+    auto& types = m_net->types;
+    for (const auto& existing : types) {
         if (existing->info.type_key == entry_key || *existing->cpp_type == *entry->cpp_type)
             return result<TypeId>::err(MakeError(ErrorCode::InvalidArgument,
                                                  "RegisterType '" + entry_key + "': conflicts with '" + existing->info.type_key + "'"));
     }
     entry->info.id = TypeId{detail::Registry::NextTypeId()};
-    m_net->types.push_back(entry);
+    types.push_back(entry);
     return result<TypeId>::ok(entry->info.id);
 }
 
@@ -597,37 +598,33 @@ ObjectBase* ToObjectBase(const detail::RegistryEntry& entry) noexcept {
 }
 
 result<ObjectRuntimeSnapshot> CoApp::InspectObject(const ObjectId& id) const {
-    std::lock_guard publication_lock(m_net->publication_mutex);
-    auto result = [&] {
-        std::lock_guard lock(m_registry->Mutex());
-        return m_registry->InspectObjectLocked(id);
-    }();
+    std::lock_guard lock(m_registry->Mutex());
+    auto result = m_registry->InspectObjectLocked(id);
     if (!result)
         return result;
     auto& snapshot = result.value();
+    const auto& descriptions = m_net->service_descriptions;
     if (snapshot.kind == ObjectKind::App)
         SetAppObjectState(snapshot, State());
-    else if (const auto it = m_net->service_descriptions.find(id); it != m_net->service_descriptions.end())
+    else if (const auto it = descriptions.find(id); it != descriptions.end())
         CopyInspectedMethods(snapshot, *it->second->table);
     return result;
 }
 
 AppSnapshot CoApp::InspectApp() const {
     AppSnapshot snapshot;
-    std::lock_guard publication_lock(m_net->publication_mutex);
     snapshot.state = State();
     snapshot.dispatcher = GetDispatcherStats();
-    {
-        std::lock_guard lock(m_registry->Mutex());
-        m_registry->InspectAppLocked(snapshot);
-    }
+    std::lock_guard lock(m_registry->Mutex());
+    m_registry->InspectAppLocked(snapshot);
+    const auto& descriptions = m_net->service_descriptions;
     for (auto& object : snapshot.objects) {
         if (object.kind == ObjectKind::App) {
             SetAppObjectState(object, snapshot.state);
             continue;
         }
-        const auto description = m_net->service_descriptions.find(object.id);
-        if (description == m_net->service_descriptions.end())
+        const auto description = descriptions.find(object.id);
+        if (description == descriptions.end())
             continue;
         CopyInspectedMethods(object, *description->second->table);
 
@@ -726,71 +723,6 @@ result<void> CoApp::HookCompletion::FinishWait(bbt::co::WaitStatus ws) {
     case WS::AlreadyWaiting:
         return result<void>::err(MakeError(ErrorCode::Overloaded,
                                            "lifecycle: hook wait slot already occupied"));
-    case WS::RuntimeUnavailable:
-        return result<void>::err(MakeError(ErrorCode::RuntimeUnavailable,
-                                           "lifecycle: coroutine wait runtime unavailable"));
-    }
-    return result<void>::err(MakeError(ErrorCode::InternalError,
-                                       "lifecycle: unknown wait status"));
-}
-
-/**
- * 在受管协程内等待指定对象 hooks_in_flight 归零，deadline 与本次
- * 生命周期转换共享同一绝对时间。Completed → ok；TimedOut → 在途
- * hook 责任照旧保留，如实返回 TimedOut；其他状态如实映射。
- * 不重入在途 hook：只在「等待归零」语义上续等，hook 本身不被强杀。
- */
-bbt_co_async result<void> WaitHooksSettledCo(
-    const std::shared_ptr<detail::Registry>& reg, const ObjectId& id,
-    bbt::co::Deadline deadline) {
-    using WS = bbt::co::WaitStatus;
-    WS ws;
-    do {
-        std::shared_ptr<bbt::co::sync::CoWaiter> w;
-        {
-            std::unique_lock<std::mutex> lk(reg->Mutex());
-            auto* e = reg->FindEntryLocked(id);
-            if (!e || e->hooks_in_flight == 0)
-                return result<void>::ok();
-            w = reg->HookSettledWaiterLocked(*e);
-        }
-        bbt::co::WaitOptions wo;
-        wo.deadline = deadline;
-        /**
-         * on_registered 复查：若在「取 waiter → 登记等待」窗口内前序 hook
-         * 已归零，自唤醒（PENDING 早到路径）避免空等到 deadline。
-         */
-        ws = bbt_co_await w->WaitWithCallback(wo, [reg, id, w] {
-            bool settled = false;
-            {
-                std::lock_guard<std::mutex> lk(reg->Mutex());
-                auto* e = reg->FindEntryLocked(id);
-                settled = (!e || e->hooks_in_flight == 0);
-            }
-            if (settled)
-                w->Notify();
-            return true;
-        });
-
-        /**
-         * 唤醒后复查计数：上一批归零的通知可能晚于下一批的接纳。
-         */
-    } while (ws == WS::Completed);
-    switch (ws) {
-    case WS::Completed:
-        return result<void>::ok();
-    case WS::TimedOut:
-        return result<void>::err(MakeError(ErrorCode::TimedOut,
-                                           "lifecycle: prior hook still in flight at deadline"));
-    case WS::Cancelled:
-        return result<void>::err(MakeError(ErrorCode::Cancelled,
-                                           "lifecycle: hook-settle wait cancelled"));
-    case WS::InvalidContext:
-        return result<void>::err(MakeError(ErrorCode::InvalidContext,
-                                           "lifecycle: hook-settle wait requires a managed coroutine"));
-    case WS::AlreadyWaiting:
-        return result<void>::err(MakeError(ErrorCode::Overloaded,
-                                           "lifecycle: another coroutine is already waiting for this object’s hooks to settle"));
     case WS::RuntimeUnavailable:
         return result<void>::err(MakeError(ErrorCode::RuntimeUnavailable,
                                            "lifecycle: coroutine wait runtime unavailable"));
@@ -1009,9 +941,9 @@ bbt_co_async result<void> CoApp::_FinishObjectTransition(const ObjectHandle& han
     const auto& id = handle.Id();
     if (transition == ObjectTransition::Start && kind == ObjectKind::Service) {
         if (outcome) {
-            std::lock_guard lock(m_net->publication_mutex);
+            std::lock_guard lock(m_registry->Mutex());
             if (auto dispatcher = m_net->runtime->GetDispatcher())
-                outcome = _PublishService(id, *dispatcher);
+                outcome = _PublishServiceLocked(id, *dispatcher);
         }
         if (!outcome) {
             std::lock_guard lock(m_registry->Mutex());
@@ -1219,7 +1151,7 @@ bbt_co_async result<void> CoApp::CoStopObject(const ObjectHandle& handle, const 
     }
     const auto deadline = m_registry->ResolveShutdownDeadline(life);
     if (kind == ObjectKind::Service)
-        return bbt_co_await _CloseService(handle.Id(), deadline, false);
+        return bbt_co_await _CloseService(handle.Id(), deadline, {false, true});
     if (kind == ObjectKind::Component)
         return bbt_co_await _DestroyComponent(handle.Id(), deadline, false, true);
     return result<void>::err(MakeError(ErrorCode::InvalidArgument, "StopObject: expected a service or component instance"));
@@ -1358,34 +1290,32 @@ public:
     explicit ComponentClosePass(const detail::Registry::ComponentDependencies& deps)
         : m_deps(deps) {}
 
+    const detail::Registry::ComponentDependencies& Dependencies() const noexcept { return m_deps; }
+
+    void KeepDependencies(const ObjectId& id) {
+        const auto it = m_deps.find(id);
+        if (it == m_deps.end())
+            return;
+        for (const auto& dep : it->second) {
+            if (m_kept.insert(dep).second)
+                KeepDependencies(dep);
+        }
+    }
+
+    void KeepSelfAndDependencies(const ObjectId& id) {
+        m_kept.insert(id);
+        KeepDependencies(id);
+    }
+
     bbt_co_async std::optional<Error> Run(CoApp& app, const std::vector<ObjectId>& order,
                                           bbt::co::Deadline deadline, bool retain = false,
-                                          const std::vector<const ObjectId*>* ready = nullptr,
                                           const ObjectId* cascade_owner_id = nullptr,
                                           bool record_pending_on_busy = false) {
         std::optional<Error> first_error;
         for (const auto& id : order) {
             if (m_kept.count(id))
                 continue;
-            const ObjectId* effective_owner = cascade_owner_id;
-            bool owner_ready = true;
-            if (ready) {
-                std::lock_guard<std::mutex> lk(app.m_registry->Mutex());
-                const auto* e = app.m_registry->FindEntryLocked(id);
-                if (e && e->scope == ComponentScope::Service && app.m_registry->FindEntryLocked(e->owner_id)) {
-                    const auto it = std::find_if(ready->begin(), ready->end(), [&](const ObjectId* owner) {
-                        return *owner == e->owner_id;
-                    });
-                    if (it == ready->end()) {
-                        owner_ready = false;
-                    } else if (!effective_owner) {
-                        effective_owner = *it;
-                    }
-                }
-            }
-            auto r = !owner_ready
-                         ? result<void>::err(MakeError(ErrorCode::Overloaded, "component cleanup: service owner not settled"))
-                         : bbt_co_await app._DestroyComponent(id, deadline, false, retain, effective_owner, record_pending_on_busy);
+            auto r = bbt_co_await app._DestroyComponent(id, deadline, false, retain, cascade_owner_id, record_pending_on_busy);
             if (!r) {
                 KeepDependencies(id);
                 if (!first_error)
@@ -1396,13 +1326,6 @@ public:
     }
 
 private:
-    void KeepDependencies(const ObjectId& id) {
-        for (const auto& dep : m_deps.at(id)) {
-            if (m_kept.insert(dep).second)
-                KeepDependencies(dep);
-        }
-    }
-
     const detail::Registry::ComponentDependencies& m_deps;
     std::unordered_set<ObjectId> m_kept;
 };
@@ -1450,10 +1373,11 @@ bbt_co_async void CoApp::_RollbackStart(const std::vector<ObjectId>& started,
         }
 
         detail::Registry::ComponentDependencies deps;
+        std::unordered_set<ObjectId> started_ids;
         std::vector<ObjectId> services, scoped, app_scope;
         {
             std::lock_guard<std::mutex> lk(m_registry->Mutex());
-            const std::unordered_set<ObjectId> started_ids(started.begin(), started.end());
+            started_ids.insert(started.begin(), started.end());
             deps = m_registry->ComponentDependenciesLocked();
             const auto order = m_registry->ComponentStartOrderLocked(deps);
             for (auto it = order.rbegin(); it != order.rend(); ++it) {
@@ -1470,28 +1394,28 @@ bbt_co_async void CoApp::_RollbackStart(const std::vector<ObjectId>& started,
         }
 
         bool incomplete = false;
-        std::vector<const ObjectId*> services_to_finish;
-        services_to_finish.reserve(services.size());
-        auto release = boost::scope::make_scope_fail([&] {
-            for (const auto* id : services_to_finish)
-                if (id)
-                    ReleaseInterruptedClose(*m_registry, *id, ObjectState::StopIncomplete);
-        });
-        for (const auto& id : services) {
-            if (bbt_co_await _DestroyService(id, deadline))
-                services_to_finish.push_back(&id);
-            else
-                incomplete = true;
-        }
         ComponentClosePass pass(deps);
-        if (bbt_co_await pass.Run(*this, scoped, deadline, false, &services_to_finish))
-            incomplete = true;
-        for (auto*& id : services_to_finish) {
-            if (!(bbt_co_await _FinishService(*id, deadline, "stop", ObjectState::StopIncomplete)))
+        for (const auto& id : services) {
+            if (!(bbt_co_await _CloseService(id, deadline, {false, false, true, false, &pass, &started_ids})))
                 incomplete = true;
-            id = nullptr;
         }
-        release.set_active(false);
+        std::vector<ObjectId> orphan_scoped;
+        {
+            std::lock_guard<std::mutex> lk(m_registry->Mutex());
+            for (const auto& comp_id : scoped) {
+                const auto* e = m_registry->FindEntryLocked(comp_id);
+                if (!e)
+                    continue;
+                if (m_registry->FindEntryLocked(e->owner_id)) {
+                    pass.KeepSelfAndDependencies(comp_id);
+                    incomplete = true;
+                } else {
+                    orphan_scoped.push_back(comp_id);
+                }
+            }
+        }
+        if (bbt_co_await pass.Run(*this, orphan_scoped, deadline, false))
+            incomplete = true;
         if (bbt_co_await pass.Run(*this, app_scope, deadline, false))
             incomplete = true;
         _SetAppState(incomplete ? AppState::StopIncomplete : AppState::Stopped);
@@ -1518,25 +1442,24 @@ bbt_co_async void CoApp::_StopAll(bbt::co::Deadline deadline) {
         }
     }
 
-    std::vector<const ObjectId*> services_to_finish;
-    services_to_finish.reserve(svcs.size());
-    auto release = boost::scope::make_scope_fail([&] {
-        for (const auto* id : services_to_finish)
-            if (id)
-                ReleaseInterruptedClose(*m_registry, *id, ObjectState::StopIncomplete);
-    });
-    for (const auto& id : svcs) {
-        if (bbt_co_await _DestroyService(id, deadline, false, false, true))
-            services_to_finish.push_back(&id);
-    }
     ComponentClosePass pass(deps);
-    (void)bbt_co_await pass.Run(*this, scoped, deadline, false, &services_to_finish, nullptr, true);
-    for (auto*& id : services_to_finish) {
-        (void)bbt_co_await _FinishService(*id, deadline, "stop", ObjectState::StopIncomplete);
-        id = nullptr;
+    for (const auto& id : svcs)
+        (void)bbt_co_await _CloseService(id, deadline, {false, false, true, true, &pass, nullptr});
+    std::vector<ObjectId> orphan_scoped;
+    {
+        std::lock_guard<std::mutex> lk(m_registry->Mutex());
+        for (const auto& comp_id : scoped) {
+            const auto* e = m_registry->FindEntryLocked(comp_id);
+            if (!e)
+                continue;
+            if (m_registry->FindEntryLocked(e->owner_id))
+                pass.KeepSelfAndDependencies(comp_id);
+            else
+                orphan_scoped.push_back(comp_id);
+        }
     }
-    release.set_active(false);
-    (void)bbt_co_await pass.Run(*this, app_scope, deadline, false, nullptr, nullptr, true);
+    (void)bbt_co_await pass.Run(*this, orphan_scoped, deadline, false, nullptr, true);
+    (void)bbt_co_await pass.Run(*this, app_scope, deadline, false, nullptr, true);
 }
 
 /**
@@ -1603,6 +1526,7 @@ bbt_co_async result<void> CoApp::_FinishObject(const ObjectId& id, bbt::co::Dead
         return drained;
     }
     std::shared_ptr<void> obj;
+    std::shared_ptr<InboundDispatcher::ServiceDescription> desc;
     detail::ObserverEvents events;
     {
         std::unique_lock<std::mutex> lk(m_registry->Mutex());
@@ -1614,6 +1538,11 @@ bbt_co_async result<void> CoApp::_FinishObject(const ObjectId& id, bbt::co::Dead
             obj = std::move(o);
             events = std::move(ev);
         }
+        if (auto it = m_net->service_descriptions.find(id); it != m_net->service_descriptions.end()) {
+            desc = std::move(it->second);
+            m_net->service_descriptions.erase(it);
+        }
+        m_net->pending_ordered_grants.erase(id);
     }
     bbt_co_await m_registry->CoDispatchEvents(std::move(events), deadline);
     return result<void>::ok();
@@ -1626,7 +1555,7 @@ bbt_co_async result<void> CoApp::_DrainObject(const ObjectId& id, bbt::co::Deadl
         bbt_co_await _AbortDestroy(id, operation, "task_drain", r.error(), incomplete);
         return r;
     }
-    if (auto r = bbt_co_await WaitHooksSettledCo(m_registry, id, deadline); !r) {
+    if (auto r = bbt_co_await m_registry->WaitHooksSettled(id, deadline); !r) {
         bbt_co_await _AbortDestroy(id, operation, "hook_in_flight", r.error(), incomplete);
         return r;
     }
@@ -1647,89 +1576,6 @@ bbt_co_async void CoApp::_FinishStop(const ObjectId& id, bbt::co::Deadline deadl
         events = m_registry->SetStateLocked(*entry, ObjectState::Stopped);
     }
     bbt_co_await m_registry->CoDispatchEvents(std::move(events), deadline);
-}
-
-bbt_co_async result<void> CoApp::_DestroyService(const ObjectId& id,
-                                                 bbt::co::Deadline deadline,
-                                                 bool uninstall, bool retain,
-                                                 bool record_pending_on_busy) {
-    const char* operation = uninstall ? "uninstall" : "stop";
-    const auto incomplete = uninstall ? ObjectState::UninstallIncomplete : ObjectState::StopIncomplete;
-    bool acquired = false;
-    auto release = boost::scope::make_scope_fail([&] {
-        if (acquired)
-            ReleaseInterruptedClose(*m_registry, id, incomplete);
-    });
-    {
-        std::unique_lock publication_lock(m_net->publication_mutex);
-        std::unique_lock<std::mutex> lk(m_registry->Mutex());
-        auto r = m_registry->BeginDestroyLocked(id, retain);
-        if (!r) {
-            if (!uninstall && record_pending_on_busy) {
-                if (auto* e = m_registry->FindEntryLocked(id); e && e->op_in_progress && e->destroy_phase.empty())
-                    e->destroy_phase = operation;
-            }
-            return result<void>::err(std::move(r.error()));
-        }
-        acquired = true;
-        auto* e = r.value();
-        const auto service_address = e->service_address;
-        e->destroy_phase = operation;
-        m_registry->RevokeObserversOfLocked(id);
-        auto ev = m_registry->SetStateLocked(*e, uninstall ? ObjectState::Uninstalling : ObjectState::Stopping);
-        lk.unlock();
-        m_net->runtime->RemoveDispatch(service_address);
-        publication_lock.unlock();
-        bbt_co_await m_registry->CoDispatchEvents(std::move(ev), deadline);
-    }
-
-    if (auto r = bbt_co_await _DrainObject(id, deadline, operation, incomplete); !r)
-        return r;
-    {
-        std::lock_guard lock(m_registry->Mutex());
-        auto* entry = m_registry->FindEntryLocked(id);
-        static_cast<CoServiceBase*>(entry->object.get())->_BindNetwork({});
-    }
-    if (auto r = bbt_co_await _EnsureHookSettled(id, &ObjectBase::OnStop, operation, deadline, incomplete); !r)
-        return r;
-    return result<void>::ok();
-}
-
-bbt_co_async result<void> CoApp::_FinishService(const ObjectId& id, bbt::co::Deadline deadline, const char* operation,
-                                                ObjectState incomplete_state) {
-    bool uninstall_hook_done = false;
-    {
-        std::unique_lock<std::mutex> lk(m_registry->Mutex());
-        for (const auto& component : m_registry->ListIdsByKindLocked(ObjectKind::Component)) {
-            const auto* e = m_registry->FindEntryLocked(component);
-            if (e->scope == ComponentScope::Service && e->cascade_lifecycle && e->owner_id == id) {
-                lk.unlock();
-                auto err = MakeError(ErrorCode::Overloaded, "service cleanup: owned components remain");
-                bbt_co_await _AbortDestroy(id, operation, "owned_components", err, incomplete_state);
-                return result<void>::err(std::move(err));
-            }
-        }
-        if (const auto* e = m_registry->FindEntryLocked(id))
-            uninstall_hook_done = e->uninstall_hook_done;
-    }
-    if (!uninstall_hook_done) {
-        _RunVoidHook(id, &ObjectBase::OnUninstall, "uninstall");
-        std::lock_guard lk(m_registry->Mutex());
-        if (auto* e = m_registry->FindEntryLocked(id))
-            e->uninstall_hook_done = true;
-    }
-    {
-        std::lock_guard lk(m_registry->Mutex());
-        m_registry->RemoveSubjectBindingsLocked(id);
-    }
-    if (auto r = bbt_co_await _FinishObject(id, deadline, operation, incomplete_state); !r)
-        return r;
-    {
-        std::lock_guard<std::mutex> lk(m_net->publication_mutex);
-        m_net->service_descriptions.erase(id);
-        m_net->pending_ordered_grants.erase(id);
-    }
-    return result<void>::ok();
 }
 
 bbt_co_async result<void> CoApp::_DestroyComponent(const ObjectId& id,
@@ -1800,7 +1646,7 @@ bbt_co_async result<void> CoApp::_RunHookCo(
      * Co* 入口前序在途 hook：协程挂起续等至真实终态（同一绝对
      * deadline），不重入前序 hook。
      */
-    if (auto r = bbt_co_await WaitHooksSettledCo(m_registry, id, deadline); !r)
+    if (auto r = bbt_co_await m_registry->WaitHooksSettled(id, deadline); !r)
         return r;
 
     const auto slot = std::make_shared<HookCompletion>();
@@ -2235,13 +2081,13 @@ bbt_co_async result<ObjectHandle> CoApp::_InstallServiceImpl(
         }
     });
     {
-        std::unique_lock publication_lock(m_net->publication_mutex);
         std::unique_lock<std::mutex> lk(m_registry->Mutex());
         if (IsStopState(m_state.load()))
             return Installed::err(MakeError(ErrorCode::Closed, "InstallService: app is stopping or stopped"));
         if (m_registry->FindServiceLocked(service_name))
             return Installed::err(MakeError(ErrorCode::InvalidArgument, "InstallService: duplicate service '" + service_name + "'"));
-        for (const auto& existing : m_net->service_descriptions)
+        auto& descriptions = m_net->service_descriptions;
+        for (const auto& existing : descriptions)
             if (existing.second->options.ServiceAddress() == service_options.ServiceAddress())
                 return Installed::err(MakeError(ErrorCode::InvalidArgument, "InstallService: duplicate service address '" + service_options.ServiceAddress() + "'"));
         const auto registered = _FindCppTypeLocked(*type.cpp_type);
@@ -2262,13 +2108,12 @@ bbt_co_async result<ObjectHandle> CoApp::_InstallServiceImpl(
         id = e->id;
         e->service_address = service_options.ServiceAddress();
         m_registry->BeginOpLocked(*e);
-        m_net->service_descriptions.emplace(id, description);
+        descriptions.emplace(id, description);
         svc_handle = m_registry->MakeHandleLocked(*e);
         raw_service->_Bind(svc_handle);
         raw_service->_BindApp(m_net->self_app);
         auto ev = m_registry->SetStateLocked(*e, ObjectState::Installing);
         lk.unlock();
-        publication_lock.unlock();
         bbt_co_await m_registry->CoDispatchEvents(std::move(ev));
     }
 
@@ -2299,46 +2144,156 @@ bbt_co_async result<void> CoApp::CoUninstall(const ObjectHandle& handle, const L
     }
     const auto deadline = m_registry->ResolveDeadline(life);
     if (kind == ObjectKind::Service)
-        return bbt_co_await _CloseService(handle.Id(), deadline, true);
+        return bbt_co_await _CloseService(handle.Id(), deadline, {true, false});
     if (kind == ObjectKind::Component)
         return bbt_co_await _DestroyComponent(handle.Id(), deadline, true);
     return result<void>::err(MakeError(ErrorCode::InvalidArgument, "Uninstall: expected a service or component instance"));
 }
 
-bbt_co_async result<void> CoApp::_CloseService(const ObjectId& id, bbt::co::Deadline deadline, bool uninstall) {
-    const auto incomplete = uninstall ? ObjectState::UninstallIncomplete : ObjectState::StopIncomplete;
-    const char* operation = uninstall ? "uninstall" : "stop";
-    if (auto r = bbt_co_await _DestroyService(id, deadline, uninstall, !uninstall); !r)
-        return r;
+bbt_co_async result<void> CoApp::_CloseService(const ObjectId& id, bbt::co::Deadline deadline,
+                                               ServiceCloseOptions opts) {
+    const char* operation = opts.uninstall ? "uninstall" : "stop";
+    const auto incomplete = opts.uninstall ? ObjectState::UninstallIncomplete : ObjectState::StopIncomplete;
+    bool acquired = false;
     auto release = boost::scope::make_scope_fail([&] {
-        ReleaseInterruptedClose(*m_registry, id, incomplete);
+        if (acquired)
+            ReleaseInterruptedClose(*m_registry, id, incomplete);
     });
+    const auto keep_owned_if_shared_pass = [&] {
+        if (!opts.shared_pass)
+            return;
+        std::lock_guard<std::mutex> lk(m_registry->Mutex());
+        for (const auto& comp_id : m_registry->ListIdsByKindLocked(ObjectKind::Component)) {
+            const auto* e = m_registry->FindEntryLocked(comp_id);
+            if (!e || e->scope != ComponentScope::Service || e->owner_id != id)
+                continue;
+            if (opts.allowed_components && !opts.allowed_components->count(comp_id))
+                continue;
+            opts.shared_pass->KeepSelfAndDependencies(comp_id);
+        }
+    };
 
-    detail::Registry::ComponentDependencies deps;
+    /**
+     * 封门、摘分发表、排空在途任务/执行/观察者、解绑网络并执行 OnStop。
+     */
+    {
+        std::unique_lock<std::mutex> lk(m_registry->Mutex());
+        auto r = m_registry->BeginDestroyLocked(id, opts.retain);
+        if (!r) {
+            if (!opts.uninstall && opts.record_pending_on_busy) {
+                if (auto* e = m_registry->FindEntryLocked(id); e && e->op_in_progress && e->destroy_phase.empty())
+                    e->destroy_phase = operation;
+            }
+            lk.unlock();
+            keep_owned_if_shared_pass();
+            return result<void>::err(std::move(r.error()));
+        }
+        acquired = true;
+        auto* e = r.value();
+        const auto service_address = e->service_address;
+        e->destroy_phase = operation;
+        m_registry->RevokeObserversOfLocked(id);
+        auto ev = m_registry->SetStateLocked(*e, opts.uninstall ? ObjectState::Uninstalling : ObjectState::Stopping);
+        m_net->runtime->RemoveDispatch(service_address);
+        lk.unlock();
+        bbt_co_await m_registry->CoDispatchEvents(std::move(ev), deadline);
+    }
+
+    if (auto r = bbt_co_await _DrainObject(id, deadline, operation, incomplete); !r) {
+        acquired = false;
+        keep_owned_if_shared_pass();
+        return r;
+    }
+    {
+        std::lock_guard lock(m_registry->Mutex());
+        auto* entry = m_registry->FindEntryLocked(id);
+        static_cast<CoServiceBase*>(entry->object.get())->_BindNetwork({});
+    }
+    if (auto r = bbt_co_await _EnsureHookSettled(id, &ObjectBase::OnStop, operation, deadline, incomplete); !r) {
+        acquired = false;
+        keep_owned_if_shared_pass();
+        return r;
+    }
+
+    /* 按逆依赖序收口本服务拥有的 scoped 组件。 */
+    std::optional<detail::Registry::ComponentDependencies> local_deps;
+    std::optional<ComponentClosePass> local_pass;
+    ComponentClosePass* pass = opts.shared_pass;
     std::vector<ObjectId> owned;
     {
         std::lock_guard<std::mutex> lk(m_registry->Mutex());
-        deps = m_registry->ComponentDependenciesLocked();
-        const auto order = m_registry->ComponentStartOrderLocked(deps);
+        if (!pass) {
+            local_deps.emplace(m_registry->ComponentDependenciesLocked());
+            local_pass.emplace(*local_deps);
+            pass = &*local_pass;
+        }
+        const auto order = m_registry->ComponentStartOrderLocked(pass->Dependencies());
         for (auto it = order.rbegin(); it != order.rend(); ++it) {
             const auto* e = m_registry->FindEntryLocked(*it);
-            if (e->scope == ComponentScope::Service && e->cascade_lifecycle && e->owner_id == id)
-                owned.push_back(*it);
+            if (!e || e->scope != ComponentScope::Service || e->owner_id != id)
+                continue;
+            if (!opts.close_all_scoped && !e->cascade_lifecycle)
+                continue;
+            if (opts.allowed_components && !opts.allowed_components->count(*it))
+                continue;
+            owned.push_back(*it);
         }
     }
-    ComponentClosePass pass(deps);
-    if (auto failure = bbt_co_await pass.Run(*this, owned, deadline, !uninstall, nullptr, &id)) {
-        bbt_co_await _AbortDestroy(id, operation, "owned_components", *failure, incomplete);
-        release.set_active(false);
-        return result<void>::err(std::move(*failure));
-    }
-    auto finish_result = result<void>::ok();
-    if (uninstall)
-        finish_result = bbt_co_await _FinishService(id, deadline, operation, incomplete);
-    else
+    auto scoped_failure = bbt_co_await pass->Run(*this, owned, deadline, opts.retain, &id, opts.record_pending_on_busy);
+
+    /**
+     * retain 分支停留在 Stopped；销毁分支核查级联组件、OnUninstall 并完成注销。
+     */
+    if (opts.retain) {
+        if (scoped_failure) {
+            bbt_co_await _AbortDestroy(id, operation, "owned_components", *scoped_failure, incomplete);
+            release.set_active(false);
+            return result<void>::err(std::move(*scoped_failure));
+        }
         bbt_co_await _FinishStop(id, deadline);
+        release.set_active(false);
+        return result<void>::ok();
+    }
+
+    bool cascade_remains = false;
+    bool uninstall_hook_done = false;
+    {
+        std::lock_guard<std::mutex> lk(m_registry->Mutex());
+        for (const auto& component : m_registry->ListIdsByKindLocked(ObjectKind::Component)) {
+            const auto* e = m_registry->FindEntryLocked(component);
+            if (e && e->scope == ComponentScope::Service && e->cascade_lifecycle && e->owner_id == id) {
+                cascade_remains = true;
+                break;
+            }
+        }
+        if (const auto* e = m_registry->FindEntryLocked(id))
+            uninstall_hook_done = e->uninstall_hook_done;
+    }
+    if ((!opts.close_all_scoped && scoped_failure) || cascade_remains) {
+        auto err = scoped_failure
+                       ? std::move(*scoped_failure)
+                       : MakeError(ErrorCode::Overloaded, "service cleanup: owned components remain");
+        bbt_co_await _AbortDestroy(id, operation, "owned_components", err, incomplete);
+        release.set_active(false);
+        return result<void>::err(std::move(err));
+    }
+    if (!uninstall_hook_done) {
+        _RunVoidHook(id, &ObjectBase::OnUninstall, "uninstall");
+        std::lock_guard lk(m_registry->Mutex());
+        if (auto* e = m_registry->FindEntryLocked(id))
+            e->uninstall_hook_done = true;
+    }
+    {
+        std::lock_guard lk(m_registry->Mutex());
+        m_registry->RemoveSubjectBindingsLocked(id);
+    }
+    auto finish = bbt_co_await _FinishObject(id, deadline, operation, incomplete);
     release.set_active(false);
-    return finish_result;
+    if (!finish)
+        return finish;
+    if (scoped_failure)
+        return result<void>::err(std::move(*scoped_failure));
+    return result<void>::ok();
 }
 
 result<std::shared_ptr<CoComponent>> CoApp::_GetComponentByNameImpl(
@@ -2392,39 +2347,46 @@ bbt_co_domain_only result<void> CoApp::CoUnbindRole(const ObjectHandle& subject,
     return _UnbindRoleImpl(subject, role);
 }
 
+result<detail::RegistryEntry*> CoApp::_ValidateMutableSubjectLocked(const ObjectHandle& subject, const char* op) {
+    auto resolved_subject = m_registry->ResolveHandleLocked(subject);
+    if (!resolved_subject)
+        return result<detail::RegistryEntry*>::err(std::move(resolved_subject.error()));
+    auto* subj = resolved_subject.value();
+    if (subj->kind == ObjectKind::App || !subj->object)
+        return result<detail::RegistryEntry*>::err(MakeError(ErrorCode::InvalidArgument,
+                                                             std::string(op) + ": subject must be an object instance"));
+    if (subj->state == ObjectState::Stopping || subj->state == ObjectState::Uninstalling ||
+        subj->state == ObjectState::StopIncomplete || subj->state == ObjectState::UninstallIncomplete ||
+        subj->state == ObjectState::Destroyed || subj->state == ObjectState::Invalidated ||
+        (subj->gate_closed && subj->state != ObjectState::Stopped))
+        return result<detail::RegistryEntry*>::err(MakeError(ErrorCode::Closed,
+                                                             std::string(op) + ": subject is closing"));
+    if (IsActiveOrPausingState(subj->state))
+        return result<detail::RegistryEntry*>::err(MakeError(ErrorCode::InvalidArgument,
+                                                             std::string(op) + ": topology is frozen while subject is active or paused"));
+    if (subj->hooks_in_flight > 0 || subj->managed_tasks_in_flight > 0)
+        return result<detail::RegistryEntry*>::err(MakeError(ErrorCode::Overloaded,
+                                                             std::string(op) + ": subject has in-flight hooks or tasks"));
+    if (subj->state == ObjectState::Installing)
+        return result<detail::RegistryEntry*>::err(MakeError(ErrorCode::Overloaded,
+                                                             std::string(op) + ": subject is installing"));
+    if (subj->op_in_progress)
+        return result<detail::RegistryEntry*>::err(MakeError(ErrorCode::Overloaded,
+                                                             std::string(op) + ": subject operation in progress"));
+    return result<detail::RegistryEntry*>::ok(subj);
+}
+
 result<void> CoApp::_BindRoleImpl(const ObjectHandle& subject, std::string_view role,
                                   const ObjectHandle& target_handle) {
-    std::lock_guard publication_lock(m_net->publication_mutex);
     std::lock_guard<std::mutex> lk(m_registry->Mutex());
     if (IsStopState(m_state.load()))
         return result<void>::err(MakeError(ErrorCode::Closed, "BindRole: app is stopping or stopped"));
     if (role.empty())
         return result<void>::err(MakeError(ErrorCode::InvalidArgument, "BindRole: empty role"));
-    auto resolved_subject = m_registry->ResolveHandleLocked(subject);
+    auto resolved_subject = _ValidateMutableSubjectLocked(subject, "BindRole");
     if (!resolved_subject)
         return result<void>::err(std::move(resolved_subject.error()));
     auto* subj = resolved_subject.value();
-    if (subj->kind == ObjectKind::App || !subj->object)
-        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                           "BindRole: subject must be an object instance"));
-    if (subj->state == ObjectState::Stopping || subj->state == ObjectState::Uninstalling ||
-        subj->state == ObjectState::StopIncomplete || subj->state == ObjectState::UninstallIncomplete ||
-        subj->state == ObjectState::Destroyed || subj->state == ObjectState::Invalidated ||
-        (subj->gate_closed && subj->state != ObjectState::Stopped))
-        return result<void>::err(MakeError(ErrorCode::Closed,
-                                           "BindRole: subject is closing"));
-    if (IsActiveOrPausingState(subj->state))
-        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                           "BindRole: topology is frozen while subject is active or paused"));
-    if (subj->hooks_in_flight > 0 || subj->managed_tasks_in_flight > 0)
-        return result<void>::err(MakeError(ErrorCode::Overloaded,
-                                           "BindRole: subject has in-flight hooks or tasks"));
-    if (subj->state == ObjectState::Installing)
-        return result<void>::err(MakeError(ErrorCode::Overloaded,
-                                           "BindRole: subject is installing"));
-    if (subj->op_in_progress)
-        return result<void>::err(MakeError(ErrorCode::Overloaded,
-                                           "BindRole: subject operation in progress"));
 
     auto resolved_target = m_registry->ResolveHandleLocked(target_handle);
     if (!resolved_target)
@@ -2444,8 +2406,9 @@ result<void> CoApp::_BindRoleImpl(const ObjectHandle& subject, std::string_view 
                                                "BindRole: target '" + target->name + "' has the wrong type for role '" + std::string(role) + "'"));
     }
     if (subj->kind == ObjectKind::Service) {
-        const auto description = m_net->service_descriptions.find(subj->id);
-        if (description == m_net->service_descriptions.end())
+        const auto& descriptions = m_net->service_descriptions;
+        const auto description = descriptions.find(subj->id);
+        if (description == descriptions.end())
             return result<void>::err(MakeError(ErrorCode::Closed, "BindRole: service is closed"));
         if (!description->second->table->AllowsRole(role, *target->object_type))
             return result<void>::err(MakeError(ErrorCode::InvalidArgument,
@@ -2488,31 +2451,10 @@ result<void> CoApp::_UnbindRoleImpl(const ObjectHandle& subject, std::string_vie
         return result<void>::err(MakeError(ErrorCode::InvalidArgument, "UnbindRole: empty role"));
 
     std::lock_guard<std::mutex> lk(m_registry->Mutex());
-    auto resolved = m_registry->ResolveHandleLocked(subject);
+    auto resolved = _ValidateMutableSubjectLocked(subject, "UnbindRole");
     if (!resolved)
         return result<void>::err(std::move(resolved.error()));
     auto* subj = resolved.value();
-    if (subj->kind == ObjectKind::App || !subj->object)
-        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                           "UnbindRole: subject must be an object instance"));
-    if (subj->state == ObjectState::Stopping || subj->state == ObjectState::Uninstalling ||
-        subj->state == ObjectState::StopIncomplete || subj->state == ObjectState::UninstallIncomplete ||
-        subj->state == ObjectState::Destroyed || subj->state == ObjectState::Invalidated ||
-        (subj->gate_closed && subj->state != ObjectState::Stopped))
-        return result<void>::err(MakeError(ErrorCode::Closed,
-                                           "UnbindRole: subject is closing"));
-    if (IsActiveOrPausingState(subj->state))
-        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                           "UnbindRole: topology is frozen while subject is active or paused"));
-    if (subj->hooks_in_flight > 0 || subj->managed_tasks_in_flight > 0)
-        return result<void>::err(MakeError(ErrorCode::Overloaded,
-                                           "UnbindRole: subject has in-flight hooks or tasks"));
-    if (subj->state == ObjectState::Installing)
-        return result<void>::err(MakeError(ErrorCode::Overloaded,
-                                           "UnbindRole: subject is installing"));
-    if (subj->op_in_progress)
-        return result<void>::err(MakeError(ErrorCode::Overloaded,
-                                           "UnbindRole: subject operation in progress"));
 
     auto [target, binding] = m_registry->FindBindingLocked(subj->id, nullptr, slot);
     if (!target)
@@ -2617,14 +2559,14 @@ bbt_co_domain_only result<void> CoApp::_PublishComponentMethod(const ObjectHandl
         return result<void>::err(MakeError(
             ErrorCode::InvalidArgument, "PublishComponentMethod: role and component type are required"));
 
-    std::lock_guard<std::mutex> publication_lock(m_net->publication_mutex);
     std::lock_guard<std::mutex> lk(m_registry->Mutex());
     auto resolved = _ResolvePublicationServiceLocked(service);
     if (!resolved)
         return result<void>::err(std::move(resolved.error()));
     auto* entry = resolved.value();
-    auto desc_it = m_net->service_descriptions.find(entry->id);
-    if (desc_it == m_net->service_descriptions.end())
+    const auto& descriptions = m_net->service_descriptions;
+    auto desc_it = descriptions.find(entry->id);
+    if (desc_it == descriptions.end())
         return result<void>::err(MakeError(
             ErrorCode::NotFound, "PublishComponentMethod: service description not found"));
     auto& desc = *desc_it->second;
@@ -2667,14 +2609,14 @@ bbt_co_domain_only result<void> CoApp::UnpublishMethod(const ObjectHandle& servi
         return result<void>::err(MakeError(
             ErrorCode::InvalidArgument, "UnpublishMethod: method name must not be empty"));
 
-    std::lock_guard<std::mutex> publication_lock(m_net->publication_mutex);
     std::lock_guard<std::mutex> lk(m_registry->Mutex());
     auto resolved = _ResolvePublicationServiceLocked(service);
     if (!resolved)
         return result<void>::err(std::move(resolved.error()));
     auto* entry = resolved.value();
-    auto desc_it = m_net->service_descriptions.find(entry->id);
-    if (desc_it == m_net->service_descriptions.end())
+    const auto& descriptions = m_net->service_descriptions;
+    auto desc_it = descriptions.find(entry->id);
+    if (desc_it == descriptions.end())
         return result<void>::err(MakeError(
             ErrorCode::NotFound, "UnpublishMethod: service description not found"));
 
@@ -2689,7 +2631,6 @@ bbt_co_domain_only result<void> CoApp::UnpublishMethod(const ObjectHandle& servi
 
 result<std::vector<PublishedMethodInfo>> CoApp::PublishedMethods(const ObjectHandle& service) const {
     using Snapshot = result<std::vector<PublishedMethodInfo>>;
-    std::lock_guard<std::mutex> publication_lock(m_net->publication_mutex);
     std::lock_guard<std::mutex> lk(m_registry->Mutex());
     auto resolved = m_registry->ResolveHandleLocked(service);
     if (!resolved)
@@ -2698,8 +2639,9 @@ result<std::vector<PublishedMethodInfo>> CoApp::PublishedMethods(const ObjectHan
     if (entry->kind != ObjectKind::Service)
         return Snapshot::err(MakeError(
             ErrorCode::InvalidArgument, "PublishedMethods: handle must reference a Service"));
-    auto desc_it = m_net->service_descriptions.find(entry->id);
-    if (desc_it == m_net->service_descriptions.end())
+    const auto& descriptions = m_net->service_descriptions;
+    auto desc_it = descriptions.find(entry->id);
+    if (desc_it == descriptions.end())
         return Snapshot::err(MakeError(
             ErrorCode::NotFound, "PublishedMethods: service description not found"));
     const auto& table = *desc_it->second->table;

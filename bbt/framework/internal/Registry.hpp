@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -158,9 +159,6 @@ struct RegistryEntry {
     /* 收口重试跳过已完成的 hook，包括等待超时后才成功的 OnStop。 */
     bool stop_hook_done = false;
     bool uninstall_hook_done = false;
-
-    /* 在途 hook 归零时由 NoteHookSettled 唤醒；仅在有协程等待时分配。 */
-    std::shared_ptr<bbt::co::sync::CoWaiter> hook_settled_waiter;
 
     /**
      * 控制面互斥
@@ -406,10 +404,10 @@ public:
         std::string_view slot, const ComponentOptions* placement = nullptr);
     const DependencySpec* FindDependencyLocked(const RegistryEntry& subject, std::string_view role) const;
     result<void> ValidateActivationLocked(const RegistryEntry& subject);
-    bbt_co_domain_only result<std::uint64_t> BindLocked(RegistryEntry& target,
-                                                        RegistryEntry& subject,
-                                                        std::string_view slot);
-    bbt_co_domain_only bool UnbindLocked(RegistryEntry& target,
+    bbt_co_domain_only result<void> BindLocked(RegistryEntry& target,
+                                               RegistryEntry& subject,
+                                               std::string_view slot);
+    bbt_co_domain_only void UnbindLocked(RegistryEntry& target,
                                          RegistryEntry& subject,
                                          std::string_view slot);
     bbt_co_domain_only void RemoveSubjectBindingsLocked(const ObjectId& subject_id);
@@ -435,14 +433,9 @@ public:
     }
 
     /**
-     * 协程等待位（懒创建）：Co* 入口遇前序在途 hook 时在其上挂起至归零。
+     * 在受管协程内等待指定对象 hooks_in_flight 归零，与本次转换共享同一绝对期限。
      */
-    std::shared_ptr<bbt::co::sync::CoWaiter>
-    HookSettledWaiterLocked(RegistryEntry& e) {
-        if (!e.hook_settled_waiter)
-            e.hook_settled_waiter = bbt::co::sync::CoWaiter::Create();
-        return e.hook_settled_waiter;
-    }
+    bbt_co_async result<void> WaitHooksSettled(const ObjectId& id, bbt::co::Deadline deadline);
 
     /**
      * hook 协程结束时由任务体归还：--hooks_in_flight 并唤醒等待者。
@@ -569,9 +562,10 @@ public:
 
 private:
     struct RuntimeActivity;
-    std::vector<RuntimeActivity> _CollectRuntimeActivityLocked(const RegistryEntry* only, bool include_bindings) const;
+    std::unordered_map<const RegistryEntry*, RuntimeActivity> _CollectRuntimeActivityLocked(const RegistryEntry* only, bool include_bindings) const;
     ObjectRuntimeSnapshot _MakeRuntimeSnapshotLocked(const RegistryEntry& entry, RuntimeActivity activity) const;
     static void _AppendCleanup(const RegistryEntry& entry, const RuntimeActivity& activity, std::vector<CleanupInfo>& out);
+    ObserverEvents _CollectObserverEventsLocked(const RegistryEntry& e, ObjectEventKind kind, ObjectState state, std::optional<ObjectError> err);
     RegistryStats _StatsLocked() const noexcept;
 
     class WaitList {
@@ -611,6 +605,7 @@ private:
     void _EraseInactiveObserversOf(const ObjectId& observer_id);
     WaitList m_observer_waiters;
     WaitList m_task_waiters;
+    WaitList m_hook_waiters;
     std::size_t m_managed_tasks_in_flight = 0;
     bool m_task_admission_closed = false;
     std::unordered_set<std::uint64_t> m_task_coroutines;
@@ -622,11 +617,10 @@ private:
     /* 入站业务执行协程计数（按协程 id，支持嵌套登记），受 m_mtx 保护。 */
     std::unordered_map<std::uint64_t, std::size_t> m_inbound_coroutines;
 
-    std::deque<RegistryEntry> m_entries;
-    /**
-     * id → deque 下标
-     */
-    std::unordered_map<std::string, std::size_t> m_index;
+    std::list<RegistryEntry> m_entries;
+
+    /* id → list 迭代器（删除其余条目不失效） */
+    std::unordered_map<std::string, std::list<RegistryEntry>::iterator> m_index;
     ObserverMap m_observers;
     ObserverSubmitter m_observer_submitter_for_test;
     std::size_t m_observer_callbacks_inflight = 0;

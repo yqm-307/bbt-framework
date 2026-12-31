@@ -95,7 +95,7 @@ public:
     /**
      * @brief 安装簿与各次发布共享；有序入口随安装存活，保留流授权与序号状态。
      *
-     * options 安装后只读。table 由安装簿持有并在发布锁下替换；分发只读自己的快照。
+     * options 安装后只读。table 由安装簿持有并在 Registry 锁下替换；分发只读自己的快照。
      * ordered_ingress 在本实例首次发布时设置，此后只读。
      */
     struct ServiceDescription : public bbt::co::CoRuntimeOnly {
