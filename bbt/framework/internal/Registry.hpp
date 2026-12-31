@@ -45,10 +45,6 @@
 #include <bbt/framework/Result.hpp>
 #include <bbt/framework/Stats.hpp>
 
-#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-#include <bbt/framework/internal/DiagHooks.hpp>
-#endif
-
 namespace bbt::infra::net {
 class ISource;
 }
@@ -85,9 +81,6 @@ struct Binding {
     ObjectId subject_id;
     std::uint64_t generation = 0;
     std::string slot;
-#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-    diagnostics::detail::RelationToken diag_token{};
-#endif
 };
 
 /**
@@ -193,9 +186,6 @@ struct RegistryEntry {
      * 诊断：收口相位
      */
     std::string destroy_phase;
-#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-    diagnostics::detail::RelationToken diag_token;
-#endif
 };
 
 /**
@@ -247,11 +237,7 @@ public:
     };
 
     explicit Registry(Limits limits) : m_limits(limits) {}
-#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-    ~Registry();
-#else
     ~Registry() = default;
-#endif
     Registry(const Registry&) = delete;
     Registry& operator=(const Registry&) = delete;
 

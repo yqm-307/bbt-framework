@@ -1,6 +1,8 @@
 /**
  * @file Diagnostics.hpp
- * @brief 查询框架本层的按需关系，不持有业务对象，也不控制其他层的采集。
+ * @brief 查询框架本层的动态在途关系，不持有业务对象，也不控制其他层的采集。
+ * 静态实体生命周期与组件绑定通过 CoApp::InspectApp()/InspectObject() 及
+ * GetEntityLifecycleStats() 查询。
  */
 #pragma once
 
@@ -49,12 +51,10 @@ struct ControlStatus {
 };
 
 /**
- * @brief 框架能独立观察的关系类型。
+ * @brief 框架本层按需采集的动态在途关系类型。
  */
 enum class RelationKind : std::uint8_t {
     Unknown,
-    EntityLifecycle,
-    ComponentBinding,
     MailboxTask,
     InboundDispatch,
     RequestScopeBinding,
@@ -66,13 +66,11 @@ enum class RelationKind : std::uint8_t {
  */
 enum class RelationPhase : std::uint8_t {
     Active,
-    Retiring,
     Queued,
     Executing,
     DispatchExitedExecuting,
     Completed,
     Released,
-    Destroyed,
     Failed,
     Cancelled
 };

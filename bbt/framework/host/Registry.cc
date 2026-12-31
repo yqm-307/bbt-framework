@@ -110,32 +110,6 @@ struct Registry::ObserverDelivery {
     ~ObserverDelivery() noexcept { ReleaseLease(); }
 };
 
-#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-namespace {
-
-namespace diag = diagnostics::detail;
-using diagnostics::RelationKind;
-using diagnostics::RelationPhase;
-
-void EndBindingRelation(const Binding& binding) noexcept {
-    if (binding.diag_token.valid())
-        diag::RecordRelationEnd(binding.diag_token, RelationPhase::Released);
-}
-
-}
-
-Registry::~Registry() {
-    if (diag::ActiveGeneration() == 0)
-        return;
-    for (const auto& entry : m_entries) {
-        for (const auto& binding : entry.bindings)
-            EndBindingRelation(binding);
-        if (entry.diag_token.valid())
-            diag::RecordRelationEnd(entry.diag_token, RelationPhase::Destroyed);
-    }
-}
-#endif
-
 const char* Registry::KindPrefix(ObjectKind kind) noexcept {
     switch (kind) {
     case ObjectKind::App:
@@ -238,18 +212,6 @@ result<RegistryEntry*> Registry::CreateEntryLocked(
         m_entries.pop_back();
         throw;
     }
-#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-    if (const auto diag_gen = diag::ActiveGeneration(); diag_gen != 0) {
-        auto& entry = *it;
-
-        /**
-         * 生命周期没有对端；用 target_id 保存对象类别。
-         */
-        entry.diag_token = diag::RecordRelationBegin(
-            diag_gen, RelationKind::EntityLifecycle, RelationPhase::Active, entry.id, entry.generation,
-            KindPrefix(entry.kind), 0, 0, 0, 0, 0, {}, {}, 0);
-    }
-#endif
     return result<RegistryEntry*>::ok(&*it);
 }
 
@@ -406,20 +368,6 @@ Registry::SetStateLocked(RegistryEntry& e, ObjectState s,
         e.last_error = CopyErrorMetadata(err);
     e.state = s;
     ++e.revision;
-#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-    if (e.diag_token.valid()) {
-        if (s == ObjectState::Destroyed) {
-            diag::RecordRelationEnd(e.diag_token, RelationPhase::Destroyed);
-            e.diag_token = {};
-        } else {
-            const bool retiring = s == ObjectState::Stopping || s == ObjectState::StopIncomplete ||
-                                  s == ObjectState::Stopped || s == ObjectState::Uninstalling ||
-                                  s == ObjectState::UninstallIncomplete;
-            diag::RecordRelationUpdate(e.diag_token, retiring ? RelationPhase::Retiring : RelationPhase::Active,
-                                       0, 0, 0, false);
-        }
-    }
-#endif
     return _CollectObserverEventsLocked(e, ObjectEventKind::StateChanged, s, e.last_error);
 }
 
@@ -970,12 +918,6 @@ bbt_co_domain_only result<void> Registry::BindLocked(RegistryEntry& target,
         target.bindings.pop_back();
         throw;
     }
-#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-    if (const auto diag_gen = diag::ActiveGeneration(); diag_gen != 0)
-        target.bindings.back().diag_token = diag::RecordRelationBegin(
-            diag_gen, RelationKind::ComponentBinding, RelationPhase::Active, subject.id, subject.generation,
-            target.id, target.generation, generation, 0, 0, 0, {}, {}, 0);
-#endif
     return result<void>::ok();
 }
 
@@ -989,7 +931,7 @@ bbt_co_domain_only void Registry::UnbindLocked(RegistryEntry& target,
     if (it == bindings.end())
         return;
 
-    /* 先完整构造新的不可变快照，全部可能抛出的操作成功后再结束诊断关系、删边并原子发布。 */
+    /* 先完整构造新的不可变快照，全部可能抛出的操作成功后再删边并原子发布。 */
     ObjectBase* base = EntryObjectBase(subject);
     std::shared_ptr<const detail::BoundComponentTable> next_table;
     bool replace_table = false;
@@ -1007,9 +949,6 @@ bbt_co_domain_only void Registry::UnbindLocked(RegistryEntry& target,
             replace_table = true;
         }
     }
-#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-    EndBindingRelation(*it);
-#endif
     bindings.erase(it);
     if (replace_table)
         std::atomic_store(&base->m_bound_components, std::move(next_table));
@@ -1023,12 +962,7 @@ bbt_co_domain_only void Registry::RemoveSubjectBindingsLocked(const ObjectId& su
     for (auto& target : m_entries) {
         auto& bindings = target.bindings;
         bindings.erase(std::remove_if(bindings.begin(), bindings.end(), [&](const Binding& binding) {
-                           const bool erase = binding.subject_id == subject_id;
-#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-                           if (erase)
-                               EndBindingRelation(binding);
-#endif
-                           return erase;
+                           return binding.subject_id == subject_id;
                        }),
                        bindings.end());
     }
@@ -1351,10 +1285,6 @@ Registry::FinishDestroyLocked(RegistryEntry& e) {
     std::shared_ptr<void> obj;
     if (auto idx_it = m_index.find(e.id); idx_it != m_index.end()) {
         auto entry_it = idx_it->second;
-#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-        for (const auto& binding : entry_it->bindings)
-            EndBindingRelation(binding);
-#endif
         obj = std::move(entry_it->object);
         m_index.erase(idx_it);
         m_entries.erase(entry_it);
