@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -43,10 +44,6 @@
 #include <bbt/framework/Object.hpp>
 #include <bbt/framework/Result.hpp>
 #include <bbt/framework/Stats.hpp>
-
-#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-#include <bbt/framework/internal/DiagHooks.hpp>
-#endif
 
 namespace bbt::infra::net {
 class ISource;
@@ -84,9 +81,25 @@ struct Binding {
     ObjectId subject_id;
     std::uint64_t generation = 0;
     std::string slot;
-#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-    diagnostics::detail::RelationToken diag_token{};
-#endif
+};
+
+/**
+ * @brief 受管等待者队列：配合外部互斥锁避免登记与唤醒竞态。
+ */
+class WaitList {
+public:
+    bbt_co_async bbt::co::WaitStatus WaitUntilReady(std::mutex& mutex,
+                                                    const std::shared_ptr<bbt::co::sync::CoWaiter>& waiter,
+                                                    const std::function<bool()>& ready,
+                                                    const bbt::co::WaitOptions& options);
+
+    /**
+     * 接收修改谓词状态的同一把锁，保证摘除与状态更新之间没有登记插入。
+     */
+    void NotifyAll(std::unique_lock<std::mutex> lock);
+
+private:
+    std::vector<std::shared_ptr<bbt::co::sync::CoWaiter>> m_waiters;
 };
 
 /**
@@ -159,8 +172,8 @@ struct RegistryEntry {
     bool stop_hook_done = false;
     bool uninstall_hook_done = false;
 
-    /* 在途 hook 归零时由 NoteHookSettled 唤醒；仅在有协程等待时分配。 */
-    std::shared_ptr<bbt::co::sync::CoWaiter> hook_settled_waiter;
+    /* 按对象懒创建的 hook 排空等待队列，避免跨对象无关唤醒。 */
+    std::shared_ptr<WaitList> hook_waiters;
 
     /**
      * 控制面互斥
@@ -173,9 +186,6 @@ struct RegistryEntry {
      * 诊断：收口相位
      */
     std::string destroy_phase;
-#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-    diagnostics::detail::RelationToken diag_token;
-#endif
 };
 
 /**
@@ -227,11 +237,7 @@ public:
     };
 
     explicit Registry(Limits limits) : m_limits(limits) {}
-#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-    ~Registry();
-#else
     ~Registry() = default;
-#endif
     Registry(const Registry&) = delete;
     Registry& operator=(const Registry&) = delete;
 
@@ -294,6 +300,8 @@ public:
 
     RegistryEntry* FindEntryLocked(std::string_view id);
     const RegistryEntry* FindEntryLocked(std::string_view id) const;
+    RegistryEntry* FindEntryByIdLocked(const ObjectId& id) noexcept;
+    const RegistryEntry* FindEntryByIdLocked(const ObjectId& id) const noexcept;
 
     /**
      * 按 (scope, owner_id, type, name) 查找组件。
@@ -406,10 +414,10 @@ public:
         std::string_view slot, const ComponentOptions* placement = nullptr);
     const DependencySpec* FindDependencyLocked(const RegistryEntry& subject, std::string_view role) const;
     result<void> ValidateActivationLocked(const RegistryEntry& subject);
-    bbt_co_domain_only result<std::uint64_t> BindLocked(RegistryEntry& target,
-                                                        RegistryEntry& subject,
-                                                        std::string_view slot);
-    bbt_co_domain_only bool UnbindLocked(RegistryEntry& target,
+    bbt_co_domain_only result<void> BindLocked(RegistryEntry& target,
+                                               RegistryEntry& subject,
+                                               std::string_view slot);
+    bbt_co_domain_only void UnbindLocked(RegistryEntry& target,
                                          RegistryEntry& subject,
                                          std::string_view slot);
     bbt_co_domain_only void RemoveSubjectBindingsLocked(const ObjectId& subject_id);
@@ -435,14 +443,9 @@ public:
     }
 
     /**
-     * 协程等待位（懒创建）：Co* 入口遇前序在途 hook 时在其上挂起至归零。
+     * 在受管协程内等待指定对象 hooks_in_flight 归零，与本次转换共享同一绝对期限。
      */
-    std::shared_ptr<bbt::co::sync::CoWaiter>
-    HookSettledWaiterLocked(RegistryEntry& e) {
-        if (!e.hook_settled_waiter)
-            e.hook_settled_waiter = bbt::co::sync::CoWaiter::Create();
-        return e.hook_settled_waiter;
-    }
+    bbt_co_async result<void> WaitHooksSettled(const ObjectId& id, bbt::co::Deadline deadline);
 
     /**
      * hook 协程结束时由任务体归还：--hooks_in_flight 并唤醒等待者。
@@ -569,26 +572,11 @@ public:
 
 private:
     struct RuntimeActivity;
-    std::vector<RuntimeActivity> _CollectRuntimeActivityLocked(const RegistryEntry* only, bool include_bindings) const;
+    std::unordered_map<const RegistryEntry*, RuntimeActivity> _CollectRuntimeActivityLocked(const RegistryEntry* only, bool include_bindings) const;
     ObjectRuntimeSnapshot _MakeRuntimeSnapshotLocked(const RegistryEntry& entry, RuntimeActivity activity) const;
     static void _AppendCleanup(const RegistryEntry& entry, const RuntimeActivity& activity, std::vector<CleanupInfo>& out);
+    ObserverEvents _CollectObserverEventsLocked(const RegistryEntry& e, ObjectEventKind kind, ObjectState state, const std::optional<ObjectError>& err);
     RegistryStats _StatsLocked() const noexcept;
-
-    class WaitList {
-    public:
-        bbt_co_async bbt::co::WaitStatus WaitUntilReady(std::mutex& mutex,
-                                                        const std::shared_ptr<bbt::co::sync::CoWaiter>& waiter,
-                                                        const std::function<bool()>& ready,
-                                                        const bbt::co::WaitOptions& options);
-
-        /**
-         * 接收修改谓词状态的同一把锁，保证摘除与状态更新之间没有登记插入。
-         */
-        void NotifyAll(std::unique_lock<std::mutex> lock);
-
-    private:
-        std::vector<std::shared_ptr<bbt::co::sync::CoWaiter>> m_waiters;
-    };
 
     struct ManagedTask;
     void SettleManagedTask(const ObjectId& id, std::uint64_t coroutine_id) noexcept;
@@ -622,11 +610,10 @@ private:
     /* 入站业务执行协程计数（按协程 id，支持嵌套登记），受 m_mtx 保护。 */
     std::unordered_map<std::uint64_t, std::size_t> m_inbound_coroutines;
 
-    std::deque<RegistryEntry> m_entries;
-    /**
-     * id → deque 下标
-     */
-    std::unordered_map<std::string, std::size_t> m_index;
+    std::list<RegistryEntry> m_entries;
+
+    /* id → list 迭代器（删除其余条目不失效） */
+    std::unordered_map<std::string, std::list<RegistryEntry>::iterator> m_index;
     ObserverMap m_observers;
     ObserverSubmitter m_observer_submitter_for_test;
     std::size_t m_observer_callbacks_inflight = 0;

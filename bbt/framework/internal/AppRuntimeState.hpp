@@ -1,9 +1,9 @@
-#pragma once
 /**
+ * @file
  * 应用运行时状态（机器面，internal/）：run 期持有的全部受管对象。
  *
  * 寿命契约：CoApp 只是外壳。入站 handler 闭包与出站回调各自复制本对象的
- * shared_ptr（见 InstallRpcAdmission 与 Send），不借用
+ * shared_ptr（见 CoApp 构造函数与 Send），不借用
  * CoApp 成员、不捕获 CoApp this——CoApp 先析构也不影响在途请求，在途请求
  * 自带其需要的全部对象。
  *
@@ -18,6 +18,8 @@
  * 调用方先持 m_mtx 再取本对象 mtx（单向 m_mtx → mtx）。Dispatch 只在 mtx 内
  * 取 dispatcher 本地强引用，锁外执行分发，不与 m_mtx 交互。
  */
+
+#pragma once
 
 #include <cstdint>
 #include <functional>
@@ -43,7 +45,7 @@
 
 namespace bbt::framework {
 
-class RpcEgress;
+class INetworkHost;
 class InboundDispatcher;
 
 struct AppRuntimeState : public bbt::co::CoRuntimeOnly {
@@ -56,8 +58,7 @@ struct AppRuntimeState : public bbt::co::CoRuntimeOnly {
      */
     std::shared_ptr<DynamicRouteTable> dynamic_routes;
     std::shared_ptr<RpcPolicy> rpc_policy;
-    std::shared_ptr<RpcEgress> default_egress;
-    RpcSendAppFn seam_send;
+    std::weak_ptr<INetworkHost> host;
     std::string local_identity;
 
     /**
@@ -74,8 +75,8 @@ struct AppRuntimeState : public bbt::co::CoRuntimeOnly {
     result<std::string> FindRoute(std::string_view service) const;
 
     /**
-     * 出站发送（机器面）：路由门 → 公开策略 Preflight → 默认 RpcEgress 或
-     * 测试缝发送。回调复制本对象的 shared_ptr，不捕获 CoApp this。
+     * 出站发送（机器面）：路由门 → 公开策略 Preflight → 宿主 RpcCall。
+     * 回调复制本对象的 shared_ptr，不捕获 CoApp this。
      * 真实出站可挂起当前协程，消费端经 bbt_co_await 解包。
      */
     bbt_co_async result<bbt::infra::rpc::Response> Send(

@@ -28,7 +28,7 @@
 
 已读代码表明：
 
-- `CoApp` 已装配真实 HTTP 宿主与 RPC 出站（`RpcEgress`），按服务名查静态路由；仓库已有构建入口，不应再描述为“尚无构建入口”。[L01,L02,L03]
+- `CoApp` 已装配真实网络宿主与 RPC 出站（经 `INetworkHost::RpcCall`），按服务名查静态路由；仓库已有构建入口，不应再描述为“尚无构建入口”。[L01,L02,L03]
 - `CallOptionsAdapter` 已实施父子 deadline 取最小、顶层必须有限预算和出站前过期拒绝；业务级取消由调用方按 `CoXxx` 返回值决定，不由框架提供单操作取消令牌。[L04]
 - `RequestScope` 以协程 id 维护请求上下文，非协程场景另按 thread id；需要保护这个语义，不把普通 thread_local 当请求作用域。[L05]
 - `ActorMailbox` 是一个本地单消费者 drain coroutine，handler 挂起时不释放该 Actor 的执行资格。它是执行策略，不是跨节点目录或分布式唯一 owner 的证明。[L06]

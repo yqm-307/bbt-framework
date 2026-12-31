@@ -35,7 +35,6 @@
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/framework/internal/InfraHttpHost.hpp>
 #include "TestEngineFixture.hpp"
-#include <bbt/framework/internal/RpcBridge.hpp>
 #include <bbt/framework/CoApp.hpp>
 #include <bbt/framework/Framework.hpp>
 #include <bbt/framework/internal/CoAppSeam.hpp>
@@ -198,7 +197,7 @@ struct Fixture {
                               std::chrono::milliseconds{30000}};
     std::shared_ptr<fw::InfraHttpHost> host;
     std::shared_ptr<fw::InfraHttpHost> client_runtime;
-    std::shared_ptr<fw::RpcEgress> egress;
+    std::shared_ptr<fw::InfraHttpHost> egress;
     std::shared_ptr<ServerState> server = std::make_shared<ServerState>();
     std::string endpoint;
 
@@ -348,7 +347,7 @@ struct Fixture {
         client_runtime = runtime;
         BOOST_REQUIRE(framework_test::StartTestHost(*client_runtime));
         BOOST_REQUIRE(client_runtime->has_rpc_client());
-        egress = std::make_shared<fw::RpcEgress>(client_runtime);
+        egress = client_runtime;
     }
 
     fw::result<inf::rpc::Response> Call(const inf::rpc::Request& env) {
@@ -360,7 +359,7 @@ struct Fixture {
             [state, request, target, egress = egress] {
                 inf::CallOptions options;
                 options.deadline = Clock::now() + std::chrono::seconds{10};
-                state->out.emplace(bbt_co_await egress->Call(target, request, options));
+                state->out.emplace(bbt_co_await egress->RpcCall(target, request, options));
                 state->done.store(true, std::memory_order_release);
             },
             registered);

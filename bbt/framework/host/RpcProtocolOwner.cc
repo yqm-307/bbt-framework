@@ -4,6 +4,7 @@
 
 #include <boost/scope/scope_exit.hpp>
 #include <bbt/coroutine/coroutine.hpp>
+#include <bbt/framework/internal/ErrorDomainRule.hpp>
 #include <bbt/infra/net/TcpClient.hpp>
 #include <bbt/infra/net/TcpServer.hpp>
 #include <bbt/infra/rpc/Client.hpp>
@@ -261,12 +262,21 @@ bbt_co_async result<rpc::Response> InfraHttpHost::RpcCall(
     std::shared_ptr<RpcEgressSlot> slot;
     {
         std::lock_guard<std::mutex> lock(m_state->mtx);
+        if (!m_state->rpc_client_ready)
+            return result<rpc::Response>::err(MakeError(ErrorCode::RuntimeUnavailable, "rpc egress: host client unavailable"));
         slot = m_state->rpc_egress;
     }
+    if (request.Payload().size() > m_limits.max_body_bytes)
+        return result<rpc::Response>::err(MakeError(ErrorCode::InvalidArgument, "rpc egress: request body exceeds host limit"));
     auto invoker = slot ? slot->Acquire() : std::nullopt;
     if (!invoker)
         return result<rpc::Response>::err(MakeError(ErrorCode::RuntimeUnavailable, "rpc egress: host client unavailable"));
     auto release = boost::scope::make_scope_exit([&] { slot->Release(); });
-    return bbt_co_await invoker->Call(target, request, options);
+    auto reply = bbt_co_await invoker->Call(target, request, options);
+    if (!reply) {
+        if (auto valid = ValidateErrorAtBoundary(reply.error()); !valid)
+            return result<rpc::Response>::err(std::move(valid.error()));
+    }
+    return reply;
 }
 }

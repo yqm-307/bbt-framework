@@ -3,7 +3,6 @@
 #include <atomic>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <vector>
 
 #include <bbt/framework/CoApp.hpp>
@@ -12,25 +11,17 @@
 namespace bbt::framework {
 
 class INetworkHost;
-class InfraHttpHost;
 struct AppRuntimeState;
 
 /**
  * @brief CoApp 拥有网络装配与发布簿；入站与出站回调独立持有 runtime，不借用 CoApp。
- * 同时访问发布簿和 Registry 时先取发布锁，不持锁跨协程等待。
+ * types、service_descriptions 与 pending_ordered_grants 统一由 Registry::Mutex() 保护，
+ * 避免独立发布锁；不持锁跨协程等待。
  */
 struct CoApp::NetworkState : public bbt::co::CoRuntimeOnly {
     std::weak_ptr<CoApp> self_app;
     std::vector<std::shared_ptr<const detail::RegisteredType>> types;
-    std::mutex publication_mutex;
     std::shared_ptr<INetworkHost> host;
-
-    /* 仅默认装配路径持有具体宿主。 */
-    std::shared_ptr<InfraHttpHost> default_host;
-    std::shared_ptr<bbt::infra::net::ISource> seam_network_source;
-
-    /* 测试缝不要求显式配置监听。 */
-    bool seam_host{false};
     std::shared_ptr<AppRuntimeState> runtime;
 
     /* 各次发布共享累计值；旧分发仍可在摘表后记账。 */
@@ -45,7 +36,7 @@ struct CoApp::NetworkState : public bbt::co::CoRuntimeOnly {
     std::map<ObjectId, std::shared_ptr<InboundDispatcher::ServiceDescription>> service_descriptions;
     std::map<ObjectId, PendingOrderedGrants> pending_ordered_grants;
 
-    /* 宿主启动与回滚阶段读写，不属于发布簿临界区。 */
+    /* 宿主启动与回滚阶段读写。 */
     bool network_published{false};
     std::atomic_bool network_needed{false};
 };

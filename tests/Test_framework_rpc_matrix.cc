@@ -58,7 +58,6 @@
 #include <bbt/framework/internal/InfraHttpHost.hpp>
 #include <bbt/framework/internal/CoAppSeam.hpp>
 #include "TestEngineFixture.hpp"
-#include <bbt/framework/internal/RpcBridge.hpp>
 #include <bbt/infra/common/NetworkTypes.hpp>
 #include <bbt/infra/rpc/Request.hpp>
 #include <bbt/infra/rpc/Response.hpp>
@@ -608,7 +607,7 @@ bool WaitAppState(fw::CoApp& app, fw::AppState want,
 struct ClientEnv {
     framework_test::TestEngineFixture engine;
     std::shared_ptr<fw::InfraHttpHost> rt;
-    std::shared_ptr<fw::RpcEgress> egress;
+    std::shared_ptr<fw::InfraHttpHost> egress;
 
     bool Start() {
         inf::NetworkLimits lim{};
@@ -622,7 +621,7 @@ struct ClientEnv {
             return false;
         if (!rt->has_rpc_client())
             return false;
-        egress = std::make_shared<fw::RpcEgress>(rt);
+        egress = rt;
         return true;
     }
     void Stop() {
@@ -651,7 +650,7 @@ struct ClientCallOut {
  * 的 local-min——因此各请求的 handler 期限相互独立。
  */
 std::shared_ptr<ClientCallOut> CallAsync(
-    const std::shared_ptr<fw::RpcEgress>& egress,
+    const std::shared_ptr<fw::InfraHttpHost>& egress,
     const std::string& endpoint,
     const std::string& method,
     const std::string& rid,
@@ -685,7 +684,7 @@ std::shared_ptr<ClientCallOut> CallAsync(
         [out, egress, target, env = std::move(env), budget]() mutable {
             inf::CallOptions opt;
             opt.deadline = Clock::now() + budget;
-            out->r.emplace(bbt_co_await egress->Call(target, env, opt));
+            out->r.emplace(bbt_co_await egress->RpcCall(target, env, opt));
             out->done.CountDown();
         },
         succ);

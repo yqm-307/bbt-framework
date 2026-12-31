@@ -18,7 +18,7 @@ result<void> CoApp::_ValidateNetworkConfig() const {
         return result<void>::err(MakeError(ErrorCode::InvalidArgument,
                                            "CoApp: listen host is empty"));
     const bool protocol_enabled =
-        m_net->default_host == nullptr || m_options.ListenUri().has_value() ||
+        !m_net->host->UsesDefaultProtocolGate() || m_options.ListenUri().has_value() ||
         !m_options.StaticRoutes().empty() || m_options.DynamicRoutes() != nullptr ||
         !m_options.LocalIdentity().empty();
     if (!protocol_enabled)
@@ -48,13 +48,13 @@ result<void> CoApp::_ValidateNetworkConfig() const {
 }
 
 bool CoApp::_NeedsNetwork() const noexcept {
-    return m_net->seam_host || m_options.ListenUri().has_value() ||
-           !m_options.StaticRoutes().empty() || m_options.DynamicRoutes() ||
-           !m_options.LocalIdentity().empty() || m_net->network_needed.load();
+    return (m_net->host != nullptr && !m_net->host->UsesDefaultProtocolGate()) ||
+           m_options.ListenUri().has_value() || !m_options.StaticRoutes().empty() ||
+           m_options.DynamicRoutes() || !m_options.LocalIdentity().empty() ||
+           m_net->network_needed.load();
 }
 
-result<void> CoApp::_PublishService(const ObjectId& id, InboundDispatcher& dispatcher) {
-    std::lock_guard registry_lock(m_registry->Mutex());
+result<void> CoApp::_PublishServiceLocked(const ObjectId& id, InboundDispatcher& dispatcher) {
     const auto* e = m_registry->FindEntryLocked(id);
     if (!e || e->gate_closed || (e->state != ObjectState::Running && e->state != ObjectState::Starting))
         return result<void>::ok();
@@ -67,14 +67,15 @@ result<void> CoApp::_PublishService(const ObjectId& id, InboundDispatcher& dispa
             ordered.max_cached_result_bytes});
         if (!ingress)
             return result<void>::err(std::move(ingress.error()));
-        if (auto grants_it = m_net->pending_ordered_grants.find(id);
-            grants_it != m_net->pending_ordered_grants.end() &&
+        auto& pending_grants = m_net->pending_ordered_grants;
+        if (auto grants_it = pending_grants.find(id);
+            grants_it != pending_grants.end() &&
             grants_it->second.generation == e->generation) {
             for (const auto& g : grants_it->second.grants) {
                 if (auto r = ingress.value()->GrantStream(g); !r)
                     return r;
             }
-            m_net->pending_ordered_grants.erase(grants_it);
+            pending_grants.erase(grants_it);
         }
         description->ordered_ingress = std::move(ingress.value());
     }
@@ -97,14 +98,10 @@ result<void> CoApp::_PublishService(const ObjectId& id, InboundDispatcher& dispa
 result<void> CoApp::_PublishDispatch() {
     auto dispatcher = std::make_shared<InboundDispatcher>(
         std::map<std::string, InboundDispatcher::ServiceBinding>{}, m_net->dispatcher_totals);
-    std::lock_guard publication_lock(m_net->publication_mutex);
-    std::vector<ObjectId> services;
-    {
-        std::lock_guard lock(m_registry->Mutex());
-        services = m_registry->ListIdsLocked(ObjectKind::Service, ObjectState::Running);
-    }
+    std::lock_guard lock(m_registry->Mutex());
+    const auto services = m_registry->ListIdsLocked(ObjectKind::Service, ObjectState::Running);
     for (const auto& id : services)
-        if (auto r = _PublishService(id, *dispatcher); !r)
+        if (auto r = _PublishServiceLocked(id, *dispatcher); !r)
             return r;
 
     m_net->runtime->Publish(std::move(dispatcher));
@@ -129,7 +126,7 @@ bbt_co_async result<bbt::infra::rpc::Response> CoApp::dispatch_inbound(
 bbt_co_domain_only result<void> CoApp::grant_ordered_stream(OrderedGrant grant) {
     if (auto ctx = _CheckCoContext(); !ctx)
         return ctx;
-    std::lock_guard<std::mutex> lk(m_net->publication_mutex);
+    std::lock_guard<std::mutex> lk(m_registry->Mutex());
     if (m_state.load() != AppState::Created)
         return result<void>::err(MakeError(
             ErrorCode::Closed,
@@ -149,17 +146,13 @@ bbt_co_domain_only result<void> CoApp::grant_ordered_stream(OrderedGrant grant) 
             "grant_ordered_stream: service '" + grant.service +
                 "' does not enable ordered_ingress"));
 
-    std::uint64_t generation = 0;
-    {
-        std::lock_guard<std::mutex> reg_lk(m_registry->Mutex());
-        const auto* entry = m_registry->FindEntryLocked(it->first);
-        if (!entry || entry->gate_closed || entry->state == ObjectState::InstallFailed)
-            return result<void>::err(MakeError(
-                ErrorCode::Closed,
-                "grant_ordered_stream: service '" + grant.service +
-                    "' is not eligible for grants"));
-        generation = entry->generation;
-    }
+    const auto* entry = m_registry->FindEntryLocked(it->first);
+    if (!entry || entry->gate_closed || entry->state == ObjectState::InstallFailed)
+        return result<void>::err(MakeError(
+            ErrorCode::Closed,
+            "grant_ordered_stream: service '" + grant.service +
+                "' is not eligible for grants"));
+    const std::uint64_t generation = entry->generation;
 
     auto& bucket = m_net->pending_ordered_grants[it->first];
     if (bucket.generation != generation) {
@@ -185,7 +178,7 @@ bbt_co_domain_only result<void> CoApp::grant_ordered_stream(OrderedGrant grant) 
 }
 
 std::string CoApp::BoundEndpoint() const {
-    return m_net->default_host ? m_net->default_host->bound_endpoint() : std::string{};
+    return m_net->host ? m_net->host->BoundEndpoint() : std::string{};
 }
 
 }

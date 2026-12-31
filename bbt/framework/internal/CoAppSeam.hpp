@@ -1,15 +1,17 @@
-#pragma once
 /**
+ * @file
  * CoApp 测试缝（机器面，internal/）。
  *
  * 业务路径只用 CoApp::Create(AppOptions)——宿主与出站由框架默认装配
- * （InfraHttpHost + RpcBridge + RpcEgress）。本头暴露的注入点
+ * （InfraHttpHost）。本头暴露的注入点
  * 给框架自身测试用：替换网络宿主（INetworkHost 桩）或出站发送
  * （逻辑 endpoint → 对端真实地址的解析），业务侧不出现这些参数。
  *
  * 测试缝 CoApp 只能经 MakeCoAppForTest 构造——对应的 CoApp 私有构造
  * 普通 public 业务 API 拿不到。
  */
+
+#pragma once
 
 #include <cstdint>
 #include <functional>

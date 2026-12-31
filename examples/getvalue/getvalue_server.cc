@@ -2,7 +2,7 @@
  * bbt-framework C++ framework 服务端（V2 会话入站）。
  *
  * 装配路径与业务一致：公开 CoApp（local_identity 显式、V2 入站经
- * InstallRpcAdmission）+ 公开 CoService，不使用测试缝、不提供 Binder、
+ * INetworkHost::InstallRpcHandler）+ 公开 CoService，不使用测试缝、不提供 Binder、
  * 不伪造结果。监听 loopback 动态端口，启动后写
  * 端口/元数据文件，阻塞等待 stdin EOF 后按序优雅关闭。
  *

@@ -1,32 +1,11 @@
 #include <bbt/framework/RedisNetResource.hpp>
 
-#include <chrono>
-#include <mutex>
-
+#include <bbt/framework/internal/ResourceReloadGate.hpp>
 #include <boost/scope/scope_exit.hpp>
-
-#include <bbt/coroutine/sync/CoWaiter.hpp>
 
 namespace bbt::framework {
 
-struct RedisNetResource::ReloadGate {
-    std::mutex mutex;
-    bool open = false;
-    bool reloading = false;
-    std::shared_ptr<bbt::co::sync::CoWaiter> stop_waiter;
-};
-
-namespace {
-
-constexpr auto kDefaultReloadTimeout = std::chrono::seconds{5};
-
-bbt::co::Deadline EffectiveDeadline(bbt::co::Deadline deadline) {
-    if (deadline == bbt::co::Deadline::max())
-        return std::chrono::steady_clock::now() + kDefaultReloadTimeout;
-    return deadline;
-}
-
-}
+struct RedisNetResource::ReloadGate : detail::ResourceReloadGate {};
 
 RedisNetResource::RedisNetResource(detail::ConstructKey key, Options options)
     : CoComponent(std::move(key)),
@@ -76,31 +55,20 @@ bbt_co_async result<void> RedisNetResource::CoReload(Options options, ReloadOpti
     if (!bbt::co::IsInCoroutineContext())
         return result<void>::err(MakeError(ErrorCode::InvalidContext, "Redis CoReload requires coroutine context"));
 
-    const auto effective_deadline = EffectiveDeadline(reload.Deadline());
+    const auto effective_deadline = detail::EffectiveResourceDeadline(reload.Deadline());
     if (std::chrono::steady_clock::now() >= effective_deadline)
         return result<void>::err(MakeError(ErrorCode::TimedOut, "Redis reload deadline expired"));
 
     std::shared_ptr<bbt::infra::net::ISource> source;
     {
         std::lock_guard<std::mutex> lk(m_reload_gate->mutex);
-        if (!m_reload_gate->open)
-            return result<void>::err(MakeError(ErrorCode::Closed, "Redis component is not open"));
-        if (m_reload_gate->reloading)
-            return result<void>::err(MakeError(ErrorCode::Overloaded, "Redis reload already in progress"));
-        m_reload_gate->reloading = true;
+        if (auto started = m_reload_gate->TryBeginReloadLocked(
+                "Redis component is not open", "Redis reload already in progress");
+            !started)
+            return started;
         source = m_source;
     }
-
-    auto release = boost::scope::make_scope_exit([this]() noexcept {
-        std::shared_ptr<bbt::co::sync::CoWaiter> to_notify;
-        {
-            std::lock_guard<std::mutex> lk(m_reload_gate->mutex);
-            m_reload_gate->reloading = false;
-            to_notify = m_reload_gate->stop_waiter;
-        }
-        if (to_notify)
-            to_notify->Notify();
-    });
+    detail::ResourceReloadGate::ReloadScope release{m_reload_gate};
 
     if (!IsAcceptingReload())
         return result<void>::err(MakeError(ErrorCode::Closed, "Redis component is stopping or not running"));
@@ -155,27 +123,10 @@ bbt_co_async result<void> RedisNetResource::OnStop(bbt::co::Deadline deadline) {
     }
     if (to_close)
         (void)to_close->Close();
-    if (waiter) {
-        bbt::co::WaitOptions wait;
-        wait.deadline = deadline;
-        const auto status = bbt_co_await waiter->WaitWithCallback(wait, [this, waiter] {
-            std::lock_guard<std::mutex> lk(m_reload_gate->mutex);
-            if (!m_reload_gate->reloading)
-                waiter->Notify();
-            return true;
-        });
-        std::lock_guard<std::mutex> lk(m_reload_gate->mutex);
-        if (m_reload_gate->stop_waiter == waiter)
-            m_reload_gate->stop_waiter.reset();
-        if (m_reload_gate->reloading) {
-            const auto code = status == bbt::co::WaitStatus::TimedOut
-                                  ? ErrorCode::TimedOut
-                              : status == bbt::co::WaitStatus::Cancelled
-                                  ? ErrorCode::Cancelled
-                                  : ErrorCode::RuntimeUnavailable;
-            return result<void>::err(MakeError(code, "Redis stop waiting for in-flight reload"));
-        }
-    }
+    if (auto settled = bbt_co_await m_reload_gate->CoWaitReloadSettled(
+            waiter, deadline, "Redis stop waiting for in-flight reload");
+        !settled)
+        return settled;
     {
         std::lock_guard<std::mutex> lk(m_reload_gate->mutex);
         m_source.reset();

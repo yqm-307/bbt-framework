@@ -43,16 +43,7 @@ public:
                   std::shared_ptr<detail::HostGate> host_gate = {});
     ~InfraHttpHost() noexcept override;
 
-    /**
-     * @brief 业务入口必须在任何可挂起操作之前调用 on_dispatched（同步校验或入邮箱后）。
-     *
-     * local_attempt_id 只用于本地诊断关联；0 表示没有关联标识。
-     */
-    using RpcDispatch = std::function<result<bbt::infra::rpc::Response>(
-        const bbt::infra::rpc::Request& request, const std::function<void()>& on_dispatched,
-        std::uint64_t local_attempt_id)>;
-
-    void InstallRpcHandler(RpcDispatch handler);
+    void InstallRpcHandler(RpcDispatch handler) override;
 
     bool has_rpc_client() const;
     bool has_rpc_server() const;
@@ -63,7 +54,8 @@ public:
      * 只在协程内经非拥有句柄转发；关闭时 owner 等待已接纳的调用退出。
      */
     bbt_co_async result<bbt::infra::rpc::Response> RpcCall(
-        std::string_view target, const bbt::infra::rpc::Request& request, const bbt::infra::CallOptions& options);
+        std::string_view target, const bbt::infra::rpc::Request& request,
+        const bbt::infra::CallOptions& options) override;
 
     /**
      * @brief 幂等装配拨号源；无监听地址时不装配入站角色。Start 才发布并等待共享 Engine。
@@ -81,6 +73,9 @@ public:
     std::optional<bbt::infra::Error> CloseReason() const noexcept override;
     std::optional<bbt::infra::ListenAddress> bound_address() const;
     std::string bound_endpoint() const;
+    std::string BoundEndpoint() const override { return bound_endpoint(); }
+    result<std::shared_ptr<bbt::infra::net::ISource>> BorrowNetworkSource(bool app_starting) override;
+    bool UsesDefaultProtocolGate() const noexcept override { return true; }
     std::shared_ptr<bbt::infra::net::Engine> SharedEngine() const;
     std::shared_ptr<bbt::infra::net::TcpClient> Dialer() const;
     const bbt::infra::NetworkLimits& network_limits() const noexcept { return m_limits; }

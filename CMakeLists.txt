@@ -144,7 +144,7 @@ set(BBT_FRAMEWORK_INTERNAL_HEADERS
     internal/ActorMailbox.hpp
     internal/OrderedIngress.hpp
     internal/Registry.hpp
-    internal/RpcBridge.hpp
+    internal/ResourceReloadGate.hpp
     internal/CoAppSeam.hpp
     internal/ErrorDomainRule.hpp
     internal/ObjectBase.hpp

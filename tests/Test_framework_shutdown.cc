@@ -92,7 +92,6 @@
 #include <bbt/framework/internal/ErrorDomainRule.hpp>
 #include "TestNetworkHostStub.hpp"
 #include "TestEngineFixture.hpp"
-#include <bbt/framework/internal/RpcBridge.hpp>
 
 namespace fw = bbt::framework;
 namespace co = bbt::co;
@@ -369,8 +368,8 @@ std::atomic<bool> g_inbound_hold_until_deadline{false};
 void InstallBudgetProbeHandler(const std::shared_ptr<fw::InfraHttpHost>& host,
                                const std::shared_ptr<std::shared_ptr<fw::CoApp>>& app_slot) {
     host->InstallRpcHandler(
-        [app_slot](const inf::rpc::Request& request,
-                   const std::function<void()>& dispatched, std::uint64_t)
+        [app_slot_weak = std::weak_ptr<std::shared_ptr<fw::CoApp>>(app_slot)](const inf::rpc::Request& request,
+                                                                              const std::function<void()>& dispatched, std::uint64_t)
             -> fw::result<inf::rpc::Response> {
             g_inbound_entry_ns.store(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -390,6 +389,10 @@ void InstallBudgetProbeHandler(const std::shared_ptr<fw::InfraHttpHost>& host,
              * 契约：所有可挂起动作之前释放同步派发门。
              */
             dispatched();
+            auto app_slot = app_slot_weak.lock();
+            if (!app_slot || !*app_slot)
+                return fw::result<inf::rpc::Response>::err(fw::MakeError(
+                    fw::ErrorCode::RuntimeUnavailable, "test app unavailable"));
             auto reply = fw::DispatchInboundForTest(**app_slot, request);
             if (!reply) {
                 if (auto valid = fw::ValidateErrorAtBoundary(reply.error()); !valid)
@@ -639,12 +642,16 @@ void InstallAdmissionForTest(
     const std::shared_ptr<std::shared_ptr<fw::CoApp>>& app_slot,
     std::shared_ptr<Probe> self_stop_probe = {}) {
     host->InstallRpcHandler(
-        [app_slot, probe = std::move(self_stop_probe)](const inf::rpc::Request& request,
-                                                       const std::function<void()>& dispatched, std::uint64_t)
+        [app_slot_weak = std::weak_ptr<std::shared_ptr<fw::CoApp>>(app_slot), probe = std::move(self_stop_probe)](const inf::rpc::Request& request,
+                                                                                                                  const std::function<void()>& dispatched, std::uint64_t)
             -> fw::result<inf::rpc::Response> {
             if (probe && request.Method() == "stop_self")
                 probe->dispatch_co.store(co::GetLocalCoroutineId());
             dispatched();
+            auto app_slot = app_slot_weak.lock();
+            if (!app_slot || !*app_slot)
+                return fw::result<inf::rpc::Response>::err(fw::MakeError(
+                    fw::ErrorCode::RuntimeUnavailable, "test app unavailable"));
             auto reply = fw::DispatchInboundForTest(**app_slot, request);
             if (!reply) {
                 if (auto valid = fw::ValidateErrorAtBoundary(reply.error()); !valid)
@@ -710,7 +717,7 @@ struct AppBox {
      * 调度器起来后完成——InfraHttpHost::Create 依赖已 Start 的调度器。
      */
     std::shared_ptr<fw::InfraHttpHost> egress_rt;
-    std::shared_ptr<fw::RpcEgress> egress;
+    std::shared_ptr<fw::InfraHttpHost> egress;
     std::shared_ptr<EndpointSlot> peer_ep;
     /**
      * app 由夹具与受管任务共享强持有：Register/Start/Stop 全部在受管
@@ -839,7 +846,7 @@ AppBox PrepareApp(std::chrono::milliseconds incoming_timeout,
     box.peer_ep = std::make_shared<EndpointSlot>();
     box.egress_rt = box.egress_engine->MakeHost(
         limits, inf::ListenAddress{"127.0.0.1", 0}, "shutdown-egress");
-    box.egress = std::make_shared<fw::RpcEgress>(box.egress_rt);
+    box.egress = box.egress_rt;
     InstallAdmissionForTest(box.host, box.app_slot);
     if (configure_fn)
         configure_fn(box);
@@ -865,10 +872,15 @@ AppBox PrepareApp(std::chrono::milliseconds incoming_timeout,
                  * 形态）；路由门（服务名白名单）仍完整生效。出站是真实 V2 Call。
                  */
                 fw::RpcSendAppFn send =
-                    [eps, egress](std::string_view target,
-                                  const inf::rpc::Request& env,
-                                  const inf::CallOptions& o)
+                    [eps, egress_weak = std::weak_ptr<fw::InfraHttpHost>(egress)](std::string_view target,
+                                                                                  const inf::rpc::Request& env,
+                                                                                  const inf::CallOptions& o)
                     -> fw::result<inf::rpc::Response> {
+                    auto egress = egress_weak.lock();
+                    if (!egress)
+                        return fw::result<inf::rpc::Response>::err(fw::MakeError(
+                            fw::ErrorCode::RuntimeUnavailable,
+                            "egress host unavailable"));
                     std::string ep(target);
                     constexpr std::string_view kScheme = "tcp://";
                     if (ep.rfind(kScheme, 0) == 0)
@@ -879,7 +891,7 @@ AppBox PrepareApp(std::chrono::milliseconds incoming_timeout,
                         return fw::result<inf::rpc::Response>::err(fw::MakeError(
                             fw::ErrorCode::RuntimeUnavailable,
                             "egress peer endpoint not installed"));
-                    return bbt_co_await egress->Call("tcp://" + ep, env, o);
+                    return bbt_co_await egress->RpcCall("tcp://" + ep, env, o);
                 };
                 try {
                     *app_slot = fw::MakeCoAppForTest(
@@ -950,7 +962,7 @@ AppBox StartApp(std::chrono::milliseconds incoming_timeout,
 struct TestClient {
     std::unique_ptr<framework_test::TestEngineFixture> engine = std::make_unique<framework_test::TestEngineFixture>();
     std::shared_ptr<fw::InfraHttpHost> rt;
-    std::shared_ptr<fw::RpcEgress> egress;
+    std::shared_ptr<fw::InfraHttpHost> egress;
 
     TestClient() = default;
     TestClient(TestClient&&) = default;
@@ -971,7 +983,7 @@ TestClient StartClient(inf::NetworkLimits limits) {
     c.rt = rt;
     BOOST_REQUIRE(framework_test::StartTestHost(*c.rt));
     BOOST_REQUIRE(c.rt->has_rpc_client());
-    c.egress = std::make_shared<fw::RpcEgress>(c.rt);
+    c.egress = c.rt;
     return c;
 }
 
@@ -1078,13 +1090,13 @@ fw::result<std::int32_t> DecodeReply(
  * 在协程内向被测 app 发一条 V2 Call（Client::Call 是协程阻塞调用）。
  */
 fw::result<inf::rpc::Response> SendRpc(
-    const std::shared_ptr<fw::RpcEgress>& egress,
+    const std::shared_ptr<fw::InfraHttpHost>& egress,
     const std::string& endpoint,
     const inf::rpc::Request& env,
     std::chrono::milliseconds budget) {
     inf::CallOptions o;
     o.deadline = Clock::now() + budget;
-    return bbt_co_await egress->Call("tcp://" + endpoint, env, o);
+    return bbt_co_await egress->RpcCall("tcp://" + endpoint, env, o);
 }
 
 /**
@@ -2265,13 +2277,17 @@ private:
 void InstallHopProbeHandler(const std::shared_ptr<fw::InfraHttpHost>& host,
                             const std::shared_ptr<std::shared_ptr<fw::CoApp>>& app_slot) {
     host->InstallRpcHandler(
-        [app_slot](const inf::rpc::Request& request,
-                   const std::function<void()>& dispatched, std::uint64_t)
+        [app_slot_weak = std::weak_ptr<std::shared_ptr<fw::CoApp>>(app_slot)](const inf::rpc::Request& request,
+                                                                              const std::function<void()>& dispatched, std::uint64_t)
             -> fw::result<inf::rpc::Response> {
             if (g_hop)
                 g_hop->RecordIngress(request.Service(), request.Method(),
                                      request.Context().deadline, Clock::now());
             dispatched();
+            auto app_slot = app_slot_weak.lock();
+            if (!app_slot || !*app_slot)
+                return fw::result<inf::rpc::Response>::err(fw::MakeError(
+                    fw::ErrorCode::RuntimeUnavailable, "test app unavailable"));
             return fw::DispatchInboundForTest(**app_slot, request);
         });
 }
@@ -2281,13 +2297,17 @@ void InstallHopProbeHandler(const std::shared_ptr<fw::InfraHttpHost>& host,
  * 之前记录生产 ResolveCallDeadline 已解析的出站期限（观测点），并记录发起时刻。
  */
 fw::RpcSendAppFn HopSeamSend(std::shared_ptr<EndpointSlot> eps,
-                             std::shared_ptr<fw::RpcEgress> egress) {
-    return [eps, egress](std::string_view target,
-                         const inf::rpc::Request& env,
-                         const inf::CallOptions& o)
+                             std::shared_ptr<fw::InfraHttpHost> egress) {
+    return [eps, egress_weak = std::weak_ptr<fw::InfraHttpHost>(std::move(egress))](std::string_view target,
+                                                                                    const inf::rpc::Request& env,
+                                                                                    const inf::CallOptions& o)
                -> fw::result<inf::rpc::Response> {
         if (g_hop)
             g_hop->SetAdapted(o.deadline);
+        auto egress = egress_weak.lock();
+        if (!egress)
+            return fw::result<inf::rpc::Response>::err(
+                fw::MakeError(fw::ErrorCode::RuntimeUnavailable, "hop egress host unavailable"));
         std::string ep(target);
         constexpr std::string_view kScheme = "tcp://";
         if (ep.rfind(kScheme, 0) == 0)
@@ -2297,7 +2317,7 @@ fw::RpcSendAppFn HopSeamSend(std::shared_ptr<EndpointSlot> eps,
         if (ep.empty())
             return fw::result<inf::rpc::Response>::err(
                 fw::MakeError(fw::ErrorCode::RuntimeUnavailable, "hop egress self endpoint not installed"));
-        return bbt_co_await egress->Call("tcp://" + ep, env, o);
+        return bbt_co_await egress->RpcCall("tcp://" + ep, env, o);
     };
 }
 
@@ -2313,7 +2333,7 @@ AppBox PrepareHopApp(std::chrono::milliseconds incoming_timeout, std::chrono::mi
         limits, inf::ListenAddress{"127.0.0.1", 0}, "hop-server");
     box.egress_rt = box.egress_engine->MakeHost(
         limits, inf::ListenAddress{"127.0.0.1", 0}, "hop-egress");
-    box.egress = std::make_shared<fw::RpcEgress>(box.egress_rt);
+    box.egress = box.egress_rt;
     /**
      * 本夹具承载「自身 endpoint」
      */
@@ -2636,7 +2656,7 @@ BOOST_AUTO_TEST_CASE(v2_egress_body_limit_rejected_remote_untouched) {
      * 纯出站宿主：不监听
      */
     BOOST_REQUIRE(framework_test::StartTestHost(*caller.rt));
-    caller.egress = std::make_shared<fw::RpcEgress>(caller.rt);
+    caller.egress = caller.rt;
 
     auto env = MakeEnv("budget", "probe", "t12-big", 7);
     env.SetPayload(std::vector<std::uint8_t>(2048, 0x42));

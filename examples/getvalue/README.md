@@ -102,9 +102,9 @@ bbt_co_await app->CoStop();
 框架侧（V2 唯一消费面）：
 - `bbt/framework/Object.hpp`：`AppOptions::SetLocalIdentity`
   （必填，映射 `rpc::ClientOptions::SetLocalIdentity`）；无 profile/旧桥选择；
-- `bbt/framework/internal/RpcBridge.hpp`：
-  `InstallRpcAdmission`（`rpc::AdmissionHandler` → 框架有界队列/worker）与
-  `RpcEgress`（`rpc::CoRpcClient::Call/Send`）；
+- `bbt/framework/internal/NetworkHost.hpp` / `InfraHttpHost`：
+  `InstallRpcHandler`（`rpc::AdmissionHandler` → 框架有界队列/worker）与
+  `RpcCall`（`rpc::CoRpcClient::Call`）；
 - `bbt/framework/RpcMethods.hpp` + `internal/MethodTable.hpp`：
   `ProtoMethod` 声明糖，schema 取自 descriptor；
 - `bbt/framework/CMakeLists.txt`：`bbt::infra_rpc_net`（V2 单一 target）是
@@ -219,7 +219,7 @@ fail 并回收自有进程）。
   process-global。**512KB 只范围化覆盖本示例负载**；框架默认 12KB 栈对任意
   protobuf 业务（更大/更深嵌套 payload）不保证安全，属框架层待办。本切片未新增
   CoApp 栈配置层、未改默认 runtime。
-- **出站**：`RpcEgress` 经 `rpc::CoRpcClient::Call` 走同一条 V2 会话
+- **出站**：`INetworkHost::RpcCall` 经 `rpc::CoRpcClient::Call` 走同一条 V2 会话
   （`SessionFrame`），发起 I/O 前按本地 deadline 收紧
   `remaining_budget_ms`（过期 → TimedOut 无 I/O），回复校验
   `request_id`/`response_schema` 并保留 Error（含 `OutcomeUnknown`）；
@@ -250,8 +250,8 @@ fail 并回收自有进程）。
 | C++ 声明 | `fw::ProtoMethod<&Svc::GetValue, Req, Resp>("GetValue")` |
 | 业务 API | `CoRpcReq::ParseProto<T>()` / `CoRpcResp::FromProto(msg)` |
 | 会话身份 | `AppOptions::SetLocalIdentity`（必填，peer 必须互异） |
-| 入站装配 | 框架默认 `InstallRpcAdmission`（`rpc::AdmissionHandler` → 分发器） |
-| 出站 | `RpcEgress::Call/Send`（`rpc::CoRpcClient`，同一 V2 会话） |
+| 入站装配 | 框架默认 `INetworkHost::InstallRpcHandler`（`rpc::AdmissionHandler` → 分发器） |
+| 出站 | `INetworkHost::RpcCall`（`rpc::CoRpcClient`，同一 V2 会话） |
 | typed 出站调用 | `bbt_co_await service.call<Req, Resp>(service_name, method, req, ...)`（schema 由 descriptor 推导；受管协程内） |
 | wire | infra V2 `SessionFrame`（`session_frame.proto`）+ u32be 分帧 + Hello/HelloAck |
 | 运行/验收 | ctest `examples.getvalue.xlang`、`framework.getvalue_codec` |

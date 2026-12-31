@@ -37,7 +37,6 @@
 #include <bbt/framework/HostRuntime.hpp>
 #include <bbt/framework/internal/AppRuntimeState.hpp>
 #include <bbt/framework/internal/InboundDispatcher.hpp>
-#include <bbt/framework/internal/RpcBridge.hpp>
 #include <bbt/infra/rpc/Request.hpp>
 #include <bbt/infra/rpc/Response.hpp>
 
@@ -302,15 +301,6 @@ BOOST_AUTO_TEST_CASE(single_api_surface_compiles_and_is_usable) {
     BOOST_CHECK_EQUAL(response.RequestId(), "rid-1");
     BOOST_CHECK_EQUAL(response.Service(), "svc.echo");
     BOOST_CHECK(response.Payload().empty());
-
-    /**
-     * 安装入口与出站入口都是唯一 API 名字（类型可用即证明头已就位）。
-     */
-    using AdmissionFn = void (*)(fw::InfraHttpHost&,
-                                 std::shared_ptr<fw::AppRuntimeState>);
-    AdmissionFn admission = static_cast<AdmissionFn>(&fw::InstallRpcAdmission);
-    BOOST_CHECK(admission != nullptr);
-    BOOST_CHECK(sizeof(fw::RpcEgress) > 0);
 }
 
 /**
@@ -338,14 +328,14 @@ BOOST_AUTO_TEST_CASE(legacy_bridge_headers_are_gone) {
     BOOST_CHECK(!fs::exists(root / "bbt/framework/Address.hpp"));
     BOOST_CHECK(!fs::exists(root / "bbt/framework/__TObject.hpp"));
     BOOST_CHECK(!fs::exists(root / "bbt/framework/host/HttpProtocolOwner.cc"));
+    BOOST_CHECK(!fs::exists(root / "bbt/framework/internal/RpcBridge.hpp"));
+    BOOST_CHECK(!fs::exists(root / "bbt/framework/host/RpcBridge.cc"));
 
     /**
      * 唯一聚合头与新接线在场。
      */
     BOOST_CHECK(fs::exists(root / "bbt/framework/Framework.hpp"));
     BOOST_CHECK(fs::exists(root / "bbt/framework/internal/NetworkHost.hpp"));
-    BOOST_CHECK(fs::exists(root / "bbt/framework/internal/RpcBridge.hpp"));
-    BOOST_CHECK(fs::exists(root / "bbt/framework/host/RpcBridge.cc"));
 }
 
 /**

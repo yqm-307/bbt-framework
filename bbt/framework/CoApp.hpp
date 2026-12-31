@@ -14,6 +14,7 @@
 #include <string_view>
 #include <type_traits>
 #include <typeinfo>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -453,7 +454,17 @@ private:
         void (*destroy)(CoComponent*));
     bbt_co_async result<ObjectHandle> _InstallServiceImpl(
         const detail::RegisteredType& type, std::string name, ServiceOptions options);
-    bbt_co_async result<void> _CloseService(const ObjectId& id, bbt::co::Deadline deadline, bool uninstall);
+    class ComponentClosePass;
+    class ServiceCloseBatch;
+    bbt_co_async result<void> _StopServicePhase(const ObjectId& id, bbt::co::Deadline deadline,
+                                                bool uninstall, bool retain,
+                                                bool record_pending_on_busy,
+                                                ServiceCloseBatch& batch);
+    bbt_co_async result<void> _FinishServicePhase(const ObjectId& id, bbt::co::Deadline deadline,
+                                                  const char* operation, ObjectState incomplete_state,
+                                                  std::optional<Error> owned_failure = std::nullopt);
+    bbt_co_async result<void> _CloseService(const ObjectId& id, bbt::co::Deadline deadline,
+                                            bool uninstall);
     result<ObjectHandle> _FindServiceImpl(std::string_view name, const std::type_info* type) const;
 
     template <class T, class Base>
@@ -468,6 +479,7 @@ private:
     bbt_co_async result<ObjectHandle> _CreateServiceImpl(
         result<std::shared_ptr<const detail::RegisteredType>> type, std::string name, ServiceOptions options);
 
+    result<detail::RegistryEntry*> _ValidateMutableSubjectLocked(const ObjectHandle& subject, const char* op);
     result<void> _BindRoleImpl(const ObjectHandle& subject, std::string_view role,
                                const ObjectHandle& target_handle);
     result<void> _UnbindRoleImpl(const ObjectHandle& subject, std::string_view slot);
@@ -529,7 +541,7 @@ private:
     bool _NeedsNetwork() const noexcept;
     result<void> _PublishDispatch();
     bbt_co_async result<void> _StartNetworkPhase(bbt::co::Deadline deadline);
-    result<void> _PublishService(const ObjectId& id, InboundDispatcher& dispatcher);
+    result<void> _PublishServiceLocked(const ObjectId& id, InboundDispatcher& dispatcher);
     bbt_co_domain_only result<void> _PublishComponentMethod(const ObjectHandle& service, RpcMethod method);
     result<detail::RegistryEntry*> _ResolvePublicationServiceLocked(const ObjectHandle& service) const;
     result<void> _ValidateRoleTypeLocked(const CoServiceBase& service, const TypeInfo* type_info,
@@ -538,7 +550,7 @@ private:
     bbt_co_async bool _CloseNetwork(bbt::co::Deadline deadline, Error reason);
 
     /**
-     * 入站分发入口（机器面）：由入站线桥（InstallRpcAdmission）在
+     * 入站分发入口（机器面）：由宿主 RPC 接纳回调在
      * 受管协程内调用；未启动/已收束 → err(RuntimeUnavailable)。
      * 业务不直接调用本入口。
      */
@@ -557,13 +569,6 @@ private:
      * LifecycleFailure 并继续。
      */
     bbt_co_async void _StopAll(bbt::co::Deadline deadline);
-    bbt_co_async result<void> _DestroyService(const ObjectId& id,
-                                              bbt::co::Deadline deadline,
-                                              bool uninstall = false, bool retain = false,
-                                              bool record_pending_on_busy = false);
-    bbt_co_async result<void> _FinishService(const ObjectId& id, bbt::co::Deadline deadline,
-                                             const char* operation, ObjectState incomplete_state);
-    class ComponentClosePass;
 
     bbt_co_async result<void> _DestroyComponent(const ObjectId& id,
                                                 bbt::co::Deadline deadline, bool uninstall = false, bool retain = false,

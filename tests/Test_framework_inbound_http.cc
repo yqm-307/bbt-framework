@@ -111,7 +111,6 @@
 #include "TestNetworkHostStub.hpp"
 #include "TestEngineFixture.hpp"
 #include <bbt/framework/internal/Registry.hpp>
-#include <bbt/framework/internal/RpcBridge.hpp>
 
 namespace fw = bbt::framework;
 namespace co = bbt::co;
@@ -878,9 +877,9 @@ struct AppBox {
      * self-connection 被拒。
      */
     std::shared_ptr<fw::InfraHttpHost> egress_rt;
-    std::shared_ptr<fw::RpcEgress> egress;
+    std::shared_ptr<fw::InfraHttpHost> egress;
     std::shared_ptr<fw::InfraHttpHost> client_rt;
-    std::shared_ptr<fw::RpcEgress> client;
+    std::shared_ptr<fw::InfraHttpHost> client;
     std::string endpoint;
     /**
      * CoApp 由夹具与在途派发任务共享强持有：DispatchDirect 超预算返回后
@@ -1006,10 +1005,14 @@ void InstallAdmissionForTest(
     const std::shared_ptr<fw::InfraHttpHost>& host,
     const std::shared_ptr<std::shared_ptr<fw::CoApp>>& app_slot) {
     host->InstallRpcHandler(
-        [app_slot](const inf::rpc::Request& request,
-                   const std::function<void()>& dispatched, std::uint64_t)
+        [app_slot_weak = std::weak_ptr<std::shared_ptr<fw::CoApp>>(app_slot)](const inf::rpc::Request& request,
+                                                                              const std::function<void()>& dispatched, std::uint64_t)
             -> fw::result<inf::rpc::Response> {
             dispatched();
+            auto app_slot = app_slot_weak.lock();
+            if (!app_slot || !*app_slot)
+                return fw::result<inf::rpc::Response>::err(fw::MakeError(
+                    fw::ErrorCode::RuntimeUnavailable, "test app unavailable"));
             auto reply = fw::DispatchInboundForTest(**app_slot, request);
             if (!reply) {
                 if (auto valid = fw::ValidateErrorAtBoundary(reply.error()); !valid)
@@ -1050,17 +1053,24 @@ AppBox StartApp(std::chrono::milliseconds incoming_timeout,
      * 之后的 Create/Start）；RpcEgress 只保存宿主引用，可先构造。
      */
     box.egress_rt = egress_rt;
-    box.egress = std::make_shared<fw::RpcEgress>(egress_rt);
+    box.egress = egress_rt;
 
     fw::RpcSendAppFn send =
-        [host, egress = box.egress](std::string_view target,
-                                    const inf::rpc::Request& env,
-                                    const inf::CallOptions& o)
+        [host_weak = std::weak_ptr<fw::InfraHttpHost>(host),
+         egress_weak = std::weak_ptr<fw::InfraHttpHost>(box.egress)](std::string_view target,
+                                                                     const inf::rpc::Request& env,
+                                                                     const inf::CallOptions& o)
         -> fw::result<inf::rpc::Response> {
         if (g_probe) {
             g_probe->egress_calls.fetch_add(1, std::memory_order_acq_rel);
             g_probe->SetEgressDeadline(o.deadline);
         }
+        auto host = host_weak.lock();
+        auto egress = egress_weak.lock();
+        if (!host || !egress)
+            return fw::result<inf::rpc::Response>::err(fw::MakeError(
+                fw::ErrorCode::RuntimeUnavailable,
+                "egress host unavailable"));
         std::string ep(target);
         constexpr std::string_view kScheme = "tcp://";
         if (ep.rfind(kScheme, 0) == 0)
@@ -1071,7 +1081,7 @@ AppBox StartApp(std::chrono::milliseconds incoming_timeout,
             return fw::result<inf::rpc::Response>::err(fw::MakeError(
                 fw::ErrorCode::RuntimeUnavailable,
                 "egress self endpoint not installed"));
-        return bbt_co_await egress->Call("tcp://" + ep, env, o);
+        return bbt_co_await egress->RpcCall("tcp://" + ep, env, o);
     };
 
     /**
@@ -1153,7 +1163,7 @@ AppBox StartApp(std::chrono::milliseconds incoming_timeout,
     box.client_rt = crt;
     BOOST_REQUIRE(framework_test::StartTestHost(*box.client_rt));
     BOOST_REQUIRE(box.client_rt->has_rpc_client());
-    box.client = std::make_shared<fw::RpcEgress>(box.client_rt);
+    box.client = box.client_rt;
 
     /**
      * 出站宿主同样在调度器启动后启动 RPC owner，并与 app 宿主使用不同 identity。
@@ -1204,13 +1214,13 @@ void StopApp(AppBox& box) {
  * 客户端发送一条 V2 Call 并等回包；在协程内调用。
  */
 fw::result<inf::rpc::Response> SendRpc(
-    const std::shared_ptr<fw::RpcEgress>& egress,
+    const std::shared_ptr<fw::InfraHttpHost>& egress,
     const std::string& endpoint,
     const inf::rpc::Request& env,
     std::chrono::milliseconds budget) {
     inf::CallOptions o;
     o.deadline = Clock::now() + budget;
-    return bbt_co_await egress->Call("tcp://" + endpoint, env, o);
+    return bbt_co_await egress->RpcCall("tcp://" + endpoint, env, o);
 }
 
 /**

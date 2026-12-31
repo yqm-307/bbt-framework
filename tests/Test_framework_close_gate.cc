@@ -81,7 +81,6 @@
 #include <bbt/framework/CoApp.hpp>
 #include <bbt/framework/Framework.hpp>
 #include <bbt/framework/internal/CoAppSeam.hpp>
-#include <bbt/framework/internal/RpcBridge.hpp>
 
 namespace fw = bbt::framework;
 namespace inf = bbt::infra;
@@ -228,7 +227,7 @@ inf::rpc::Request MakeRequest(std::string rid,
 struct CallerRuntime {
     framework_test::TestEngineFixture engine;
     std::shared_ptr<fw::InfraHttpHost> rt;
-    std::shared_ptr<fw::RpcEgress> egress;
+    std::shared_ptr<fw::InfraHttpHost> egress;
     std::string endpoint;
 
     void Start(std::string identity) {
@@ -236,7 +235,7 @@ struct CallerRuntime {
             Limits(), inf::ListenAddress{"127.0.0.1", 0}, std::move(identity));
         BOOST_REQUIRE(framework_test::StartTestHost(*rt));
         BOOST_REQUIRE(rt->has_rpc_client());
-        egress = std::make_shared<fw::RpcEgress>(rt);
+        egress = rt;
     }
     void Stop() {
         if (rt)
@@ -249,7 +248,7 @@ struct CallerRuntime {
 /**
  * 控制线程发起一次真实 V2 Call 并限时等待结果。
  */
-fw::result<inf::rpc::Response> Call(const std::shared_ptr<fw::RpcEgress>& egress,
+fw::result<inf::rpc::Response> Call(const std::shared_ptr<fw::InfraHttpHost>& egress,
                                     const std::string& endpoint,
                                     const inf::rpc::Request& request,
                                     std::chrono::milliseconds budget = 5s) {
@@ -266,7 +265,7 @@ fw::result<inf::rpc::Response> Call(const std::shared_ptr<fw::RpcEgress>& egress
             try {
                 inf::CallOptions options;
                 options.deadline = Clock::now() + budget;
-                st->out.emplace(bbt_co_await egress->Call(target, request, options));
+                st->out.emplace(bbt_co_await egress->RpcCall(target, request, options));
             } catch (...) {
                 st->eptr = std::current_exception();
             }
@@ -426,7 +425,7 @@ BOOST_AUTO_TEST_CASE(stop_accepting_closes_gate_rejects_late_entrant) {
             inf::CallOptions options;
             options.deadline = Clock::now() + 30s;
             st->entered.emplace(
-                bbt_co_await egress->Call("tcp://" + endpoint, MakeRequest("rid-1"), options));
+                bbt_co_await egress->RpcCall("tcp://" + endpoint, MakeRequest("rid-1"), options));
             st->first_done.Down();
         },
         first_registered);
@@ -740,7 +739,7 @@ BOOST_AUTO_TEST_CASE(late_handler_waitstopped_failure_then_recover) {
             inf::CallOptions options;
             options.deadline = Clock::now() + 30s;
             st->out.emplace(
-                bbt_co_await egress->Call("tcp://" + endpoint, MakeRequest("t6-1"), options));
+                bbt_co_await egress->RpcCall("tcp://" + endpoint, MakeRequest("t6-1"), options));
             st->done.Down();
         },
         succ);
@@ -866,7 +865,7 @@ BOOST_AUTO_TEST_CASE(close_with_paused_handler_returns_without_waiting) {
             inf::CallOptions options;
             options.deadline = Clock::now() + 5s;
             auto ignored =
-                bbt_co_await egress->Call("tcp://" + endpoint, MakeRequest("t8-1"), options);
+                bbt_co_await egress->RpcCall("tcp://" + endpoint, MakeRequest("t8-1"), options);
             (void)ignored;
         },
         registered);
