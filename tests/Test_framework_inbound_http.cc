@@ -1005,10 +1005,14 @@ void InstallAdmissionForTest(
     const std::shared_ptr<fw::InfraHttpHost>& host,
     const std::shared_ptr<std::shared_ptr<fw::CoApp>>& app_slot) {
     host->InstallRpcHandler(
-        [app_slot](const inf::rpc::Request& request,
-                   const std::function<void()>& dispatched, std::uint64_t)
+        [app_slot_weak = std::weak_ptr<std::shared_ptr<fw::CoApp>>(app_slot)](const inf::rpc::Request& request,
+                                                                              const std::function<void()>& dispatched, std::uint64_t)
             -> fw::result<inf::rpc::Response> {
             dispatched();
+            auto app_slot = app_slot_weak.lock();
+            if (!app_slot || !*app_slot)
+                return fw::result<inf::rpc::Response>::err(fw::MakeError(
+                    fw::ErrorCode::RuntimeUnavailable, "test app unavailable"));
             auto reply = fw::DispatchInboundForTest(**app_slot, request);
             if (!reply) {
                 if (auto valid = fw::ValidateErrorAtBoundary(reply.error()); !valid)

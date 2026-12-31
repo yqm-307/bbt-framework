@@ -368,8 +368,8 @@ std::atomic<bool> g_inbound_hold_until_deadline{false};
 void InstallBudgetProbeHandler(const std::shared_ptr<fw::InfraHttpHost>& host,
                                const std::shared_ptr<std::shared_ptr<fw::CoApp>>& app_slot) {
     host->InstallRpcHandler(
-        [app_slot](const inf::rpc::Request& request,
-                   const std::function<void()>& dispatched, std::uint64_t)
+        [app_slot_weak = std::weak_ptr<std::shared_ptr<fw::CoApp>>(app_slot)](const inf::rpc::Request& request,
+                                                                              const std::function<void()>& dispatched, std::uint64_t)
             -> fw::result<inf::rpc::Response> {
             g_inbound_entry_ns.store(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -389,6 +389,10 @@ void InstallBudgetProbeHandler(const std::shared_ptr<fw::InfraHttpHost>& host,
              * 契约：所有可挂起动作之前释放同步派发门。
              */
             dispatched();
+            auto app_slot = app_slot_weak.lock();
+            if (!app_slot || !*app_slot)
+                return fw::result<inf::rpc::Response>::err(fw::MakeError(
+                    fw::ErrorCode::RuntimeUnavailable, "test app unavailable"));
             auto reply = fw::DispatchInboundForTest(**app_slot, request);
             if (!reply) {
                 if (auto valid = fw::ValidateErrorAtBoundary(reply.error()); !valid)
@@ -638,12 +642,16 @@ void InstallAdmissionForTest(
     const std::shared_ptr<std::shared_ptr<fw::CoApp>>& app_slot,
     std::shared_ptr<Probe> self_stop_probe = {}) {
     host->InstallRpcHandler(
-        [app_slot, probe = std::move(self_stop_probe)](const inf::rpc::Request& request,
-                                                       const std::function<void()>& dispatched, std::uint64_t)
+        [app_slot_weak = std::weak_ptr<std::shared_ptr<fw::CoApp>>(app_slot), probe = std::move(self_stop_probe)](const inf::rpc::Request& request,
+                                                                                                                  const std::function<void()>& dispatched, std::uint64_t)
             -> fw::result<inf::rpc::Response> {
             if (probe && request.Method() == "stop_self")
                 probe->dispatch_co.store(co::GetLocalCoroutineId());
             dispatched();
+            auto app_slot = app_slot_weak.lock();
+            if (!app_slot || !*app_slot)
+                return fw::result<inf::rpc::Response>::err(fw::MakeError(
+                    fw::ErrorCode::RuntimeUnavailable, "test app unavailable"));
             auto reply = fw::DispatchInboundForTest(**app_slot, request);
             if (!reply) {
                 if (auto valid = fw::ValidateErrorAtBoundary(reply.error()); !valid)
@@ -2269,13 +2277,17 @@ private:
 void InstallHopProbeHandler(const std::shared_ptr<fw::InfraHttpHost>& host,
                             const std::shared_ptr<std::shared_ptr<fw::CoApp>>& app_slot) {
     host->InstallRpcHandler(
-        [app_slot](const inf::rpc::Request& request,
-                   const std::function<void()>& dispatched, std::uint64_t)
+        [app_slot_weak = std::weak_ptr<std::shared_ptr<fw::CoApp>>(app_slot)](const inf::rpc::Request& request,
+                                                                              const std::function<void()>& dispatched, std::uint64_t)
             -> fw::result<inf::rpc::Response> {
             if (g_hop)
                 g_hop->RecordIngress(request.Service(), request.Method(),
                                      request.Context().deadline, Clock::now());
             dispatched();
+            auto app_slot = app_slot_weak.lock();
+            if (!app_slot || !*app_slot)
+                return fw::result<inf::rpc::Response>::err(fw::MakeError(
+                    fw::ErrorCode::RuntimeUnavailable, "test app unavailable"));
             return fw::DispatchInboundForTest(**app_slot, request);
         });
 }

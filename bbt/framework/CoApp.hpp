@@ -458,7 +458,8 @@ private:
     class ServiceCloseBatch;
     bbt_co_async result<void> _StopServicePhase(const ObjectId& id, bbt::co::Deadline deadline,
                                                 bool uninstall, bool retain,
-                                                bool record_pending_on_busy);
+                                                bool record_pending_on_busy,
+                                                ServiceCloseBatch& batch);
     bbt_co_async result<void> _FinishServicePhase(const ObjectId& id, bbt::co::Deadline deadline,
                                                   const char* operation, ObjectState incomplete_state,
                                                   std::optional<Error> owned_failure = std::nullopt);

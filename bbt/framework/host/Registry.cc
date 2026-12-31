@@ -1016,8 +1016,8 @@ bbt_co_domain_only void Registry::UnbindLocked(RegistryEntry& target,
 }
 
 bbt_co_domain_only void Registry::RemoveSubjectBindingsLocked(const ObjectId& subject_id) {
-    if (auto* subject = FindEntryLocked(subject_id)) {
-        if (auto* base = EntryObjectBase(*subject))
+    if (auto it = m_index.find(subject_id); it != m_index.end()) {
+        if (auto* base = EntryObjectBase(*it->second))
             std::atomic_store(&base->m_bound_components, std::shared_ptr<const detail::BoundComponentTable>{});
     }
     for (auto& target : m_entries) {
@@ -1338,16 +1338,16 @@ result<RegistryEntry*> Registry::BeginDestroyLocked(std::string_view id, bool re
 bbt_co_domain_only std::pair<std::shared_ptr<void>,
                              ObserverEvents>
 Registry::FinishDestroyLocked(RegistryEntry& e) {
-    auto events = SetStateLocked(e, ObjectState::Destroyed);
-    RemoveSubjectBindingsLocked(e.id);
     std::vector<std::pair<ObjectId, std::string>> to_unbind;
     to_unbind.reserve(e.bindings.size());
     for (const auto& binding : e.bindings)
         to_unbind.emplace_back(binding.subject_id, binding.slot);
     for (const auto& [subject_id, slot] : to_unbind) {
-        if (auto* subject = FindEntryLocked(subject_id))
-            UnbindLocked(e, *subject, slot);
+        if (auto it = m_index.find(subject_id); it != m_index.end())
+            UnbindLocked(e, *it->second, slot);
     }
+    RemoveSubjectBindingsLocked(e.id);
+    auto events = SetStateLocked(e, ObjectState::Destroyed);
     std::shared_ptr<void> obj;
     if (auto idx_it = m_index.find(e.id); idx_it != m_index.end()) {
         auto entry_it = idx_it->second;

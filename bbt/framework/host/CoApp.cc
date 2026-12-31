@@ -1485,9 +1485,7 @@ bbt_co_async void CoApp::_RollbackStart(const std::vector<ObjectId>& started,
         ServiceCloseBatch batch(*m_registry, ObjectState::StopIncomplete);
         batch.Reserve(services.size());
         for (const auto& id : services) {
-            if (bbt_co_await _StopServicePhase(id, deadline, false, false, false))
-                batch.Add(id);
-            else
+            if (!(bbt_co_await _StopServicePhase(id, deadline, false, false, false, batch)))
                 incomplete = true;
         }
         ComponentClosePass pass(deps);
@@ -1523,10 +1521,8 @@ bbt_co_async void CoApp::_StopAll(bbt::co::Deadline deadline) {
 
     ServiceCloseBatch batch(*m_registry, ObjectState::StopIncomplete);
     batch.Reserve(svcs.size());
-    for (const auto& id : svcs) {
-        if (bbt_co_await _StopServicePhase(id, deadline, false, false, true))
-            batch.Add(id);
-    }
+    for (auto it = svcs.rbegin(); it != svcs.rend(); ++it)
+        (void)bbt_co_await _StopServicePhase(*it, deadline, false, false, true, batch);
     ComponentClosePass pass(deps);
     (void)bbt_co_await pass.RunScoped(*this, scoped, deadline, batch.Ids(), true);
     (void)bbt_co_await batch.FinishAll(*this, deadline, "stop");
@@ -2223,7 +2219,8 @@ bbt_co_async result<void> CoApp::CoUninstall(const ObjectHandle& handle, const L
 
 bbt_co_async result<void> CoApp::_StopServicePhase(const ObjectId& id, bbt::co::Deadline deadline,
                                                    bool uninstall, bool retain,
-                                                   bool record_pending_on_busy) {
+                                                   bool record_pending_on_busy,
+                                                   ServiceCloseBatch& batch) {
     const char* operation = uninstall ? "uninstall" : "stop";
     const auto incomplete = uninstall ? ObjectState::UninstallIncomplete : ObjectState::StopIncomplete;
     bool acquired = false;
@@ -2265,6 +2262,8 @@ bbt_co_async result<void> CoApp::_StopServicePhase(const ObjectId& id, bbt::co::
         acquired = false;
         return r;
     }
+    batch.Add(id);
+    acquired = false;
     return result<void>::ok();
 }
 
@@ -2310,9 +2309,8 @@ bbt_co_async result<void> CoApp::_CloseService(const ObjectId& id, bbt::co::Dead
     const char* operation = uninstall ? "uninstall" : "stop";
     ServiceCloseBatch batch(*m_registry, incomplete);
     batch.Reserve(1);
-    if (auto r = bbt_co_await _StopServicePhase(id, deadline, uninstall, !uninstall, false); !r)
+    if (auto r = bbt_co_await _StopServicePhase(id, deadline, uninstall, !uninstall, false, batch); !r)
         return r;
-    batch.Add(id);
 
     detail::Registry::ComponentDependencies deps;
     std::vector<ObjectId> owned;
