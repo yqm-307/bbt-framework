@@ -43,8 +43,6 @@ struct RpcMethod : public bbt::co::CoRuntimeOnly {
     using KeyExtractor = std::function<result<std::string>(
         const std::vector<std::uint8_t>&)>;
 
-    bbt_co_domain_only result<Invoker> BindForDispatch(const ObjectHandle& service) const;
-
     RpcMethod() = default;
     RpcMethod(std::string method_name, std::string req_schema, std::string resp_schema,
               Invoker invoker, KeyExtractor key_extractor = {}, std::string method_role = {},

@@ -54,7 +54,8 @@ constexpr std::size_t kTestMaxBody = 64 * 1024;
 constexpr const char* kServerIdentity = "cpp-xlang-server";
 
 result<rpc::Response> XlangRpcHandler(const rpc::Request& request,
-                                      const std::function<void()>& on_dispatched) {
+                                      const std::function<void()>& on_dispatched,
+                                      std::uint64_t) {
     /**
      * 同步业务：先释放同步派发门，再做业务/回复构造。
      */

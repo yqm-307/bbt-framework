@@ -2,8 +2,7 @@
 # 构建并安装 bbt-framework 到指定前缀（BBT_INSTALL_PREFIX，默认 ~/.local）。
 # 默认显式使用同级 bbtools-infra 与 bbtools-coroutine 的 main 工作树；
 # 依赖源码/前缀用环境变量固定：BBT_INFRA_SOURCE_DIR、BBT_COROUTINE_SOURCE_DIR、
-# BBT_PROTOBUF_PREFIX、BBT_INFRA_HTTP_NET、BBT_INFRA_RPC_NET（后两者默认 ON，
-# 框架链接 bbt::infra_http_net/bbt::infra_rpc_net 是硬前置，不降级）。
+# BBT_PROTOBUF_PREFIX、BBT_INFRA_HTTP_NET、BBT_INFRA_RPC_NET（框架硬前置链接 bbt::infra_rpc_net）。
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)

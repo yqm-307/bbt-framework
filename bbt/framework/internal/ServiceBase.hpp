@@ -22,14 +22,14 @@
 
 namespace bbt::framework {
 
-class MonitorWriter;
-
 /**
  * @brief Service 的类型擦除基类。
  *
  * @par 职责
- * 提供服务身份观察面、业务生命周期与绑定 hook 的默认实现、组件能力集合的运行时
- * 判定，以及 CoApp 绑定组件后回填的绑定表。
+ * 提供服务身份观察面、业务生命周期 hook 的默认实现、组件能力集合的运行时
+ * 判定。OnInstall 和 OnUninstall 在发起操作的协程中同步执行；其他生命周期回调
+ * 在受管协程中执行，等待超时不会取消正在执行的回调，框架保留对象直到回调结束。
+ * 默认虚生命周期 hook 继承自 ObjectBase。
  *
  * @par 不负责
  * 不提供模板化的 GetComponent；类型化访问由 CoService<Components...> 负责。
@@ -89,74 +89,6 @@ protected:
         const Req& request,
         const RouteFields& custom = {},
         const CallOptions& options = {});
-
-    /**
-     * OnInstall 和 OnUninstall 在发起操作的协程中同步执行。其他生命周期回调在受管协程中执行；
-     * 等待超时不会取消正在执行的回调，框架会保留对象直到回调结束。
-     */
-
-    /**
-     * @brief 安装钩子，在服务登记之后、Installed 之前执行。
-     *
-     * 调用点：CoApp::CoInstallService，在 ServiceOptions 声明的组件绑定展开
-     * 之后运行。同步执行于宿主控制面，不得做 I/O。
-     * 失败时服务进入 InstallFailed（仍可 Find/卸载），错误写入 last_error
-     * 并记入 LifecycleFailures；之前已成功应用的声明绑定保持登记、
-     * 不自动解绑（与契约「不返回全部回滚」一致）。
-     *
-     * @return 成功返回 ok；失败返回的错误即安装失败原因。
-     */
-    virtual result<void> OnInstall() { return result<void>::ok(); }
-
-    /**
-     * @brief 启动钩子。
-     *
-     * 由 CoStart 或 CoStartObject 调用，安装不启动服务。
-     * 可用 SpawnTask 提交首个受管任务；任务在本次启动成功后才执行，不可在此等待。
-     * 失败时服务进入 Failed，错误记入 LifecycleFailures。
-     *
-     * @return 成功返回 ok；失败返回的错误即启动失败原因。
-     */
-    bbt_co_async virtual result<void> OnStart() { return result<void>::ok(); }
-
-    /**
-     * @brief 新入站已关，协作确认服务到达暂停安全点。失败不进入 Paused。
-     */
-    bbt_co_async virtual result<void> OnPause() { return result<void>::ok(); }
-
-    /**
-     * @brief 恢复服务；返回成功后重开接纳。
-     */
-    bbt_co_async virtual result<void> OnResume() { return result<void>::ok(); }
-
-    /**
-     * @brief 停止应用或卸载服务时，在已有借用归还后调用。
-     * @param deadline 本轮停止或卸载的绝对期限；重试使用新一轮的期限。
-     * @return 失败时记录 LifecycleFailures 并保留服务，以便重试。
-     */
-    bbt_co_async virtual result<void> OnStop(bbt::co::Deadline deadline) {
-        (void)deadline;
-        return result<void>::ok();
-    }
-    /**
-     * @brief 卸载钩子，在 OnStop 之后、服务登记移除前执行。
-     *
-     * 调用点：服务销毁路径（Stop 收口与 CoUninstallService）。无返回值；抛出的
-     * 异常由框架捕获并记入 LifecycleFailures。
-     */
-    virtual void OnUninstall() {}
-
-    /**
-     * @brief 预留的监控回调；框架目前不会自动调用。
-     */
-    virtual void OnMonitorCollect(MonitorWriter&) {}
-    /**
-     * @brief 绑定生效后通知 bound=true；解绑要等所有借用归还后才通知 bound=false。
-     * 回调在注册表锁外同步执行，框架保证当前对象活到回调结束。异常记入 LifecycleFailures，不撤销绑定或解绑。
-     *
-     * @param event 本次绑定变化的快照。
-     */
-    virtual void OnBindingChanged(const BindingEvent&) {}
 
     /**
      * @brief 判定类型是否属于派生模板声明的组件能力集合。

@@ -13,24 +13,48 @@
 #include <string_view>
 #include <typeinfo>
 #include <utility>
+#include <vector>
 
 #include <bbt/coroutine/object/interface/ICoObject.hpp>
 #include <bbt/coroutine/object/CoRuntimeOnly.hpp>
+#include <bbt/coroutine/syntax/Async.hpp>
 #include <bbt/framework/Object.hpp>
 
 namespace bbt::framework {
 
 class CoApp;
+class CoComponent;
+class InboundDispatcher;
+
+namespace detail {
+
+/**
+ * @brief 对象自身的冻结绑定表项；经 COW 不可变快照发布。
+ */
+struct BoundComponentSlot : public bbt::co::CoRuntimeOnly {
+    std::string role;
+    const std::type_info* type = nullptr;
+    CoComponent* component = nullptr;
+};
+
+/**
+ * @brief 不可变绑定表快照；修改时在 Registry 锁内复制并原子替换。
+ */
+struct BoundComponentTable : public bbt::co::CoRuntimeOnly {
+    std::vector<BoundComponentSlot> slots;
+};
+
+}
 
 /**
  * @brief 受管对象的身份与簿记基类。
  *
  * @par 职责
- * 保存 Registry 在安装时回填的非拥有 ObjectHandle，并为派生类的 Handle()/Info()
- * 提供共同实现，并查找该对象当前的组件绑定。
+ * 保存 Registry 在安装时回填的非拥有 ObjectHandle 以及冻结绑定表，
+ * 为派生类的 Handle()/Info()/GetComponent() 提供共同实现。
  *
  * @par 不负责
- * 不拥有对象本体，不提供 borrow，也不推进生命周期。
+ * 不拥有对象本体，也不推进生命周期。
  *
  * @par 约束
  * 不可复制、不可移动。析构为 protected 且 noexcept，对象只能经 Registry 的
@@ -49,11 +73,7 @@ public:
     const bbt::co::CoObjectInfo& GetObjectInfo() const noexcept { return m_object_info; }
 
 protected:
-    ObjectBase()
-#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-        : m_diag_flag(0)
-#endif
-    {
+    ObjectBase() {
         bbt::co::RequireCoroutineContext();
     }
     bbt_co_domain_only virtual ~ObjectBase() noexcept = default;
@@ -81,19 +101,51 @@ protected:
     void _BindApp(std::weak_ptr<CoApp> app) noexcept { m_app = std::move(app); }
     std::shared_ptr<CoApp> _LockApp() const noexcept { return m_app.lock(); }
 
+    /**
+     * @brief 安装钩子，在对象登记为 Installing 之后、Installed 之前同步执行，不得做 I/O。
+     */
+    virtual result<void> OnInstall() { return result<void>::ok(); }
+
+    /**
+     * @brief 启动钩子，在受管协程中执行；失败时对象进入 Failed 并记录 LifecycleFailures。
+     */
+    bbt_co_async virtual result<void> OnStart() { return result<void>::ok(); }
+
+    /**
+     * @brief 新接纳已关，协作确认对象到达暂停安全点。失败不进入 Paused。
+     */
+    bbt_co_async virtual result<void> OnPause() { return result<void>::ok(); }
+
+    /**
+     * @brief 恢复对象；返回成功后重开接纳。
+     */
+    bbt_co_async virtual result<void> OnResume() { return result<void>::ok(); }
+
+    /**
+     * @brief 停止应用或卸载对象时，在受管协程中停止该对象。
+     */
+    bbt_co_async virtual result<void> OnStop(bbt::co::Deadline deadline) {
+        (void)deadline;
+        return result<void>::ok();
+    }
+
+    /**
+     * @brief OnStop 之后、移除登记之前同步执行。抛出的异常记入 LifecycleFailures。
+     */
+    virtual void OnUninstall() {}
+
     static result<void> _CheckGetComponentContext();
-    result<detail::ComponentBindingSnapshot> _GetComponentLookup(
-        const std::type_info& type, std::string_view name) const;
+    result<CoComponent*> _GetComponentLookup(
+        const std::type_info& type, std::string_view role) const;
 
 private:
     bbt::co::CoObjectInfo m_object_info;
     ObjectHandle m_handle;
     std::weak_ptr<CoApp> m_app;
-#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
-    [[maybe_unused]] std::uint8_t m_diag_flag : 1;
-#endif
+    std::shared_ptr<const detail::BoundComponentTable> m_bound_components;
 
     friend class ::bbt::framework::CoApp;
+    friend class InboundDispatcher;
     friend class detail::Registry;
 };
 

@@ -5,14 +5,14 @@
 
 | 需求 | 例程 | 公开面 | 边界 |
 |---|---|---|---|
-| 组件式业务复用：两个 Service 共享一个受管组件实例 | [`component_services/`](component_services/README.md) | `CoApp::CoInstallComponent/CoInstallService`、`ServiceOptions::BindComponent`、`GetComponent` 与 `lock()` | 同进程、同一 App/Registry 内共享实例；跨进程只能复用代码/协议 |
-| 组件热拔插与 hook | 同上 | `RegisterServiceType/RegisterComponentType`、`CoCreateService/CoCreateComponent`、`CoBindRole/CoRebindRole/CoUnbindRole`、`CoStartObject/CoStopObject/CoUninstall`、`CoComponent` 生命周期/`OnBindingChanged`、`CoObserve`/`ObserverToken`、`LifecycleFailures` | 换的是受管组件实例，不是 dlopen/代码热更新；不跨进程热共享 |
+| 组件式业务复用：两个 Service 共享一个受管组件实例 | [`component_services/`](component_services/README.md) | `CoApp::CoInstallComponent/CoInstallService`、`CoBindRole`、`GetComponent<C>(role)`（无锁 `result<C*>`） | 同进程、同一 App/Registry 内共享实例；跨进程只能复用代码/协议 |
+| 启动期拓扑冻结与组件热重载 | 同上 | `RegisterServiceType/RegisterComponentType`、`CoCreateService/CoCreateComponent`、`CoBindRole/CoUnbindRole`、`CoStartObject/CoStopObject/CoUninstall`、`CoApp::GetComponent`、`PriceBook::CoReload`/`CoCommitReload`、`CoObserve`（`ObjectEventKind::Reloaded`）、`LifecycleFailures` | 服务激活后拓扑冻结；原地更新组件配置而非热换绑或 dlopen |
 | 跨进程模块复用（代码层） | 同上（`node` 模式） | 同一业务头 `store.hpp` 在独立进程各自装配 | 两个进程各有独立组件实例，不是 RPC、不是集群、不是服务发现 |
 | 结构化 RPC / 跨语言 wire | [`getvalue/`](getvalue/README.md) | `BBT_FRAMEWORK_MAIN_WITH_SETUP_AND_ARGS()`、`CoService` + `kRpcMethods`（`ProtoMethod`）、infra RPC 会话 + `ProtoCodec` | 需要 protobuf 前缀与 `BBT_INFRA_RPC_NET=ON`；单服务 |
 | 双进程 Service→Service 调用 | [`two_service/`](two_service/README.md) | `CoServiceBase::call<Req,Resp>`、`AppOptions::AddRoute` 静态路由、真实 RPC 会话 | 两个互异 identity 的 CoApp 进程；不证明发现或认证 |
 | 出站调用策略 | [`rpc_policy/`](rpc_policy/README.md) | `AppOptions::SetRpcPolicy`、`RpcPolicy`、`CoRpcReq/Resp` | 复用 getvalue 业务，callee 为独立 CoApp 进程 |
 | 容量 / 并发上下文 / 关闭生命周期 | [`lifecycle_matrix/`](lifecycle_matrix/README.md) | `ServiceOptions::SetExecution(Concurrent)`、`SetMaxInflight`、`AppState`（`StopIncomplete`）、`RequestShutdown`、`CoWaitShutdownRequest` | 真实 loopback RPC 会话，不代表生产部署 |
-| 多进程 + 真实 Redis/Mongo 资源 | [`dual_service/`](dual_service/README.md) | `CoInstallComponent<RedisNetResource / MongoDbResource>`、`BindComponent`、`GetComponent` + `Borrow` | 显式 opt-in（`BBT_ENABLE_DUAL_SERVICE_EXAMPLE=ON`）；资源示例，不是注册中心；live 验收需外部后端 |
+| 多进程 + 真实 Redis/Mongo 资源 | [`dual_service/`](dual_service/README.md) | `CoInstallComponent<RedisNetResource / MongoDbResource>`、`CoBindRole`、`GetComponent` + `Client()` / `DefaultCollection()` | 显式 opt-in（`BBT_ENABLE_DUAL_SERVICE_EXAMPLE=ON`）；资源示例，不是注册中心；live 验收需外部后端 |
 | 真实注册中心 + 多进程动态发现（gateway→order→catalog，catalog 双实例） | [`ecommerce_cluster/`](ecommerce_cluster/README.md) | `AppOptions::SetDynamicRoutes`（`DynamicRouteTable`）、`bbt::infra_consul`、`CoComponent` 装配与共享网络自注册 | 需真实 Consul 二进制与 `BBT_INFRA_CONSUL=ON`；TCP check 健康、5s 陈旧边界、每服务 round-robin、无重试/权重 |
 
 ## 运行 component_services

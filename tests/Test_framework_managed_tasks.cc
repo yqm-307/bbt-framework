@@ -96,9 +96,7 @@ struct StartupTrace {
     std::atomic<int> failed_runs{0};
     std::atomic<int> successful_runs{0};
     std::atomic<bool> entered_running{false};
-    std::atomic<bool> resample{false};
     std::atomic<int> first_value{0};
-    std::atomic<int> rebound_value{0};
     std::atomic<bool> stopped{false};
     std::function<void(fw::ObjectStopToken)> on_entered;
 };
@@ -143,16 +141,8 @@ protected:
             if (trace->on_entered)
                 trace->on_entered(token);
             if constexpr (std::is_same_v<Base, fw::CoComponent>) {
-                const auto sample = [this] {
-                    auto borrowed = this->template BorrowComponent<SharedValue>("value");
-                    return borrowed ? borrowed.value().Get().Value() : -1;
-                };
-                trace->first_value = sample();
-                if (!trace->fail_first) {
-                    bbt_co_await WaitUntil([&] { return trace->resample || token.IsStopRequested(); });
-                    if (trace->resample)
-                        trace->rebound_value = sample();
-                }
+                auto comp = this->template GetComponent<SharedValue>("value");
+                trace->first_value = comp ? comp.value()->Value() : -1;
             }
             const auto result = bbt_co_await token.CoWaitStop(std::chrono::steady_clock::now() + 6s);
             trace->stopped = result == co::WaitStatus::Completed && token.IsStopRequested();
@@ -193,7 +183,7 @@ bbt_co_async void VerifyPublicStartupTasks(bool fail_first) {
     const auto service = app->FindService(Service::kServiceName);
     const auto worker = app->FindComponent<Worker>("startup-worker");
     REQUIRE_TASK(service && worker);
-    REQUIRE_TASK(bbt_co_await app->CoBindRole(worker.value(), "value", old.value()));
+    REQUIRE_TASK(app->CoBindRole(worker.value(), "value", old.value()));
 
     if (fail_first) {
         for (const auto& object : {service.value(), worker.value()}) {
@@ -214,10 +204,8 @@ bbt_co_async void VerifyPublicStartupTasks(bool fail_first) {
     }));
     REQUIRE_TASK(worker_trace->first_value == 17);
     if (!fail_first) {
-        REQUIRE_TASK(bbt_co_await app->CoRebindRole(worker.value(), "value", next.value()));
-        worker_trace->resample = true;
-        REQUIRE_TASK(bbt_co_await WaitUntil([&] { return worker_trace->rebound_value != 0; }));
-        REQUIRE_TASK(worker_trace->rebound_value == 29);
+        const auto rejected = app->CoBindRole(worker.value(), "value", next.value());
+        REQUIRE_TASK(!rejected && rejected.error().code == fw::ErrorCode::InvalidArgument);
         REQUIRE_TASK(StateOf(old.value()) == fw::ObjectState::Running);
     }
     REQUIRE_TASK(bbt_co_await app->CoStop(Deadline(2s)));
@@ -305,7 +293,7 @@ bbt_co_async void VerifyManagedTasks() {
     auto worker = app->FindComponent<AutonomousComponent>("worker");
     auto dependency = app->FindComponent<AutonomousComponent>("dependency");
     REQUIRE_TASK(service && worker && dependency);
-    REQUIRE_TASK(bbt_co_await app->CoBindComponent<AutonomousComponent>(worker.value(), "dependency"));
+    REQUIRE_TASK(app->CoBindRole(worker.value(), "dependency", dependency.value()));
     REQUIRE_TASK(bbt_co_await app->CoStart());
     REQUIRE_TASK(app->BoundEndpoint().empty());
     auto* local = GetOwner<LocalService>(*app, service.value());

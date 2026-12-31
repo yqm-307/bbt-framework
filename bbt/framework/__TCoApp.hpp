@@ -115,11 +115,11 @@ bbt_co_domain_only result<TypeId> CoApp::RegisterComponentType(std::string type_
 }
 
 template <class C>
-bbt_co_async result<void> CoApp::CoInstallComponent(
+bbt_co_async result<ObjectHandle> CoApp::CoInstallComponent(
     std::string name, typename C::Options options,
     const ComponentOptions& placement) {
     if (auto ctx = _CheckCoContext(); !ctx)
-        return result<void>::err(std::move(ctx.error()));
+        return result<ObjectHandle>::err(std::move(ctx.error()));
     static_assert(std::is_base_of_v<CoComponent, C>,
                   "CoInstallComponent: C must derive from CoComponent");
     static_assert(!std::is_default_constructible_v<C>,
@@ -127,69 +127,31 @@ bbt_co_async result<void> CoApp::CoInstallComponent(
     static_assert(!std::is_destructible_v<C>,
                   "CoInstallComponent: C destructor must be protected or private");
     static_assert(!std::is_pointer_v<typename C::Options>, "raw pointers are not construction options");
-    auto installed = bbt_co_await _InstallComponentImpl(
+    return bbt_co_await _InstallComponentImpl(
         typeid(C), std::move(name), placement,
         [&options](detail::ConstructKey k) {
             return result<CoComponent*>::ok(detail::Registry::NewManaged<C>(k, std::move(options)));
         },
         [](CoComponent* p) { detail::Registry::DeleteManaged<C>(
                                  static_cast<C*>(p)); });
-    if (!installed)
-        return result<void>::err(std::move(installed.error()));
-    return result<void>::ok();
-}
-
-template <class C>
-bbt_co_async result<void> CoApp::CoUninstallComponent(
-    std::string_view name, const ComponentOptions& placement,
-    const LifecycleOptions& life) {
-    if (auto ctx = _CheckCoContext(); !ctx)
-        return result<void>::err(std::move(ctx.error()));
-    static_assert(std::is_base_of_v<CoComponent, C>,
-                  "CoUninstallComponent: C must derive from CoComponent");
-    auto handle = FindComponent<C>(name, placement);
-    if (!handle)
-        return result<void>::err(std::move(handle.error()));
-    return CoUninstall(handle.value(), life);
 }
 
 template <class S>
-bbt_co_async result<void> CoApp::CoInstallService(ServiceOptions options) {
+bbt_co_async result<ObjectHandle> CoApp::CoInstallService(ServiceOptions options) {
     return CoInstallService<S>(CoServiceStaticName<S>::Get(), std::move(options));
 }
 
 template <class S>
-bbt_co_async result<void> CoApp::CoInstallService(std::string instance_name, ServiceOptions options) {
+bbt_co_async result<ObjectHandle> CoApp::CoInstallService(std::string instance_name, ServiceOptions options) {
     if (auto ctx = _CheckCoContext(); !ctx)
-        return result<void>::err(std::move(ctx.error()));
+        return result<ObjectHandle>::err(std::move(ctx.error()));
     const auto registered = _FindRegisteredType(typeid(S));
-    auto installed = [&] {
-        if (registered)
-            return bbt_co_await _InstallServiceImpl(*registered, std::move(instance_name), std::move(options));
-        auto type = _MakeType<S, CoServiceBase>(CoServiceStaticName<S>::Get(), ServiceTypeSpec{});
-        if (!type)
-            return result<ObjectHandle>::err(std::move(type.error()));
-        return bbt_co_await _InstallServiceImpl(type.value(), std::move(instance_name), std::move(options));
-    }();
-    if (!installed)
-        return result<void>::err(std::move(installed.error()));
-    return result<void>::ok();
-}
-
-template <class S>
-bbt_co_async result<void> CoApp::CoUninstallService(const LifecycleOptions& life) {
-    if (auto ctx = _CheckCoContext(); !ctx)
-        return result<void>::err(std::move(ctx.error()));
-    static_assert(std::is_base_of_v<CoServiceBase, S>,
-                  "CoUninstallService: S must derive from CoService<...>");
-    std::string name = CoServiceStaticName<S>::Get();
-    if (name.empty())
-        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                           "CoUninstallService: S must declare kServiceName"));
-    auto handle = _FindServiceImpl(name, &typeid(S));
-    if (!handle)
-        return result<void>::err(std::move(handle.error()));
-    return CoUninstall(handle.value(), life);
+    if (registered)
+        return bbt_co_await _InstallServiceImpl(*registered, std::move(instance_name), std::move(options));
+    auto type = _MakeType<S, CoServiceBase>(CoServiceStaticName<S>::Get(), ServiceTypeSpec{});
+    if (!type)
+        return result<ObjectHandle>::err(std::move(type.error()));
+    return bbt_co_await _InstallServiceImpl(type.value(), std::move(instance_name), std::move(options));
 }
 
 template <class C>
@@ -201,62 +163,24 @@ result<ObjectHandle> CoApp::FindComponent(
 }
 
 template <class C>
-bbt_co_async result<ComponentHandle<C>> CoApp::CoBindComponent(
-    const ObjectHandle& subject, std::string_view name,
-    const ComponentOptions& placement) {
-    return bbt_co_await CoBindComponent<C>(subject, name, name, placement);
-}
-
-template <class C>
-bbt_co_async result<ComponentHandle<C>> CoApp::CoBindComponent(
-    const ObjectHandle& subject, std::string_view role, std::string_view target_name,
-    const ComponentOptions& placement) {
-    if (auto ctx = _CheckCoContext(); !ctx)
-        return result<ComponentHandle<C>>::err(std::move(ctx.error()));
+result<std::shared_ptr<C>> CoApp::GetComponent(
+    std::string_view name, const ComponentOptions& placement) const {
     static_assert(std::is_base_of_v<CoComponent, C>,
-                  "CoBindComponent: C must derive from CoComponent");
-    auto r = _BindNamedComponent(typeid(C), subject, role, target_name, placement, false);
+                  "GetComponent: C must derive from CoComponent");
+    auto r = _GetComponentByNameImpl(typeid(C), name, placement);
     if (!r)
-        return result<ComponentHandle<C>>::err(std::move(r.error()));
-    return result<ComponentHandle<C>>::ok(
-        detail::MakeComponentHandle<C>(std::move(r.value())));
+        return result<std::shared_ptr<C>>::err(std::move(r.error()));
+    return result<std::shared_ptr<C>>::ok(std::static_pointer_cast<C>(std::move(r.value())));
 }
 
 template <class C>
-bbt_co_async result<ComponentHandle<C>> CoApp::CoRebindComponent(
-    const ObjectHandle& subject, std::string_view slot, std::string_view target_name,
-    const ComponentOptions& placement) {
-    if (auto ctx = _CheckCoContext(); !ctx)
-        return result<ComponentHandle<C>>::err(std::move(ctx.error()));
+result<std::shared_ptr<C>> CoApp::GetComponent(const ObjectHandle& handle) const {
     static_assert(std::is_base_of_v<CoComponent, C>,
-                  "CoRebindComponent: C must derive from CoComponent");
-    auto r = _BindNamedComponent(typeid(C), subject, slot, target_name, placement, true);
+                  "GetComponent: C must derive from CoComponent");
+    auto r = _GetComponentByHandleImpl(typeid(C), handle);
     if (!r)
-        return result<ComponentHandle<C>>::err(std::move(r.error()));
-    return result<ComponentHandle<C>>::ok(
-        detail::MakeComponentHandle<C>(std::move(r.value())));
-}
-
-template <class C>
-bbt_co_async result<void> CoApp::CoUnbindComponent(
-    const ObjectHandle& subject, std::string_view slot,
-    const ComponentOptions& placement) {
-    if (auto ctx = _CheckCoContext(); !ctx)
-        return result<void>::err(std::move(ctx.error()));
-    static_assert(std::is_base_of_v<CoComponent, C>,
-                  "CoUnbindComponent: C must derive from CoComponent");
-    return bbt_co_await _UnbindComponentImpl(&typeid(C), subject, slot, &placement, nullptr);
-}
-
-template <class C>
-bbt_co_async result<void> CoApp::CoUnbindComponent(
-    const ObjectHandle& subject, std::string_view name,
-    const ComponentOptions& placement, const LifecycleOptions& life) {
-    if (auto ctx = _CheckCoContext(); !ctx)
-        return result<void>::err(std::move(ctx.error()));
-    static_assert(std::is_base_of_v<CoComponent, C>,
-                  "CoUnbindComponent: C must derive from CoComponent");
-    return bbt_co_await _UnbindComponentImpl(&typeid(C), subject, name, &placement, &life);
+        return result<std::shared_ptr<C>>::err(std::move(r.error()));
+    return result<std::shared_ptr<C>>::ok(std::static_pointer_cast<C>(std::move(r.value())));
 }
 
 }

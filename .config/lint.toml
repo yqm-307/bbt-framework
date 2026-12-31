@@ -14,8 +14,15 @@ rules = ["retired-symbol", "header-implementation", "review-ticket", "llm-review
 
 [[retired]]
 path = "*"
-# 旧对象模型已退役，不允许新代码恢复双轨。
-symbols = ["ICoService", "ServiceContext", "ShutdownState", "add_service", "add_resource"]
+# 旧对象模型与历史冗余 API 已退役，不允许新代码恢复双轨。
+symbols = [
+    "ICoService", "ServiceContext", "ShutdownState", "add_service", "add_resource",
+    "HttpProtocolOwner", "AppObjectAddress", "AppMessage", "AppTrafficClass",
+    "RpcRoute", "RouteTraits", "CreateOptions", "MonitorWriter", "OnMonitorCollect",
+    "NotifyReloaded", "CoBindRoleById", "CoUninstallById", "CoBindComponent",
+    "CoUnbindComponent", "CoUninstallComponent", "CoUninstallService",
+    "ResolveBoundComponentForDispatch",
+]
 
 [layout]
 allowed_roots = ["bbt", "tests", "examples", "docs", "scripts", ".github", ".config", "docker", "third-party"]

@@ -85,17 +85,10 @@ std::size_t OrderedIngress::ReplyBytes(const OrderedTerminalReply& reply) {
 }
 
 Error OrderedIngress::_GapError(std::uint64_t next_sequence) const {
-    /**
-     * 带 details 的 actor 域错误在构造边界过
-     * ValidateErrorAtBoundary；非法形态整体降级为 ProtocolError。
-     */
     Error e = OrderedIngestError(ordered_domain_code::kSequenceGap,
                                  "ordered sequence gap: future sequence not buffered");
     e.details.emplace_back(std::string(kErrorDetailExpectedSequence),
                            std::to_string(next_sequence));
-    auto v = ValidateErrorAtBoundary(e);
-    if (!v)
-        return v.error();
     return e;
 }
 

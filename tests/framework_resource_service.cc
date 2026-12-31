@@ -158,8 +158,8 @@ fw::CoRpcResp KvSvc::Get(fw::CoRpcReq req) {
     auto deadline_r = CtxDeadline();
     if (!deadline_r)
         return fw::CoRpcResp::Error(deadline_r.error());
-    auto cache_r = Res<fw::RedisNetResource>("cache");
-    auto docs_r = Res<fw::MongoDbResource>("docs");
+    auto cache_r = GetComponent<fw::RedisNetResource>("cache");
+    auto docs_r = GetComponent<fw::MongoDbResource>("docs");
     if (!cache_r)
         return _Missing("cache");
     if (!docs_r)
@@ -167,7 +167,10 @@ fw::CoRpcResp KvSvc::Get(fw::CoRpcReq req) {
     inf::CallOptions o;
     o.deadline = deadline_r.value();
     const std::string key = "kv:" + id.value();
-    auto c = bbt_co_await cache_r.value().Get().WithClient([&](auto& client) { return bbt_co_await client.Get(key, o); });
+    auto cache_cli = cache_r.value()->Client();
+    if (!cache_cli)
+        return fw::CoRpcResp::Error(cache_cli.error());
+    auto c = bbt_co_await cache_cli.value()->Get(key, o);
     if (!c)
         return fw::CoRpcResp::Error(c.error());
     if (c.value().has_value())
@@ -176,7 +179,7 @@ fw::CoRpcResp KvSvc::Get(fw::CoRpcReq req) {
          */
         return _Reply(0, c.value().value());
     s_mongo_reads.fetch_add(1, std::memory_order_acq_rel);
-    auto coll = docs_r.value().Get().DefaultCollection();
+    auto coll = docs_r.value()->DefaultCollection();
     if (!coll)
         return fw::CoRpcResp::Error(coll.error());
     auto f = bbt_co_await coll.value()->FindOne(DocId(id.value()), o);
@@ -194,7 +197,7 @@ fw::CoRpcResp KvSvc::Get(fw::CoRpcReq req) {
     /**
      * 写回 cache
      */
-    auto w = bbt_co_await cache_r.value().Get().WithClient([&](auto& client) { return bbt_co_await client.Set(key, *v, o); });
+    auto w = bbt_co_await cache_cli.value()->Set(key, *v, o);
     if (!w)
         return fw::CoRpcResp::Error(w.error());
     return _Reply(0, *v);
@@ -207,13 +210,13 @@ fw::CoRpcResp KvSvc::Insert(fw::CoRpcReq req) {
     auto deadline_r = CtxDeadline();
     if (!deadline_r)
         return fw::CoRpcResp::Error(deadline_r.error());
-    auto docs_r = Res<fw::MongoDbResource>("docs");
+    auto docs_r = GetComponent<fw::MongoDbResource>("docs");
     if (!docs_r)
         return _Missing("docs");
     inf::CallOptions o;
     o.deadline = deadline_r.value();
     const auto& [id, v] = args.value();
-    auto coll = docs_r.value().Get().DefaultCollection();
+    auto coll = docs_r.value()->DefaultCollection();
     if (!coll)
         return fw::CoRpcResp::Error(coll.error());
     auto r = bbt_co_await coll.value()->InsertOne(DocIdV(id, v), o);
@@ -237,8 +240,8 @@ fw::CoRpcResp KvSvc::Update(fw::CoRpcReq req) {
     auto deadline_r = CtxDeadline();
     if (!deadline_r)
         return fw::CoRpcResp::Error(deadline_r.error());
-    auto cache_r = Res<fw::RedisNetResource>("cache");
-    auto docs_r = Res<fw::MongoDbResource>("docs");
+    auto cache_r = GetComponent<fw::RedisNetResource>("cache");
+    auto docs_r = GetComponent<fw::MongoDbResource>("docs");
     if (!cache_r)
         return _Missing("cache");
     if (!docs_r)
@@ -247,7 +250,7 @@ fw::CoRpcResp KvSvc::Update(fw::CoRpcReq req) {
     o.deadline = deadline_r.value();
     const auto& [id, v] = args.value();
     const std::string key = "kv:" + id;
-    auto coll = docs_r.value().Get().DefaultCollection();
+    auto coll = docs_r.value()->DefaultCollection();
     if (!coll)
         return fw::CoRpcResp::Error(coll.error());
     auto u = bbt_co_await coll.value()->UpdateOne(DocId(id), DocSetV(v), o);
@@ -255,16 +258,19 @@ fw::CoRpcResp KvSvc::Update(fw::CoRpcReq req) {
         return fw::CoRpcResp::Error(u.error());
     if (!u.value().acknowledged || !u.value().matched_count.has_value())
         return fw::CoRpcResp::Error(fw::MakeError(fw::ErrorCode::OutcomeUnknown, "kv: mongo match count unknown"));
+    auto cache_cli = cache_r.value()->Client();
+    if (!cache_cli)
+        return fw::CoRpcResp::Error(cache_cli.error());
     /**
      * 失效
      */
-    auto d = bbt_co_await cache_r.value().Get().WithClient([&](auto& client) { return bbt_co_await client.Delete({key}, o); });
+    auto d = bbt_co_await cache_cli.value()->Delete({key}, o);
     if (!d)
         return fw::CoRpcResp::Error(d.error());
     /**
      * 刷新
      */
-    auto w = bbt_co_await cache_r.value().Get().WithClient([&](auto& client) { return bbt_co_await client.Set(key, v, o); });
+    auto w = bbt_co_await cache_cli.value()->Set(key, v, o);
     if (!w)
         return fw::CoRpcResp::Error(w.error());
     return _Reply(static_cast<std::int32_t>(*u.value().matched_count), v);
@@ -277,12 +283,15 @@ fw::CoRpcResp KvSvc::Exists(fw::CoRpcReq req) {
     auto deadline_r = CtxDeadline();
     if (!deadline_r)
         return fw::CoRpcResp::Error(deadline_r.error());
-    auto cache_r = Res<fw::RedisNetResource>("cache");
+    auto cache_r = GetComponent<fw::RedisNetResource>("cache");
     if (!cache_r)
         return _Missing("cache");
     inf::CallOptions o;
     o.deadline = deadline_r.value();
-    auto e = bbt_co_await cache_r.value().Get().WithClient([&](auto& client) { return bbt_co_await client.Exists("kv:" + id.value(), o); });
+    auto cache_cli = cache_r.value()->Client();
+    if (!cache_cli)
+        return fw::CoRpcResp::Error(cache_cli.error());
+    auto e = bbt_co_await cache_cli.value()->Exists("kv:" + id.value(), o);
     if (!e)
         return fw::CoRpcResp::Error(e.error());
     return _Reply(e.value() ? 1 : 0, "");
@@ -298,12 +307,15 @@ fw::CoRpcResp KvSvc::Ping(fw::CoRpcReq req) {
     auto deadline_r = CtxDeadline();
     if (!deadline_r)
         return fw::CoRpcResp::Error(deadline_r.error());
-    auto cache_r = Res<fw::RedisNetResource>("cache");
+    auto cache_r = GetComponent<fw::RedisNetResource>("cache");
     if (!cache_r)
         return _Missing("cache");
     inf::CallOptions o;
     o.deadline = deadline_r.value();
-    auto r = bbt_co_await cache_r.value().Get().WithClient([&](auto& client) { return bbt_co_await client.Ping(o); });
+    auto cache_cli = cache_r.value()->Client();
+    if (!cache_cli)
+        return fw::CoRpcResp::Error(cache_cli.error());
+    auto r = bbt_co_await cache_cli.value()->Ping(o);
     if (!r)
         return fw::CoRpcResp::Error(r.error());
     return _Reply(0, "PONG");
@@ -343,7 +355,7 @@ fw::CoRpcResp KvSvc::ExpiredSet(fw::CoRpcReq req) {
     auto deadline_r = CtxDeadline();
     if (!deadline_r)
         return fw::CoRpcResp::Error(deadline_r.error());
-    auto cache_r = Res<fw::RedisNetResource>("cache");
+    auto cache_r = GetComponent<fw::RedisNetResource>("cache");
     if (!cache_r)
         return _Missing("cache");
     inf::CallOptions o;
@@ -359,7 +371,10 @@ fw::CoRpcResp KvSvc::ExpiredSet(fw::CoRpcReq req) {
     /**
      * 期望 TimedOut（无 I/O）
      */
-    auto s = bbt_co_await cache_r.value().Get().WithClient([&](auto& client) { return bbt_co_await client.Set("kv:" + id, v, o); });
+    auto cache_cli = cache_r.value()->Client();
+    if (!cache_cli)
+        return fw::CoRpcResp::Error(cache_cli.error());
+    auto s = bbt_co_await cache_cli.value()->Set("kv:" + id, v, o);
     if (!s)
         return fw::CoRpcResp::Error(s.error());
     return _Reply(0, "SET");
@@ -367,7 +382,7 @@ fw::CoRpcResp KvSvc::ExpiredSet(fw::CoRpcReq req) {
 
 /**
  * 关闭中在途：停在宿主注入的闸门上直到放行（真实 HTTP handler 在途）；放行后
- * 在关闭排空期间（资源尚未收束）经 Borrow 取 Redis/Mongo 执行真实操作，
+ * 在关闭排空期间（资源尚未收束）经 GetComponent 取 Redis/Mongo 执行真实操作，
  * 证明资源本体在排空完成前仍活跃可用。
  */
 fw::CoRpcResp KvSvc::Hold(fw::CoRpcReq req) {
@@ -385,8 +400,8 @@ fw::CoRpcResp KvSvc::Hold(fw::CoRpcReq req) {
      * 放行后（排空期间）：真实 Redis 写-读回环 + Mongo 落库。失败路径原样
      * 回传底层错误（不泛化），并如实向观察者报告 false。
      */
-    auto cache_r = Res<fw::RedisNetResource>("cache");
-    auto docs_r = Res<fw::MongoDbResource>("docs");
+    auto cache_r = GetComponent<fw::RedisNetResource>("cache");
+    auto docs_r = GetComponent<fw::MongoDbResource>("docs");
     if (!cache_r)
         return _Missing("cache");
     if (!docs_r)
@@ -394,13 +409,19 @@ fw::CoRpcResp KvSvc::Hold(fw::CoRpcReq req) {
     inf::CallOptions o;
     o.deadline = deadline_r.value();
     const std::string key = "kv:" + id.value();
-    auto s = bbt_co_await cache_r.value().Get().WithClient([&](auto& client) { return bbt_co_await client.Set(key, "held", o); });
+    auto cache_cli = cache_r.value()->Client();
+    if (!cache_cli) {
+        if (s_hold_op_report)
+            s_hold_op_report(false);
+        return fw::CoRpcResp::Error(cache_cli.error());
+    }
+    auto s = bbt_co_await cache_cli.value()->Set(key, "held", o);
     if (!s) {
         if (s_hold_op_report)
             s_hold_op_report(false);
         return fw::CoRpcResp::Error(s.error());
     }
-    auto g = bbt_co_await cache_r.value().Get().WithClient([&](auto& client) { return bbt_co_await client.Get(key, o); });
+    auto g = bbt_co_await cache_cli.value()->Get(key, o);
     if (!g) {
         if (s_hold_op_report)
             s_hold_op_report(false);
@@ -413,7 +434,7 @@ fw::CoRpcResp KvSvc::Hold(fw::CoRpcReq req) {
             fw::ErrorCode::ProtocolError,
             "kv: hold readback mismatch during shutdown"));
     }
-    auto coll = docs_r.value().Get().DefaultCollection();
+    auto coll = docs_r.value()->DefaultCollection();
     if (!coll) {
         if (s_hold_op_report)
             s_hold_op_report(false);

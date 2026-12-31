@@ -10,11 +10,11 @@
 | @par 职责 | 原生侧仅负责主任务结束通知、`Engine::Run` 单次运行与物理收口（含未竟时的 `FinalizePendingEngine` 重试）；逻辑宿主负责发布 Engine、等待 `CoWaitRunning`、驱动协议 owner、控制入站业务门、经非拥有句柄转发协程内 RPC 出站与等待协议 owner 释放。 |
 | @par 不负责 | 不私建原生网络控制线程或回收线程，不持有/跨线程传递 `http::Server` / `rpc::CoRpcServer` / `rpc::CoRpcClient` 所有权句柄，也不执行业务 Service 路由策略。 |
 | @par 约束 | `HostRuntime.hpp` 公共头不引入原生锁/条件变量/线程/future；HTTP 与 RPC 协议对象均留在受管协程 owner 中。`Engine::Run` 未到达 `Stopped` 时保留责任方，不宣称物理已停止。 |
-| @par 真源 | `bbt/framework/HostRuntime.hpp`、`bbt/framework/host/HostRuntime.cc`、`bbt/framework/internal/HostGate.hpp`、`bbt/framework/internal/NetworkHost.hpp`、`bbt/framework/internal/InfraHttpHost.hpp`、`bbt/framework/host/InfraHttpHost.cc`、`bbt/framework/host/HttpProtocolOwner.cc`、`bbt/framework/host/RpcProtocolOwner.cc`；RPC 装配见 `bbt/framework/host/RpcBridge.cc`。 |
+| @par 真源 | `bbt/framework/HostRuntime.hpp`、`bbt/framework/host/HostRuntime.cc`、`bbt/framework/internal/HostGate.hpp`、`bbt/framework/internal/NetworkHost.hpp`、`bbt/framework/internal/InfraHttpHost.hpp`、`bbt/framework/host/InfraHttpHost.cc`、`bbt/framework/host/RpcProtocolOwner.cc`；RPC 装配见 `bbt/framework/host/RpcBridge.cc`。 |
 
 ## 标准宿主入口与装配
 
-`bbt/framework/CMakeLists.txt` 直接链接 `bbt::infra_http_net` 与公开 `bbt::infra_rpc_net`；后者缺失即 configure `FATAL_ERROR`。应用使用 `bbt/framework/HostRuntime.hpp` 提供的标准入口宏（内部直接转发到 `bbt::co::RuntimeMain::RunWithSetup*HostHook`）：
+`bbt/framework/CMakeLists.txt` 直接链接公开 `bbt::infra_rpc_net`（缺失即 configure `FATAL_ERROR`）；框架不再强制链接 `bbt::infra_http_net`，需要出站 HTTP 的业务组件可自行链接并经 `BorrowNetworkSource()` 复用宿主拨号源。应用使用 `bbt/framework/HostRuntime.hpp` 提供的标准入口宏（内部直接转发到 `bbt::co::RuntimeMain::RunWithSetup*HostHook`）：
 
 - `BBT_FRAMEWORK_MAIN()` / `BBT_FRAMEWORK_MAIN_WITH_ARGS()`
 - `BBT_FRAMEWORK_MAIN_WITH_SETUP()` / `BBT_FRAMEWORK_MAIN_WITH_SETUP_AND_ARGS()`

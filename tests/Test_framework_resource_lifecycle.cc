@@ -223,11 +223,17 @@ private:
 };
 
 /**
- * ── 业务桩服务：经声明式绑定 + Borrow 消费命名资源。──
+ * ── 业务桩服务：经声明式绑定 + GetComponent 消费命名资源。──
  */
 class CacheSvc final : public fw::CoService<StubResource, PlainResource> {
 public:
     static constexpr std::string_view kServiceName = "cache-svc";
+    inline static std::atomic<std::uintptr_t> s_cache_addr{0};
+    inline static std::atomic<std::uintptr_t> s_session_addr{0};
+    inline static std::atomic<std::uintptr_t> s_plain_addr{0};
+    inline static std::atomic<int> s_plain_value{0};
+    inline static std::atomic<bool> s_missing_not_found{false};
+
     explicit CacheSvc(fw::detail::ConstructKey k)
         : fw::CoService<StubResource, PlainResource>(k) {}
     fw::CoRpcResp Ping(fw::CoRpcReq req) {
@@ -242,6 +248,21 @@ public:
 protected:
     ~CacheSvc() noexcept override = default;
 
+    bbt_co_async result<void> OnStart() override {
+        if (auto c = GetComponent<StubResource>("cache"); c)
+            s_cache_addr.store(reinterpret_cast<std::uintptr_t>(c.value()), std::memory_order_release);
+        if (auto s = GetComponent<StubResource>("session"); s)
+            s_session_addr.store(reinterpret_cast<std::uintptr_t>(s.value()), std::memory_order_release);
+        if (auto p = GetComponent<PlainResource>("plain"); p) {
+            s_plain_addr.store(reinterpret_cast<std::uintptr_t>(p.value()), std::memory_order_release);
+            s_plain_value.store(p.value()->Value(), std::memory_order_release);
+        }
+        auto missing = GetComponent<StubResource>("missing");
+        s_missing_not_found.store(!missing && missing.error().code == ErrorCode::NotFound,
+                                  std::memory_order_release);
+        return result<void>::ok();
+    }
+
 private:
     friend class fw::detail::Registry;
 };
@@ -249,6 +270,8 @@ private:
 class SecondSvc final : public fw::CoService<StubResource> {
 public:
     static constexpr std::string_view kServiceName = "second-svc";
+    inline static std::atomic<std::uintptr_t> s_cache_addr{0};
+
     explicit SecondSvc(fw::detail::ConstructKey k)
         : fw::CoService<StubResource>(k) {}
     fw::CoRpcResp Ping(fw::CoRpcReq req) {
@@ -262,6 +285,12 @@ public:
 
 protected:
     ~SecondSvc() noexcept override = default;
+
+    bbt_co_async result<void> OnStart() override {
+        if (auto c = GetComponent<StubResource>("cache"); c)
+            s_cache_addr.store(reinterpret_cast<std::uintptr_t>(c.value()), std::memory_order_release);
+        return result<void>::ok();
+    }
 
 private:
     friend class fw::detail::Registry;
@@ -385,9 +414,7 @@ CO_TEST_CASE(factory_resources_start_and_close_in_order) {
     };
 
     /**
-     * 资源（组件）先安装，服务按模板声明集合允许绑定（服务安装不展开
-     * 绑定，共享/隔离断言走用例内显式 CoBindComponent——与旧
-     * 「两个服务都按名取同一资源」等价）。
+     * 资源（组件）先安装，服务在安装选项中声明式绑定，验证双服务共享同名实例与不同名隔离。
      */
     BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<StubResource>("cache",
         StubResource::Options{cache_s}));
@@ -399,8 +426,25 @@ CO_TEST_CASE(factory_resources_start_and_close_in_order) {
     BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<PlainResource>("plain",
         PlainResource::Options{42}));
 
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<CacheSvc>(ServiceOpts()));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<SecondSvc>(ServiceOpts()));
+    CacheSvc::s_cache_addr.store(0, std::memory_order_release);
+    CacheSvc::s_session_addr.store(0, std::memory_order_release);
+    CacheSvc::s_plain_addr.store(0, std::memory_order_release);
+    CacheSvc::s_plain_value.store(0, std::memory_order_release);
+    CacheSvc::s_missing_not_found.store(false, std::memory_order_release);
+    SecondSvc::s_cache_addr.store(0, std::memory_order_release);
+
+    auto cache_svc = bbt_co_await app->CoInstallService<CacheSvc>(ServiceOpts());
+    BOOST_REQUIRE(cache_svc);
+    auto cache_h = app->FindComponent<StubResource>("cache");
+    auto session_h = app->FindComponent<StubResource>("session");
+    auto plain_h_bind = app->FindComponent<PlainResource>("plain");
+    BOOST_REQUIRE(cache_h && session_h && plain_h_bind);
+    BOOST_REQUIRE(app->CoBindRole(cache_svc.value(), "cache", cache_h.value()));
+    BOOST_REQUIRE(app->CoBindRole(cache_svc.value(), "session", session_h.value()));
+    BOOST_REQUIRE(app->CoBindRole(cache_svc.value(), "plain", plain_h_bind.value()));
+    auto second_svc = bbt_co_await app->CoInstallService<SecondSvc>(ServiceOpts());
+    BOOST_REQUIRE(second_svc);
+    BOOST_REQUIRE(app->CoBindRole(second_svc.value(), "cache", cache_h.value()));
 
     auto started = bbt_co_await app->CoStart();
     BOOST_REQUIRE(started);
@@ -415,42 +459,27 @@ CO_TEST_CASE(factory_resources_start_and_close_in_order) {
     BOOST_TEST(session_s->start_calls.load() == 1);
 
     /**
-     * 两个服务借同名资源得到同一托管实例；不同名隔离。
-     * （旧 context().resource<R>(name) 的对应物：声明绑定 + Borrow，
-     * borrow 用后即弃、不存出。）
+     * 两个服务绑定同名资源得到同一托管实例；不同名隔离。
      */
     {
-        auto svc1 = app->FindService("cache-svc");
-        auto svc2 = app->FindService("second-svc");
-        BOOST_REQUIRE(svc1 && svc2);
-        auto cache1 = bbt_co_await app->CoBindComponent<StubResource>(svc1.value(), "cache");
-        auto cache2 = bbt_co_await app->CoBindComponent<StubResource>(svc2.value(), "cache");
-        auto sess1 = bbt_co_await app->CoBindComponent<StubResource>(svc1.value(), "session");
-        BOOST_REQUIRE(cache1 && cache2 && sess1);
-        auto b1 = cache1.value().Borrow();
-        auto b2 = cache2.value().Borrow();
-        auto bs = sess1.value().Borrow();
-        BOOST_REQUIRE(b1 && b2 && bs);
-        /**
-         * 同名共享同一实例
-         */
-        BOOST_CHECK(&b1.value().Get() == &b2.value().Get());
-        /**
-         * 不同名隔离
-         */
-        BOOST_CHECK(&b1.value().Get() != &bs.value().Get());
+        auto cache1 = app->GetComponent<StubResource>("cache");
+        auto sess1 = app->GetComponent<StubResource>("session");
+        BOOST_REQUIRE(cache1 && sess1);
+        BOOST_CHECK(cache1.value().get() != sess1.value().get());
+        BOOST_CHECK(CacheSvc::s_cache_addr.load(std::memory_order_acquire) == SecondSvc::s_cache_addr.load(std::memory_order_acquire));
+        BOOST_CHECK(CacheSvc::s_cache_addr.load(std::memory_order_acquire) == reinterpret_cast<std::uintptr_t>(cache1.value().get()));
+        BOOST_CHECK(CacheSvc::s_session_addr.load(std::memory_order_acquire) == reinterpret_cast<std::uintptr_t>(sess1.value().get()));
+        BOOST_CHECK(CacheSvc::s_cache_addr.load(std::memory_order_acquire) != CacheSvc::s_session_addr.load(std::memory_order_acquire));
+        BOOST_CHECK(CacheSvc::s_plain_addr.load(std::memory_order_acquire) != 0);
+        BOOST_TEST(CacheSvc::s_plain_value.load(std::memory_order_acquire) == 42);
+        BOOST_CHECK(CacheSvc::s_missing_not_found.load(std::memory_order_acquire));
 
-        auto missing = bbt_co_await app->CoBindComponent<StubResource>(svc1.value(), "missing");
+        auto missing = app->GetComponent<StubResource>("missing");
         BOOST_CHECK(!missing && missing.error().code == ErrorCode::NotFound);
 
-        /**
-         * 预创建资源同视图可见。
-         */
-        auto plain_h = bbt_co_await app->CoBindComponent<PlainResource>(svc1.value(), "plain");
+        auto plain_h = app->GetComponent<PlainResource>("plain");
         BOOST_REQUIRE(plain_h);
-        auto bp = plain_h.value().Borrow();
-        BOOST_REQUIRE(bp);
-        BOOST_TEST(bp.value().Get().Value() == 42);
+        BOOST_TEST(plain_h.value()->Value() == 42);
     }
 
     /**
@@ -573,7 +602,7 @@ CO_TEST_CASE(factory_start_failure_rolls_back) {
     auto bad_info = bad_h.value().Info();
     BOOST_REQUIRE(bad_info);
     BOOST_CHECK(bad_info.value().state == fw::ObjectState::Failed);
-    BOOST_REQUIRE(bbt_co_await app->CoUninstallComponent<StubResource>("bad"));
+    BOOST_REQUIRE(bbt_co_await app->CoUninstall(bad_h.value()));
     BOOST_TEST(fail_s->close_calls.load() >= 1);
     BOOST_TEST(fail_s->closed.load());
     CheckNetworkNeverStarted(*host);
@@ -806,8 +835,9 @@ CO_TEST_CASE(resource_start_throw_rolls_back_via_exception_boundary) {
      * Start 相位抛异常的对象保留 owner（Failed）；「半装配资源被同步
      * Close 收束」由显式卸载收口完成（Close 至少一次，closed 终态）。
      */
-    BOOST_REQUIRE(bbt_co_await
-        app->CoUninstallComponent<ThrowingStartResource>("thrown"));
+    auto thrown_h = app->FindComponent<ThrowingStartResource>("thrown");
+    BOOST_REQUIRE(thrown_h);
+    BOOST_REQUIRE(bbt_co_await app->CoUninstall(thrown_h.value()));
     BOOST_TEST(s->close_calls.load() >= 1);
     BOOST_TEST(s->closed.load());
     CheckNetworkNeverStarted(*host);

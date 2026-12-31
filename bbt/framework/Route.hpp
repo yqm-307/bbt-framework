@@ -19,21 +19,4 @@ struct RouteFields {
     std::vector<std::pair<std::string, std::string>> values;
 };
 
-/**
- * @brief 用服务名、方法名和可选的路由字段指定目标。串行执行键取自请求，不是寻址字段。
- */
-struct RpcRoute {
-    std::string service_name;
-    std::string method_name;
-    RouteFields custom;
-};
-
-/**
- * 可选定制点：RouteTraits<T>::Encode(const T&) -> result<RouteFields>
- * 把用户类型转换成固定载体。主模板只声明不实现（同 infra::Codec 形态），
- * 业务在公开业务协议头给出显式特化；traits 不推导目标服务。
- */
-template <class T>
-struct RouteTraits;
-
 }

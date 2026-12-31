@@ -2,18 +2,6 @@
 
 namespace bbt::framework {
 
-bbt_co_domain_only result<RpcMethod::Invoker> RpcMethod::BindForDispatch(const ObjectHandle& service) const {
-    if (!component_type)
-        return result<Invoker>::ok(invoke);
-    auto borrow = detail::BorrowBoundComponent(service, *component_type, role);
-    if (!borrow)
-        return result<Invoker>::err(std::move(borrow.error()));
-    return result<Invoker>::ok([bound = std::move(borrow.value()), call = invoke_component](
-                                   CoServiceBase&, const std::vector<std::uint8_t>& payload) {
-        return call(*bound.second, payload);
-    });
-}
-
 const RpcMethod* RpcMethodTable::find(std::string_view name) const noexcept {
     for (const auto& m : m_methods)
         if (m.name == name)

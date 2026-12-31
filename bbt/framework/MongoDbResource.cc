@@ -1,23 +1,138 @@
 #include <bbt/framework/MongoDbResource.hpp>
 
+#include <chrono>
+#include <list>
+#include <mutex>
+
 #include <boost/scope/scope_exit.hpp>
+
+#include <bbt/coroutine/sync/CoWaiter.hpp>
 
 namespace bbt::framework {
 namespace mongo = bbt::infra::mongo;
+
+struct MongoDbResource::Handles {
+    const std::shared_ptr<mongo::MongoClient> client;
+    const std::shared_ptr<mongo::Database> db;
+    const std::shared_ptr<mongo::Collection> coll;
+};
+
+struct MongoDbResource::ReloadGate {
+    std::mutex mutex;
+    bool open = false;
+    bool reloading = false;
+    std::shared_ptr<bbt::co::sync::CoWaiter> stop_waiter;
+    std::list<std::shared_ptr<mongo::MongoClient>> retired_clients;
+};
+
 namespace {
+
+constexpr auto kDefaultReloadTimeout = std::chrono::seconds{5};
+
 Error NotOpen() {
     return MakeError(ErrorCode::Closed, "Mongo component is not open");
 }
+
+bbt::co::Deadline EffectiveDeadline(bbt::co::Deadline deadline) {
+    if (deadline == bbt::co::Deadline::max())
+        return std::chrono::steady_clock::now() + kDefaultReloadTimeout;
+    return deadline;
 }
 
-struct MongoDbResource::Handles {
-    std::shared_ptr<mongo::MongoClient> client;
+template <class HandlesPtr>
+result<HandlesPtr> BuildMongoHandles(const MongoDbResource::Options& options,
+                                     std::shared_ptr<mongo::MongoClient>* out_failed_client) {
+    using Result = result<HandlesPtr>;
+    if (options.Database().empty() && !options.Collection().empty())
+        return Result::err(MakeError(ErrorCode::InvalidArgument, "default Mongo collection requires a database"));
+    auto created = mongo::MongoClient::Create(options.Config());
+    if (!created)
+        return Result::err(std::move(created.error()));
+    auto client = std::move(created).value();
+    auto keep_on_failure = boost::scope::make_scope_exit([&] {
+        if (out_failed_client)
+            *out_failed_client = client;
+        (void)client->Close();
+    });
+    if (auto started = client->Start(); !started)
+        return Result::err(std::move(started.error()));
     std::shared_ptr<mongo::Database> db;
     std::shared_ptr<mongo::Collection> coll;
-};
+    if (!options.Database().empty()) {
+        auto db_r = client->GetDatabase(options.Database());
+        if (!db_r)
+            return Result::err(std::move(db_r.error()));
+        db = std::move(db_r).value();
+        if (!options.Collection().empty()) {
+            auto coll_r = db->GetCollection(options.Collection());
+            if (!coll_r)
+                return Result::err(std::move(coll_r.error()));
+            coll = std::move(coll_r).value();
+        }
+    }
+    auto handles = std::make_shared<typename HandlesPtr::element_type>(
+        typename HandlesPtr::element_type{client, std::move(db), std::move(coll)});
+    keep_on_failure.set_active(false);
+    return Result::ok(std::move(handles));
+}
+
+template <class Gate>
+void DrainRetiredClients(Gate& gate, bbt::co::Deadline deadline,
+                         std::list<std::shared_ptr<mongo::MongoClient>> extra_node,
+                         std::optional<Error>* first_error,
+                         const char* extra_timeout_prefix = nullptr) {
+    std::list<std::shared_ptr<mongo::MongoClient>> to_drain;
+    std::list<std::shared_ptr<mongo::MongoClient>> remaining;
+    const bool has_extra = !extra_node.empty() && static_cast<bool>(extra_node.front());
+    if (has_extra)
+        to_drain.splice(to_drain.end(), extra_node);
+    {
+        std::lock_guard<std::mutex> lk(gate.mutex);
+        to_drain.splice(to_drain.end(), gate.retired_clients);
+    }
+
+    bool is_extra = has_extra && extra_timeout_prefix != nullptr;
+    auto it = to_drain.begin();
+    try {
+        while (it != to_drain.end()) {
+            auto cur = it++;
+            if (!*cur) {
+                to_drain.erase(cur);
+                is_extra = false;
+                continue;
+            }
+            if (auto shut = (*cur)->Shutdown(deadline); !shut) {
+                if (first_error && !*first_error) {
+                    if (is_extra && extra_timeout_prefix)
+                        *first_error = MakeError(shut.error().code,
+                                                 std::string(extra_timeout_prefix) + shut.error().message);
+                    else
+                        *first_error = shut.error();
+                }
+                remaining.splice(remaining.end(), to_drain, cur);
+            } else {
+                to_drain.erase(cur);
+            }
+            is_extra = false;
+        }
+    } catch (...) {
+        std::lock_guard<std::mutex> lk(gate.mutex);
+        gate.retired_clients.splice(gate.retired_clients.end(), remaining);
+        gate.retired_clients.splice(gate.retired_clients.end(), to_drain);
+        throw;
+    }
+    if (!remaining.empty()) {
+        std::lock_guard<std::mutex> lk(gate.mutex);
+        gate.retired_clients.splice(gate.retired_clients.end(), remaining);
+    }
+}
+
+}
 
 MongoDbResource::MongoDbResource(detail::ConstructKey key, Options options)
-    : CoComponent(std::move(key)), m_options(std::move(options)) {}
+    : CoComponent(std::move(key)),
+      m_options(std::move(options)),
+      m_reload_gate(std::make_shared<ReloadGate>()) {}
 
 MongoDbResource::~MongoDbResource() noexcept {
     if (auto handles = std::atomic_exchange(&m_handles, decltype(m_handles){})) {
@@ -27,6 +142,14 @@ MongoDbResource::~MongoDbResource() noexcept {
     }
     if (m_closing_client)
         (void)m_closing_client->Close();
+    std::list<std::shared_ptr<mongo::MongoClient>> retired;
+    {
+        std::lock_guard<std::mutex> lk(m_reload_gate->mutex);
+        retired.swap(m_reload_gate->retired_clients);
+    }
+    for (auto& client : retired)
+        if (client)
+            (void)client->Close();
 }
 
 result<std::shared_ptr<mongo::Database>> MongoDbResource::Database(std::string name) const {
@@ -75,73 +198,194 @@ bool MongoDbResource::IsClosed() const noexcept {
 }
 
 bool MongoDbResource::IsReclaimed() const noexcept {
-    return m_closure.load() == Closure::Reclaimed;
+    std::lock_guard<std::mutex> lk(m_reload_gate->mutex);
+    return m_closure.load() == Closure::Reclaimed && m_reload_gate->retired_clients.empty();
 }
 
 bbt_co_async result<void> MongoDbResource::OnStart() {
-    if (m_closure.load() == Closure::Closing || m_closing_client)
-        return result<void>::err(MakeError(
-            ErrorCode::Overloaded,
-            "Mongo component previous client has not been reclaimed"));
-    if (m_options.Database().empty() && !m_options.Collection().empty())
-        return result<void>::err(MakeError(ErrorCode::InvalidArgument, "default Mongo collection requires a database"));
-    auto created = mongo::MongoClient::Create(m_options.Config());
-    if (!created)
-        return result<void>::err(std::move(created.error()));
-    auto client = std::move(created).value();
+    {
+        std::lock_guard<std::mutex> lk(m_reload_gate->mutex);
+        if (m_closure.load() == Closure::Closing || m_closing_client || !m_reload_gate->retired_clients.empty())
+            return result<void>::err(MakeError(
+                ErrorCode::Overloaded,
+                "Mongo component previous client has not been reclaimed"));
+    }
+    std::shared_ptr<mongo::MongoClient> failed_client;
+    auto built = BuildMongoHandles<std::shared_ptr<Handles>>(m_options, &failed_client);
+    if (!built) {
+        if (failed_client) {
+            m_closing_client = std::move(failed_client);
+            m_closure.store(Closure::Closing);
+        }
+        return result<void>::err(std::move(built.error()));
+    }
+    {
+        std::lock_guard<std::mutex> lk(m_reload_gate->mutex);
+        m_closure.store(Closure::Open);
+        std::atomic_store(&m_handles, std::move(built).value());
+        m_reload_gate->open = true;
+    }
+    return result<void>::ok();
+}
+
+bbt_co_async result<void> MongoDbResource::CoReload(Options options, bbt::co::Deadline deadline) {
+    if (!bbt::co::IsInCoroutineContext())
+        return result<void>::err(MakeError(ErrorCode::InvalidContext, "Mongo CoReload requires coroutine context"));
+
+    const auto effective_deadline = EffectiveDeadline(deadline);
+    if (std::chrono::steady_clock::now() >= effective_deadline)
+        return result<void>::err(MakeError(ErrorCode::TimedOut, "Mongo reload deadline expired"));
+
+    {
+        std::lock_guard<std::mutex> lk(m_reload_gate->mutex);
+        if (!m_reload_gate->open)
+            return result<void>::err(NotOpen());
+        if (m_reload_gate->reloading)
+            return result<void>::err(MakeError(ErrorCode::Overloaded, "Mongo reload already in progress"));
+        m_reload_gate->reloading = true;
+    }
+
+    auto release = boost::scope::make_scope_exit([this]() noexcept {
+        std::shared_ptr<bbt::co::sync::CoWaiter> to_notify;
+        {
+            std::lock_guard<std::mutex> lk(m_reload_gate->mutex);
+            m_reload_gate->reloading = false;
+            to_notify = m_reload_gate->stop_waiter;
+        }
+        if (to_notify)
+            to_notify->Notify();
+    });
+
+    if (!IsAcceptingReload())
+        return result<void>::err(MakeError(ErrorCode::Closed, "Mongo component is stopping or not running"));
 
     /**
-     * 未能发布的客户端也要保留到停止钩子确认回收，不能把启动失败当成已收口。
+     * 提前预分配退役节点，确保任何提交后或失败回收路径转移所有权均为 noexcept。
      */
-    auto seal_on_failure = boost::scope::make_scope_exit([&] {
-        m_closing_client = std::move(client);
-        m_closure.store(Closure::Closing);
-        (void)m_closing_client->Close();
-    });
-    if (auto started = client->Start(); !started)
-        return started;
-    auto handles = std::make_shared<Handles>();
-    handles->client = client;
-    if (!m_options.Database().empty()) {
-        auto db = client->GetDatabase(m_options.Database());
-        if (!db)
-            return result<void>::err(std::move(db.error()));
-        handles->db = std::move(db).value();
-        if (!m_options.Collection().empty()) {
-            auto coll = handles->db->GetCollection(m_options.Collection());
-            if (!coll)
-                return result<void>::err(std::move(coll.error()));
-            handles->coll = std::move(coll).value();
-        }
+    std::list<std::shared_ptr<mongo::MongoClient>> retire_slot(1);
+    std::shared_ptr<mongo::MongoClient> failed_client;
+    auto built = BuildMongoHandles<std::shared_ptr<Handles>>(options, &failed_client);
+    if (!built) {
+        *retire_slot.begin() = std::move(failed_client);
+        DrainRetiredClients(*m_reload_gate, effective_deadline, std::move(retire_slot), nullptr);
+        return result<void>::err(std::move(built.error()));
     }
-    m_closure.store(Closure::Open);
-    std::atomic_store(&m_handles, std::move(handles));
-    seal_on_failure.set_active(false);
+    auto candidate = std::move(built).value();
+    auto retire_candidate = [&] {
+        if (candidate->coll)
+            candidate->coll->Close();
+        (void)candidate->client->Close();
+        *retire_slot.begin() = candidate->client;
+        DrainRetiredClients(*m_reload_gate, effective_deadline, std::move(retire_slot), nullptr);
+    };
+
+    if (std::chrono::steady_clock::now() >= effective_deadline) {
+        retire_candidate();
+        return result<void>::err(MakeError(ErrorCode::TimedOut, "Mongo reload deadline expired before commit"));
+    }
+
+    std::shared_ptr<Handles> old_handles;
+    bool candidate_committed = false;
+    result<void> committed = result<void>::ok();
+    try {
+        committed = bbt_co_await CoCommitReload(
+            [&] {
+                old_handles = std::atomic_exchange(&m_handles, candidate);
+                candidate_committed = true;
+            },
+            [&] {
+                if (old_handles) {
+                    if (old_handles->coll)
+                        old_handles->coll->Close();
+                    (void)old_handles->client->Close();
+                }
+            },
+            effective_deadline);
+    } catch (...) {
+        if (!candidate_committed)
+            retire_candidate();
+        throw;
+    }
+    if (!committed) {
+        retire_candidate();
+        return committed;
+    }
+
+    std::optional<Error> first_error;
+    if (old_handles)
+        *retire_slot.begin() = old_handles->client;
+    DrainRetiredClients(*m_reload_gate, effective_deadline, std::move(retire_slot), &first_error,
+                        "Mongo CoReload: new snapshot active, old client shutdown failed: ");
+    if (first_error)
+        return result<void>::err(std::move(*first_error));
     return result<void>::ok();
 }
 
 bbt_co_async result<void> MongoDbResource::OnStop(bbt::co::Deadline deadline) {
-    if (m_closure.load() == Closure::Open) {
-        auto handles = std::atomic_exchange(&m_handles, decltype(m_handles){});
-        if (!handles)
-            return result<void>::ok();
-        m_closing_client = handles->client;
-        m_closure.store(Closure::Closing);
-        if (handles->coll)
-            handles->coll->Close();
+    std::shared_ptr<bbt::co::sync::CoWaiter> waiter;
+    std::shared_ptr<Handles> to_close;
+    {
+        std::lock_guard<std::mutex> lk(m_reload_gate->mutex);
+        m_reload_gate->open = false;
+        if (m_closure.load() == Closure::Open) {
+            to_close = std::atomic_exchange(&m_handles, decltype(m_handles){});
+            if (to_close) {
+                m_closing_client = to_close->client;
+                m_closure.store(Closure::Closing);
+            }
+        }
+        if (m_reload_gate->reloading) {
+            waiter = bbt::co::sync::CoWaiter::Create();
+            m_reload_gate->stop_waiter = waiter;
+        }
+    }
+    if (to_close) {
+        if (to_close->coll)
+            to_close->coll->Close();
 
         /**
          * 即使 Shutdown 拒绝非法期限，已借出的数据库和集合也不能再接纳新操作。
          */
-        (void)m_closing_client->Close();
+        (void)to_close->client->Close();
     }
-    if (!m_closing_client)
-        return result<void>::ok();
-    auto stopped = m_closing_client->Shutdown(deadline);
-    if (!stopped)
-        return stopped;
-    m_closing_client.reset();
+    if (waiter) {
+        bbt::co::WaitOptions wait;
+        wait.deadline = deadline;
+        const auto status = bbt_co_await waiter->WaitWithCallback(wait, [this, waiter] {
+            std::lock_guard<std::mutex> lk(m_reload_gate->mutex);
+            if (!m_reload_gate->reloading)
+                waiter->Notify();
+            return true;
+        });
+        std::lock_guard<std::mutex> lk(m_reload_gate->mutex);
+        if (m_reload_gate->stop_waiter == waiter)
+            m_reload_gate->stop_waiter.reset();
+        if (m_reload_gate->reloading) {
+            const auto code = status == bbt::co::WaitStatus::TimedOut
+                                  ? ErrorCode::TimedOut
+                              : status == bbt::co::WaitStatus::Cancelled
+                                  ? ErrorCode::Cancelled
+                                  : ErrorCode::RuntimeUnavailable;
+            return result<void>::err(MakeError(code, "Mongo stop waiting for in-flight reload"));
+        }
+    }
+
+    std::optional<Error> first_error;
+    if (m_closing_client) {
+        auto stopped = m_closing_client->Shutdown(deadline);
+        if (!stopped)
+            first_error = std::move(stopped.error());
+        else
+            m_closing_client.reset();
+    }
+    DrainRetiredClients(*m_reload_gate, deadline, {}, &first_error);
+
+    if (first_error) {
+        m_closure.store(Closure::Closing);
+        return result<void>::err(std::move(*first_error));
+    }
     m_closure.store(Closure::Reclaimed);
     return result<void>::ok();
 }
+
 }

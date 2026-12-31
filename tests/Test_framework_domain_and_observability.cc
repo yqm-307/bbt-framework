@@ -72,6 +72,7 @@ public:
     };
 
     Cache(fw::detail::ConstructKey key, Options options) : CoComponent(key), m_options(std::move(options)) {}
+    auto LookupExtra() const { return GetComponent<Cache>("extra"); }
 
     bbt_co_async fw::CoRpcResp Read(const fw::CoRpcReq& request) {
         if (Value(request.Parse<std::string>()) == "synthetic-request-body-stage6") {
@@ -94,7 +95,7 @@ class Service final : public fw::CoService<Cache> {
 public:
     static constexpr std::string_view kServiceName = "stage6-service";
     explicit Service(fw::detail::ConstructKey key) : CoService(key) {}
-    auto CacheHandle() const { return Value(GetComponent<Cache>("cache")); }
+    auto LookupCache() const { return GetComponent<Cache>("cache"); }
     auto Caller() const { return CreateServiceCaller(); }
     using CoService::SpawnTask;
 
@@ -146,7 +147,7 @@ struct Fixture {
         CHECK(bbt_co_await app->CoInstallComponent<Cache>("next", Cache::Options{22, {}}));
         old = Value(app->FindComponent("old"));
         next = Value(app->FindComponent("next"));
-        CHECK(bbt_co_await app->CoBindRole(service, "cache", old));
+        CHECK(app->CoBindRole(service, "cache", old));
         CHECK(bbt_co_await app->CoStart());
         CHECK(app->PublishComponentMethod<&Cache::Read>(service, "cache", "read"));
     }
@@ -169,8 +170,7 @@ int ReadValue(fw::result<fw::CoRpcResp> reply) {
 void CheckDrained(const fw::CoApp& app) {
     const auto registry = app.GetRegistryStats();
     const auto dispatcher = app.GetDispatcherStats();
-    CHECK(registry.active_borrows == 0 && registry.active_exec_leases == 0 && registry.observer_callbacks_inflight == 0);
-    CHECK(registry.borrows_acquired_total == registry.borrows_released_total);
+    CHECK(registry.active_exec_leases == 0 && registry.observer_callbacks_inflight == 0);
     CHECK(registry.exec_leases_acquired_total == registry.exec_leases_released_total);
     CHECK(dispatcher.executing == 0 && dispatcher.admitted_total == dispatcher.completed_total + dispatcher.error_total);
     CHECK(app.PendingCleanup().empty());
@@ -184,7 +184,7 @@ bbt_co_async void VerifyDomain() {
     bbt_co_await f.Start();
     CHECK(bbt_co_await f.app->CoInstallComponent<Cache>("standby", Cache::Options{33, {}}));
     const auto standby = Value(f.app->FindComponent("standby"));
-    const auto handle = Instance<Service>(*f.app, f.service).CacheHandle();
+    CHECK(Value(Instance<Service>(*f.app, f.service).LookupCache()) != nullptr);
     fw::OrderedGrant grant;
     grant.service = "svc";
     grant.actor_key = "actor";
@@ -207,27 +207,6 @@ bbt_co_async void VerifyDomain() {
     auto rejected = content;
     rejected.request_bytes = "rejected";
 
-    /**
-     * P1-06：已取得的活动 ComponentBorrow 在原生线程中也不得解引用。
-     */
-    {
-        auto active_borrow = Value(handle.Borrow());
-        CHECK(active_borrow.Valid() && active_borrow.TryGet() != nullptr);
-        std::thread borrow_native([&] {
-            CHECK(!co::IsInCoroutineContext());
-            CHECK(active_borrow.TryGet() == nullptr);
-            bool borrow_get_rejected = false;
-            try {
-                (void)active_borrow.Get();
-            } catch (const std::logic_error&) {
-                borrow_get_rejected = true;
-            }
-            CHECK(borrow_get_rejected);
-        });
-        borrow_native.join();
-        CHECK(active_borrow.TryGet() != nullptr);
-        active_borrow.Release();
-    }
     const auto before = f.app->InspectApp();
     const auto object = Value(f.app->InspectObject(f.service.Id()));
     const auto standby_before = Value(f.app->InspectObject(standby.Id()));
@@ -236,16 +215,20 @@ bbt_co_async void VerifyDomain() {
     Signal native_done;
     std::promise<void> allow_shutdown;
     auto shutdown_allowed = allow_shutdown.get_future();
+    auto* svc_ptr = &Instance<Service>(*f.app, f.service);
+    auto* cache_ptr = &Instance<Cache>(*f.app, f.old);
     std::thread native([&] {
         CHECK(!co::IsInCoroutineContext());
-        CheckError(handle.Borrow(), Code::InvalidContext);
-        CHECK(handle.lock() == nullptr);
+        CheckError(f.app->GetComponent<Cache>("old"), Code::InvalidContext);
+        CheckError(f.app->GetComponent<Cache>(f.old), Code::InvalidContext);
+        CheckError(svc_ptr->LookupCache(), Code::InvalidContext);
+        CheckError(cache_ptr->LookupExtra(), Code::InvalidContext);
         CheckError(session->prepare(), Code::InvalidContext);
         CheckError(session->BindForSend(first, rejected), Code::InvalidContext);
         CheckError(f.app->PublishComponentMethod<&Cache::Read>(f.service, "cache", "illegal"), Code::InvalidContext);
         CheckError(f.app->UnpublishMethod(f.service, "read"), Code::InvalidContext);
         CheckError(f.app->CoBindRole(f.service, "extra", f.next), Code::InvalidContext);
-        CheckError(f.app->CoRebindRole(f.service, "cache", f.next), Code::InvalidContext);
+        CheckError(f.app->CoUnbindRole(f.service, "cache"), Code::InvalidContext);
         CheckError(f.app->CoStartObject(standby), Code::InvalidContext);
         CheckError(f.app->CoStopObject(f.service), Code::InvalidContext);
         CheckError(f.app->CoStop(), Code::InvalidContext);
@@ -256,9 +239,8 @@ bbt_co_async void VerifyDomain() {
         const auto dispatcher = f.app->GetDispatcherStats();
         CHECK(retained->state == before.state && service.state == object.state && standby_after.state == standby_before.state);
         CHECK(service.accepting && !service.gate_closed && service.bindings.size() == 1);
-        CHECK(service.bindings[0].target_id == f.old.Id() && service.bindings[0].binding_generation == handle.BindingGeneration());
-        CHECK(stats.active_borrows == 0 && stats.borrows_acquired_total == before.registry.borrows_acquired_total);
-        CHECK(stats.borrows_rejected_total == before.registry.borrows_rejected_total && stats.active_bindings == before.registry.active_bindings);
+        CHECK(service.bindings[0].target_id == f.old.Id());
+        CHECK(stats.active_bindings == before.registry.active_bindings);
         CHECK(dispatcher.admitted_total == before.dispatcher.admitted_total && dispatcher.active == before.dispatcher.active);
         CHECK(f.app->PendingCleanup().empty() && f.app->LifecycleFailures().empty());
         const auto methods = Value(f.app->PublishedMethods(f.service));
@@ -287,16 +269,15 @@ bbt_co_async void VerifyDomain() {
 }
 
 /**
- * 卸载独立目标触发真实事件；关闭订阅者要等回调并等其组件借用。
+ * 卸载独立目标触发真实事件；关闭订阅者要等在途观察回调排空。
  */
 bbt_co_async void VerifyDrain(bool uninstall) {
     Fixture f;
     bbt_co_await f.Start();
-    auto borrow = Value(Instance<Service>(*f.app, f.service).CacheHandle().Borrow());
     const auto worker = std::this_thread::get_id();
     Gate observer;
     Signal event_done;
-    auto token = Value(bbt_co_await f.app->CoObserve(f.service, f.next, [&](const fw::ObjectStateEvent&) {
+    auto token = Value(f.app->CoObserve(f.service, f.next, [&](const fw::ObjectStateEvent&) {
         CHECK(std::this_thread::get_id() == worker);
         observer.entered.Notify();
         bbt_co_await Wait(observer.release);
@@ -306,7 +287,6 @@ bbt_co_async void VerifyDrain(bool uninstall) {
         event_done.Notify();
     };
     bbt_co_await Wait(observer.entered);
-    CHECK(f.app->GetRegistryStats().active_borrows == 1);
     CHECK(f.app->GetRegistryStats().observer_callbacks_inflight == 1);
     CheckError(bbt_co_await token.CoRevoke(Clock::now() + 25ms), Code::TimedOut);
     CHECK(f.app->GetRegistryStats().observer_callbacks_inflight == 1);
@@ -317,13 +297,11 @@ bbt_co_async void VerifyDrain(bool uninstall) {
     bbtco [&]() {
         CHECK(std::this_thread::get_id() == worker);
         CHECK(Value(f.app->InspectObject(f.service.Id())).gate_closed);
-        CHECK(f.app->GetRegistryStats().active_borrows == 1);
+        CHECK(!close_returned && f.app->GetRegistryStats().observer_callbacks_inflight == 1);
         observer.release.Notify();
         bbt_co_await Wait(event_done);
         CHECK(bbt_co_await token.CoRevoke(Clock::now() + 2s));
-        CHECK(!close_returned && f.app->GetRegistryStats().observer_callbacks_inflight == 0);
-        CHECK(f.app->GetRegistryStats().active_borrows == 1);
-        borrow.Release();
+        CHECK(f.app->GetRegistryStats().observer_callbacks_inflight == 0);
         released.Notify();
     };
     if (uninstall)
@@ -361,7 +339,7 @@ bbt_co_async void VerifyCompetition() {
                 const auto snapshot = f.app->InspectApp();
                 const auto registry = f.app->GetRegistryStats();
                 const auto dispatcher = f.app->GetDispatcherStats();
-                CHECK(snapshot.objects.size() <= 5 && registry.active_borrows <= 1 && registry.active_exec_leases <= 1);
+                CHECK(snapshot.objects.size() <= 5 && registry.active_exec_leases <= 1);
                 CHECK(dispatcher.executing <= 1);
                 if (++reads == 16)
                     sampled.Notify();
@@ -379,12 +357,12 @@ bbt_co_async void VerifyCompetition() {
         bbt_co_await Wait(sampled);
         const auto before = reads.load();
         std::atomic<unsigned> stopped_events{0};
-        auto token = Value(bbt_co_await f.app->CoObserve(f.app->Handle(), f.service, [&](const fw::ObjectStateEvent& event) {
+        auto token = Value(f.app->CoObserve(f.app->Handle(), f.service, [&](const fw::ObjectStateEvent& event) {
             if (event.state == fw::ObjectState::Stopped)
                 ++stopped_events;
         }));
-        CHECK(bbt_co_await f.app->CoRebindRole(f.service, "cache", f.next));
-        auto temporary = Value(bbt_co_await f.app->CoObserve(f.source, f.service, [](const fw::ObjectStateEvent&) {}));
+        CheckError(f.app->CoBindRole(f.service, "extra", f.next), Code::InvalidArgument);
+        auto temporary = Value(f.app->CoObserve(f.source, f.service, [](const fw::ObjectStateEvent&) {}));
         CHECK(bbt_co_await temporary.CoRevoke(Clock::now() + 2s));
         CheckError(bbt_co_await f.Call(), Code::Overloaded);
         CHECK(bbt_co_await f.app->CoStop(Deadline(35ms)));
@@ -420,15 +398,13 @@ bool HasBlocker(const fw::ObjectRuntimeSnapshot& object, std::string_view prefix
 bbt_co_async void VerifyBlockers() {
     Fixture f;
     bbt_co_await f.Start();
-    const auto original = Instance<Service>(*f.app, f.service).CacheHandle();
-    auto borrow = Value(original.Borrow());
     Signal returned;
     bbtco [&]() {
         CHECK(ReadValue(bbt_co_await f.Call(true)) == 11);
         returned.Notify();
     };
     bbt_co_await Wait(f.call->entered);
-    CHECK(bbt_co_await f.app->CoRebindRole(f.service, "cache", f.next));
+    CheckError(f.app->CoBindRole(f.service, "extra", f.next), Code::InvalidArgument);
     Gate task;
     CHECK(Instance<Service>(*f.app, f.service).SpawnTask("held-task", [&](fw::ObjectStopToken) {
         task.entered.Notify();
@@ -445,55 +421,40 @@ bbt_co_async void VerifyBlockers() {
     f.call->release.Notify();
     bbt_co_await Wait(returned);
 
-    const auto rebound = Value(f.app->InspectObject(f.service.Id()));
-    const auto active = std::find_if(rebound.bindings.begin(), rebound.bindings.end(), [](const auto& binding) { return !binding.retiring; });
-    CHECK(active != rebound.bindings.end() && active->role == "cache");
-    CHECK(active->target_id == f.next.Id() && active->target_generation == f.next.Generation());
-    CHECK(ReadValue(bbt_co_await f.Call()) == 22);
+    const auto frozen = Value(f.app->InspectObject(f.service.Id()));
+    CHECK(frozen.bindings.size() == 1 && frozen.bindings.front().role == "cache");
+    CHECK(frozen.bindings.front().target_id == f.old.Id() && frozen.bindings.front().target_generation == f.old.Generation());
+    CHECK(ReadValue(bbt_co_await f.Call()) == 11);
 
     unsigned incomplete_events = 0;
-    auto observer = Value(bbt_co_await f.app->CoObserve(f.app->Handle(), f.service, [&](const fw::ObjectStateEvent& event) {
+    auto observer = Value(f.app->CoObserve(f.app->Handle(), f.service, [&](const fw::ObjectStateEvent& event) {
         if (event.state != fw::ObjectState::StopIncomplete)
             return;
         CHECK(event.id == f.service.Id() && event.generation == f.service.Generation());
         CHECK(event.error && event.error->code == Code::TimedOut && event.error->message.empty());
         ++incomplete_events;
     }));
+    CheckError(bbt_co_await f.app->CoPauseObject(f.old, Deadline()), Code::Overloaded);
+    CheckError(bbt_co_await f.app->CoStopObject(f.old, Deadline()), Code::Overloaded);
     CheckError(bbt_co_await f.app->CoStopObject(f.service, Deadline(35ms)), Code::TimedOut);
     CHECK(incomplete_events == 1);
     const auto snapshot = f.app->InspectApp();
     const auto current = Value(f.app->InspectObject(f.service.Id()));
-    const auto old = Value(f.app->InspectObject(f.old.Id()));
     CHECK(current.id == f.service.Id() && current.generation == f.service.Generation());
     CHECK(!current.accepting && current.gate_closed && current.state == fw::ObjectState::StopIncomplete);
-    CHECK(current.active_tasks == 1 && HasBlocker(current, "pending_tasks=") && HasBlocker(current, "outgoing_borrows="));
-    CHECK(old.retiring_borrows == 1 && HasBlocker(old, "retiring_borrows="));
+    CHECK(current.active_tasks == 1 && HasBlocker(current, "pending_tasks="));
     CHECK(current.published_methods.size() == 1 && current.published_methods[0].method_name == "read" && current.published_methods[0].role == "cache");
-    CHECK(current.bindings.size() == 2);
-    for (const auto& target : {f.old, f.next}) {
-        const auto found = std::find_if(current.bindings.begin(), current.bindings.end(), [&](const auto& binding) {
-            return binding.target_id == target.Id();
-        });
-        CHECK(found != current.bindings.end());
-        const auto& binding = *found;
-        CHECK(binding.role == "cache" && binding.target_id == target.Id() && binding.target_generation == target.Generation());
-        if (target.Id() == f.old.Id())
-            CHECK(binding.retiring && binding.binding_generation == original.BindingGeneration() && binding.active_borrows == 1);
-        else
-            CHECK(binding.binding_generation == active->binding_generation && binding.active_borrows == 0);
-    }
+    CHECK(current.bindings.size() == 1);
     const auto cleanup = f.app->PendingCleanup();
     const auto blocked = [&](const auto& row) {
-        return row.object_id == current.id && row.generation == current.generation && row.pending_borrows == 1 && row.pending_tasks == 1 && row.code == Code::TimedOut;
+        return row.object_id == current.id && row.generation == current.generation && row.pending_tasks == 1 && row.code == Code::TimedOut;
     };
     CHECK(std::count_if(cleanup.begin(), cleanup.end(), blocked) == 1);
     CHECK(std::count_if(snapshot.pending_cleanup.begin(), snapshot.pending_cleanup.end(), blocked) == 1);
     CHECK(f.app->GetDispatcherStats().rejected_overloaded_total == 1);
     task.release.Notify();
-    borrow.Release();
     CHECK(bbt_co_await f.app->CoStopObject(f.service, Deadline()));
     CHECK(Value(f.app->InspectObject(f.service.Id())).blockers.empty());
-    CHECK(Value(f.app->InspectObject(f.old.Id())).blockers.empty());
     CHECK(bbt_co_await observer.CoRevoke(Clock::now() + 2s));
     CHECK(bbt_co_await f.app->CoStop(Deadline()));
     CHECK(f.app->InspectApp().pending_cleanup.empty());
@@ -592,7 +553,7 @@ bbt_co_async void VerifySlowObserver() {
     Fixture f(fw::AppOptions{}.SetAppLimits(limits));
     bbt_co_await f.Start();
     Gate observer;
-    auto slow = Value(bbt_co_await f.app->CoObserve(f.app->Handle(), f.next, [&](const fw::ObjectStateEvent& event) {
+    auto slow = Value(f.app->CoObserve(f.app->Handle(), f.next, [&](const fw::ObjectStateEvent& event) {
         CHECK(event.id == f.next.Id() && event.generation == f.next.Generation());
         observer.entered.Notify();
         bbt_co_await Wait(observer.release);
@@ -607,7 +568,7 @@ bbt_co_async void VerifySlowObserver() {
     CHECK(f.app->GetRegistryStats().observer_callbacks_inflight == 1);
     std::atomic<unsigned> delivered{0};
     Signal other_delivered;
-    auto other = Value(bbt_co_await f.app->CoObserve(f.app->Handle(), f.service, [&](const fw::ObjectStateEvent&) {
+    auto other = Value(f.app->CoObserve(f.app->Handle(), f.service, [&](const fw::ObjectStateEvent&) {
         delivered.fetch_add(1, std::memory_order_acq_rel);
         other_delivered.Notify();
     }));
@@ -639,7 +600,7 @@ bbt_co_async void VerifySlowObserver() {
     });
     auto closure_marker = std::make_shared<int>(42);
     std::weak_ptr<int> closure_weak = closure_marker;
-    auto drop_obs = Value(bbt_co_await f.app->CoObserve(
+    auto drop_obs = Value(f.app->CoObserve(
         f.app->Handle(), f.service, [marker = std::move(closure_marker)](const fw::ObjectStateEvent&) {
             (void)*marker;
         }));
@@ -673,7 +634,7 @@ bbt_co_async void VerifySlowObserver() {
     auto copy_fail_arm = std::make_shared<std::atomic<bool>>(false);
     auto copy_fail_marker = std::make_shared<int>(7);
     std::weak_ptr<int> copy_fail_weak = copy_fail_marker;
-    auto copy_fail_obs = Value(bbt_co_await f.app->CoObserve(
+    auto copy_fail_obs = Value(f.app->CoObserve(
         f.app->Handle(), f.service,
         fw::ObjectObserver(ThrowOnDispatchCopy(copy_fail_arm, std::move(copy_fail_marker)))));
     copy_fail_arm->store(true, std::memory_order_release);
@@ -687,7 +648,7 @@ bbt_co_async void VerifySlowObserver() {
 
     /* 验证自身状态转换（CoPauseObject）也不被目标上的慢观察者无限阻塞。 */
     Gate pause_observer;
-    auto slow_pause = Value(bbt_co_await f.app->CoObserve(f.app->Handle(), f.service, [&](const fw::ObjectStateEvent&) {
+    auto slow_pause = Value(f.app->CoObserve(f.app->Handle(), f.service, [&](const fw::ObjectStateEvent&) {
         pause_observer.entered.Notify();
         bbt_co_await Wait(pause_observer.release);
     }));

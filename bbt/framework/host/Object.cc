@@ -1,9 +1,7 @@
 /**
- * framework 公共值层实现：Options 校验、ObjectHandle/ObserverToken 的
- * Registry 委托、AppObjectAddress 校验、ComponentBorrow 释放。
+ * framework 公共值层实现：Options 校验与 ObjectHandle/ObserverToken 的 Registry 委托。
  */
 
-#include <bbt/framework/Address.hpp>
 #include <bbt/framework/Object.hpp>
 #include <bbt/framework/CoService.hpp>
 #include <bbt/framework/internal/Registry.hpp>
@@ -92,32 +90,6 @@ bool ObserverToken::IsActive() const noexcept {
     if (!reg)
         return false;
     return reg->ObserverActive(m_id);
-}
-
-/**
- * ---- ComponentBorrow ----
- */
-
-/**
- * _Release 为内联（见 Object.hpp）。
- */
-
-/**
- * ---- ComponentHandle ----
- * IsValid/Borrow 需要 Registry 内部簿记；实现放在 Registry.cc
- * （模板成员函数的显式实例化也在那里做——业务只经 GetComponent/BindComponent
- * 获得实例化类型）。
- */
-
-/**
- * ---- AppObjectAddress ----
- */
-
-result<void> AppObjectAddress::Validate() const {
-    if (m_service_name.empty())
-        return result<void>::err(MakeError(ErrorCode::InvalidArgument,
-                                           "AppObjectAddress: service name empty"));
-    return result<void>::ok();
 }
 
 }

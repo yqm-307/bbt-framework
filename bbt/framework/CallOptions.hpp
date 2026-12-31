@@ -73,11 +73,14 @@ struct CallOptions : public bbt::co::CoRuntimeOnly {
  * 拷贝 OrderedStamp 共享同一票据，保证重发校验使用首次绑定的内容。
  */
 struct OrderedStamp::State : public bbt::co::CoRuntimeOnly {
-    State(std::uint64_t sequence, std::string request_id,
+    State(std::uint64_t seq, std::string req_id,
           std::weak_ptr<detail::OrderedSessionState> issuer)
-        : ticket(sequence, std::move(request_id)), session(std::move(issuer)) {}
+        : sequence(seq), request_id(std::move(req_id)), session(std::move(issuer)) {}
 
-    OrderedTicket ticket;
+    const std::uint64_t sequence;
+    const std::string request_id;
+    OrderedTicket::BoundContent content;
+    bool bound{false};
 
     /* 核对签发关系，同时允许会话析构释放 grant 占位。 */
     const std::weak_ptr<detail::OrderedSessionState> session;
@@ -87,11 +90,11 @@ inline OrderedStamp::OrderedStamp(std::shared_ptr<State> state) noexcept
     : state_(std::move(state)) {}
 
 inline std::string OrderedStamp::request_id() const {
-    return state_ ? state_->ticket.request_id() : std::string{};
+    return state_ ? state_->request_id : std::string{};
 }
 
 inline std::uint64_t OrderedStamp::sequence() const {
-    return state_ ? state_->ticket.sequence() : 0;
+    return state_ ? state_->sequence : 0;
 }
 
 }

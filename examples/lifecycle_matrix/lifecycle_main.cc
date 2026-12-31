@@ -161,21 +161,33 @@ bbt_co_async int SettleIncompleteStop(const std::shared_ptr<fw::CoApp>& app) {
             return 4;
         bbt_co_await bbtco_sleep(10);
     }
-    auto un_svc = bbt_co_await app->CoUninstallService<
-        lifecycle::LifecycleGateService>(
+    auto svc_handle = app->FindService(lifecycle::LifecycleGateService::kServiceName);
+    if (!svc_handle) {
+        std::fprintf(stderr, "fixture: FindService failed: %s\n",
+                     svc_handle.error().message.c_str());
+        return 4;
+    }
+    auto un_svc = bbt_co_await app->CoUninstall(
+        svc_handle.value(),
         fw::LifecycleOptions{}.SetDeadline(
             std::chrono::steady_clock::now() + std::chrono::milliseconds{5000}));
     if (!un_svc) {
-        std::fprintf(stderr, "fixture: CoUninstallService failed: %s\n",
+        std::fprintf(stderr, "fixture: CoUninstall(service) failed: %s\n",
                      un_svc.error().message.c_str());
         return 4;
     }
-    auto un_comp = bbt_co_await app->CoUninstallComponent<CloseJournal>(
-        "close-journal", fw::ComponentOptions{},
+    auto comp_handle = app->FindComponent<CloseJournal>("close-journal");
+    if (!comp_handle) {
+        std::fprintf(stderr, "fixture: FindComponent failed: %s\n",
+                     comp_handle.error().message.c_str());
+        return 4;
+    }
+    auto un_comp = bbt_co_await app->CoUninstall(
+        comp_handle.value(),
         fw::LifecycleOptions{}.SetDeadline(
             std::chrono::steady_clock::now() + std::chrono::milliseconds{5000}));
     if (!un_comp) {
-        std::fprintf(stderr, "fixture: CoUninstallComponent failed: %s\n",
+        std::fprintf(stderr, "fixture: CoUninstall(component) failed: %s\n",
                      un_comp.error().message.c_str());
         return 4;
     }

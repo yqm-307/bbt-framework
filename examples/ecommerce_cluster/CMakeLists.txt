@@ -1,6 +1,6 @@
 # examples/ecommerce_cluster — 真实 Consul 注册中心 + 多进程动态发现的电商集群。
 #
-# 前置（父级 examples/ 入口已保证 NEED_TEST=ON 且 bbt_infra_rpc_net 在场）：
+# 前置（父级 examples/ 入口已保证 NEED_TEST=ON 且 bbt::infra_rpc_net 在场）：
 #   - bbt::infra_consul（infra 的 Consul adapter，需 BBT_INFRA_CONSUL=ON）；
 #   - protobuf 3.21.12 前缀（BBT_PROTOBUF_PREFIX，protoc 生成业务 schema）；
 #   - 一个可执行的 consul 二进制（仅 --consul/CTest 时传入，不做系统安装）。
@@ -68,6 +68,7 @@ target_link_libraries(ecommerce_cluster PRIVATE
     bbt::framework
     ecommerce_cluster_proto
     bbt::infra_consul
+    bbt::infra_http_net
     Boost::boost
     Threads::Threads)
 target_compile_options(ecommerce_cluster PRIVATE -Wall -Wextra)

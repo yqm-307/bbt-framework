@@ -46,7 +46,7 @@ struct FakeProto {
 
 /**
  * 特化必须写在包络被特化模板的命名空间（匿名命名空间类型可在全局域特化，
- * 同 rpc_surface 用例的 RouteTraits 写法）。
+ * 同 rpc_surface 用例的 RouteFields 写法）。
  */
 template <>
 struct bbt::framework::rpc_detail::ProtoCodec<FakeProto> {
@@ -221,8 +221,7 @@ template <class S>
 S* ManagedService(fw::CoApp& app, std::shared_ptr<void>& owner) {
     const auto reg = fw::RegistryForTest(app);
     std::lock_guard<std::mutex> lk(reg->Mutex());
-    auto* e = reg->FindByTypeNameLocked(
-        fw::ObjectKind::Service, S::kServiceName);
+    auto* e = reg->FindServiceLocked(S::kServiceName);
     if (!e)
         return nullptr;
     owner = e->object;

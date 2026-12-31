@@ -1,25 +1,12 @@
 #pragma once
 
-#include <functional>
 #include <memory>
-#include <type_traits>
 #include <utility>
 #include <bbt/framework/Component.hpp>
 #include <bbt/infra/net/Address.hpp>
 #include <bbt/infra/redis/Client.hpp>
 
 namespace bbt::framework {
-namespace detail {
-template <class T>
-struct RedisCallbackResult {
-    using Type = result<T>;
-};
-
-template <class T>
-struct RedisCallbackResult<result<T>> {
-    using Type = result<T>;
-};
-}
 
 /**
  * @brief 在多个服务间共享 Redis 客户端，拨号由所属 App 的宿主网络提供。
@@ -57,37 +44,58 @@ public:
     };
 
     /**
+     * @brief 重载控制选项：截止期限与是否预建时先探活建连。
+     */
+    class ReloadOptions {
+    public:
+        /**
+         * @brief 设置本次重载的绝对截止期限；默认 Deadline::max() 由组件采用有界默认期限。
+         */
+        ReloadOptions& SetDeadline(bbt::co::Deadline deadline) {
+            m_deadline = deadline;
+            return *this;
+        }
+
+        /**
+         * @brief 设置切换前是否对候选客户端执行 Connect 探活（默认开启）。
+         */
+        ReloadOptions& SetVerifyConnect(bool enabled) {
+            m_verify_connect = enabled;
+            return *this;
+        }
+
+        bbt::co::Deadline Deadline() const noexcept { return m_deadline; }
+        bool VerifyConnect() const noexcept { return m_verify_connect; }
+
+    private:
+        bbt::co::Deadline m_deadline = bbt::co::Deadline::max();
+        bool m_verify_connect = true;
+    };
+
+    /**
      * @brief 仅 Registry 经 ConstructKey 安装组件。
      */
     RedisNetResource(detail::ConstructKey key, Options options);
 
     /**
-     * @brief 在回调（含挂起期间）内保活客户端，仅借出引用，不转移关闭权。
-     * 使用 Redis 协程操作时须处于受管协程；不得保存客户端引用、另起任务使用或关闭客户端。
-     * @tparam Fn 接受 CoRedisCli&，返回 result<T>、独立拥有的值 T 或 void。
-     * @param fn 在客户端已发布且未摘除时同步调用的回调。
-     * @return result<T> 原样返回，普通值包装为 result<T>；未发布或已摘除时返回 Closed。
+     * @brief 获取当前生效客户端的共享指针快照；未开启或已停止时返回 Closed。
+     *
+     * 共享指针保活对象本体以避免 UAF，但不阻止 CoReload/OnStop 对旧客户端执行逻辑
+     * Close；切换或停止后旧快照上的操作可能返回 Closed 或网络错误。业务不得擅自
+     * 长期缓存或替代资源组件管理关闭权。
      */
-    template <class Fn>
-    bbt_co_async auto WithClient(Fn&& fn) {
-        using Return = std::invoke_result_t<Fn, bbt::infra::redis::CoRedisCli&>;
-        static_assert(!std::is_reference_v<Return>, "WithClient requires a value result");
-        using Value = std::remove_cv_t<Return>;
-        using Result = typename detail::RedisCallbackResult<Value>::Type;
-        if (!bbt::co::IsInCoroutineContext())
-            return Result::err(MakeError(ErrorCode::InvalidContext, "Redis WithClient requires coroutine context"));
-        const auto client = LoadClient();
-        if (!client)
-            return Result::err(MakeError(ErrorCode::Closed, "Redis component is not open"));
-        if constexpr (std::is_same_v<Value, Result>) {
-            return std::invoke(std::forward<Fn>(fn), *client);
-        } else if constexpr (std::is_void_v<Value>) {
-            std::invoke(std::forward<Fn>(fn), *client);
-            return Result::ok();
-        } else {
-            return Result::ok(std::invoke(std::forward<Fn>(fn), *client));
-        }
-    }
+    result<std::shared_ptr<bbt::infra::redis::CoRedisCli>> Client() const;
+
+    /**
+     * @brief 在受管协程中热重载 Redis 客户端配置。
+     *
+     * 执行顺序：预检状态与 deadline → 预建候选客户端（按需 Connect 探活）→ 复查期限
+     * 与框架生命周期门禁并原子切换生效快照 → 锁外关闭旧客户端 → 触发 Reloaded 观察事件。
+     * 并发重载返回 Overloaded，非协程返回 InvalidContext，未开启或停止中返回 Closed；
+     * 预建、探活或超时失败保留旧连接不变。
+     */
+    bbt_co_async result<void> CoReload(Options options, ReloadOptions reload);
+    bbt_co_async result<void> CoReload(Options options);
 
     /**
      * @brief 客户端未发布或已摘除时为 true；不反映宿主网络状态。
@@ -100,12 +108,16 @@ protected:
     bbt_co_async result<void> OnStop(bbt::co::Deadline deadline) override;
 
 private:
+    struct ReloadGate;
+
     std::shared_ptr<bbt::infra::redis::CoRedisCli> LoadClient() const noexcept;
-    void CloseClient() noexcept;
 
     const Options m_options;
+    std::shared_ptr<ReloadGate> m_reload_gate;
+    std::shared_ptr<bbt::infra::net::ISource> m_source;
     std::shared_ptr<bbt::infra::redis::CoRedisCli> m_client;
 
     friend class detail::Registry;
 };
+
 }

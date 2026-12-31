@@ -222,8 +222,7 @@ template <class S>
 S* ManagedService(fw::CoApp& app, std::shared_ptr<void>& owner) {
     const auto reg = fw::RegistryForTest(app);
     std::lock_guard<std::mutex> lk(reg->Mutex());
-    auto* e = reg->FindByTypeNameLocked(
-        fw::ObjectKind::Service, S::kServiceName);
+    auto* e = reg->FindServiceLocked(S::kServiceName);
     if (!e)
         return nullptr;
     owner = e->object;

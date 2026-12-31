@@ -52,14 +52,14 @@ driver ──V2 会话──▶ fixture(自有进程, 动态 loopback)
   `4`=收口未竟；`5`=绑定不符/绑定超时；`6`=journal 打开失败；`90`=用法错误。
 - `CoStop` 的期限耗尽时框架如实置 `AppState::StopIncomplete` 并保留 owner
   （不再无界续等）；fixture 的迟到路径据此**等在途 handler 真实终态**
-  （有限轮询 `PendingCleanup()`），再逐对象 `CoUninstallService` /
-  `CoUninstallComponent` 完成收口——不跳过排空、不削弱关闭断言。
+  （有限轮询 `PendingCleanup()`），再逐对象 `CoUninstall`
+  完成收口——不跳过排空、不削弱关闭断言。
 
 ## 构建与运行（一条路径）
 
 前置与 `examples/getvalue`、`examples/two_service` 完全相同（`-DNEED_TEST=ON`、
 `-DBBT_INFRA_HTTP_NET=ON -DBBT_INFRA_RPC_NET=ON` 且
-`-DBBT_PROTOBUF_PREFIX=<protobuf 3.21.12 前缀>` 使 `bbt_infra_rpc_net` 注册）：
+`-DBBT_PROTOBUF_PREFIX=<protobuf 3.21.12 前缀>` 使 `bbt::infra_rpc_net` 注册）：
 
 ```bash
 cmake --build <build> --target lifecycle_fixture --parallel 2

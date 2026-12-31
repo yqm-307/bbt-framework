@@ -1,18 +1,19 @@
-#pragma once
 /**
  * 电商商品/购物车示例的复用业务模块。
  *
  * 业务故事：PriceBook 组件保存价目与购物车行，CatalogService 在启动时写入
- * 目录价，CartService 在绑定变化时写入购物车行；两个服务绑定同一个 App
- * scope 的 "pricing" 实例，因此互相看得到对方写入的状态。
+ * 目录价，CartService 在启动时读取所绑定的价目实例并写入购物车行；装配方通过
+ * 启动前静态绑定决定两个服务共享或各自使用哪个 "pricing" 实例，运行中通过
+ * PriceBook::CoReload 原地更新单价并经 CoObserve 派发 Reloaded 通知。
  *
- * 本头只演示公开受管面：CoComponent/CoService、声明式
- * ServiceOptions::BindComponent、ComponentHandle::Borrow、生命周期与绑定
- * hook。同一份头被主例程与独立 node 进程各自装配——进程内共享的是组件实例，
- * 跨进程只共享代码，不共享对象。
+ * 本头只演示公开受管面：CoComponent/CoService、启动前绑定、不获取 Registry 全局锁的
+ * GetComponent<C>(role)、生命周期 hook 与 CoCommitReload。同一份头被主例程
+ * 与独立 node 进程各自装配——进程内共享的是组件实例，跨进程只共享代码，不共享对象。
  */
+#pragma once
 
 #include <atomic>
+#include <climits>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -32,7 +33,6 @@ namespace shop {
  * 业务语义。不做全局 using namespace，消费者不受影响。
  */
 namespace fw = bbt::framework;
-using bbt::framework::BindingEvent;
 using bbt::framework::ErrorCode;
 using bbt::framework::MakeError;
 using bbt::framework::result;
@@ -97,17 +97,17 @@ public:
     explicit PriceBook(ConstructKey key, Options o)
         : fw::CoComponent(key),
           m_version(o.version),
-          m_unit_price(o.unit_price_cents),
           m_halt_ms(o.halt_ms),
           m_fail_start(o.fail_start),
-          m_instance_seq(++s_instance_seq) {
+          m_instance_seq(++s_instance_seq),
+          m_unit_price(o.unit_price_cents) {
         ++s_constructed;
         ++s_live;
     }
 
     int Version() const noexcept { return m_version; }
-    int UnitPriceCents() const {
-        return Locked([this] { return m_unit_price; });
+    int UnitPriceCents() const noexcept {
+        return m_unit_price.load(std::memory_order_acquire);
     }
     int InstanceSeq() const noexcept { return m_instance_seq; }
     int CatalogSize() const {
@@ -120,8 +120,9 @@ public:
     void AddCatalogItem(const std::string& sku, int price_cents) {
         LockedVoid([&] { m_catalog[sku] = price_cents; });
     }
+
     /**
-     * @brief 追加购物车行（同 sku 数量累加）；由 CartService 在绑定变化时调用。
+     * @brief 追加购物车行（同 sku 数量累加）；由 CartService 在启动时调用。
      */
     void AddCartLine(const std::string& sku, int qty, int unit_price_cents) {
         LockedVoid([&] {
@@ -137,6 +138,31 @@ public:
     }
     int CartTotalCents() const {
         return Locked([this] { return m_cart_total_cents; });
+    }
+
+    /**
+     * @brief 在受管协程中原地重载单价并通知 CoObserve 订阅者。
+     */
+    bbt_co_async result<void> CoReload(int new_unit_price_cents) {
+        if (!bbt::co::IsInCoroutineContext())
+            return result<void>::err(MakeError(
+                ErrorCode::InvalidContext,
+                "PriceBook::CoReload requires coroutine context"));
+        if (new_unit_price_cents < 0 || new_unit_price_cents > INT_MAX / 2)
+            return result<void>::err(MakeError(
+                ErrorCode::InvalidArgument,
+                "PriceBook::CoReload: invalid unit price"));
+        int reload_version = 0;
+        return bbt_co_await CoCommitReload(
+            [&] {
+                m_unit_price.store(new_unit_price_cents, std::memory_order_release);
+                reload_version = m_reload_version.fetch_add(1, std::memory_order_acq_rel) + 1;
+            },
+            [&] {
+                Emit("event=price_reload instance_seq=" + std::to_string(m_instance_seq) +
+                     " unit_price=" + std::to_string(new_unit_price_cents) +
+                     " reload_version=" + std::to_string(reload_version));
+            });
     }
 
     /**
@@ -216,12 +242,13 @@ private:
     }
 
     const int m_version;
-    const int m_unit_price;
     const int m_halt_ms;
     const bool m_fail_start;
     const int m_instance_seq;
 
     mutable std::mutex m_mtx;
+    std::atomic<int> m_unit_price{0};
+    std::atomic<int> m_reload_version{1};
     std::map<std::string, int> m_catalog;
     std::map<std::string, int> m_cart_qty;
     int m_cart_total_cents = 0;
@@ -251,15 +278,12 @@ protected:
 
     bbt_co_async result<void> OnStart() override {
         Emit("event=service_hook service=catalog phase=start");
-        /**
-         * 这次调用固定当前价格本。后续改绑只影响下一次查找。
-         */
-        auto binding = GetComponent<PriceBook>(kPricingSlot);
-        if (!binding)
-            return result<void>::err(std::move(binding.error()));
-        auto book = binding.value().lock();
-        if (!book)
-            return result<void>::err(MakeError(ErrorCode::Closed, "price book expired"));
+
+        /* 启动期拓扑已冻结，GetComponent 直接从本服务只读绑定表不获取 Registry 全局锁返回 PriceBook*。 */
+        auto book_r = GetComponent<PriceBook>(kPricingSlot);
+        if (!book_r)
+            return result<void>::err(std::move(book_r.error()));
+        PriceBook* book = book_r.value();
         book->AddCatalogItem("sku-widget", book->UnitPriceCents());
         Emit("event=catalog_start instance_seq=" +
              std::to_string(book->InstanceSeq()) + " unit_price=" +
@@ -277,31 +301,17 @@ protected:
         Emit("event=service_hook service=catalog phase=uninstall");
     }
 
-    void OnBindingChanged(const BindingEvent& ev) override {
-        /**
-         * 通知到达时查当前绑定，记录此刻可见的实例。
-         */
-        std::string line = "event=binding_hook service=catalog bound=";
-        line += ev.bound ? "1" : "0";
-        auto h = GetComponent<PriceBook>(kPricingSlot);
-        auto book = h ? h.value().lock() : nullptr;
-        line += " instance_seq=";
-        line += book ? std::to_string(book->InstanceSeq()) : "-";
-        Emit(line);
-    }
-
     friend class bbt::framework::detail::Registry;
 };
 
 /**
- * @brief 购物车服务：运行期被显式绑定后，在绑定 hook 中写购物车行。
+ * @brief 购物车服务：启动时从冻结绑定读取价目实例并写入购物车行。
  */
 class CartService final : public fw::CoService<PriceBook> {
 public:
     static constexpr std::string_view kServiceName = "cart";
-    /**
-     * @brief 绑定 hook 每次写入的行数。
-     */
+
+    /* 启动时写入的行数。 */
     static constexpr int kQtyPerBinding = 2;
 
     explicit CartService(ConstructKey key)
@@ -317,6 +327,15 @@ protected:
 
     bbt_co_async result<void> OnStart() override {
         Emit("event=service_hook service=cart phase=start");
+        auto book_r = GetComponent<PriceBook>(kPricingSlot);
+        if (!book_r)
+            return result<void>::err(std::move(book_r.error()));
+        PriceBook* book = book_r.value();
+        book->AddCartLine("sku-widget", kQtyPerBinding, book->UnitPriceCents());
+        Emit("event=cart_start instance_seq=" +
+             std::to_string(book->InstanceSeq()) + " unit_price=" +
+             std::to_string(book->UnitPriceCents()) + " cart_total=" +
+             std::to_string(book->CartTotalCents()));
         return result<void>::ok();
     }
 
@@ -327,28 +346,6 @@ protected:
 
     void OnUninstall() override {
         Emit("event=service_hook service=cart phase=uninstall");
-    }
-
-    void OnBindingChanged(const BindingEvent& ev) override {
-        if (!ev.bound) {
-            Emit("event=binding_hook service=cart bound=0");
-            return;
-        }
-        auto h = GetComponent<PriceBook>(kPricingSlot);
-        if (!h) {
-            Emit("event=cart_binding error=not_bound");
-            return;
-        }
-        auto book = h.value().lock();
-        if (!book) {
-            Emit("event=cart_binding error=expired");
-            return;
-        }
-        book->AddCartLine("sku-widget", kQtyPerBinding, book->UnitPriceCents());
-        Emit("event=cart_binding bound=1 instance_seq=" +
-             std::to_string(book->InstanceSeq()) + " unit_price=" +
-             std::to_string(book->UnitPriceCents()) + " cart_total=" +
-             std::to_string(book->CartTotalCents()));
     }
 
     friend class bbt::framework::detail::Registry;

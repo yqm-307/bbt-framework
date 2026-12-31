@@ -5,14 +5,14 @@
 #          RedisNetResource "cache"（经 BorrowNetworkSource 共享宿主网络引擎，
 #          服务 OnStart 显式 Connect，OnStop 只关闭自身客户端）+ MongoDbResource "docs"
 #          （OnStop 接收截止期限并保留超时未收口原实例供续等），服务经
-#          ServiceOptions::BindComponent 声明绑定、handler 经 GetComponent+Borrow 取用）
+#          CoBindRole 绑定、handler 经 GetComponent+Client/DefaultCollection 取用）
 #   svc_b  gateway（handler 内 CoServiceBase::call 跨进程到 svc_a；
 #          static_routes 显式白名单唯一出口）
 #   driver 演示客户端（HostHook 在原生主线程运行共享 net::Engine + infra 公开
 #          CoRpcClient，不手写后台 Engine 线程，不引用 framework internal 头）
 #
 # 本目录只在 BBT_ENABLE_DUAL_SERVICE_EXAMPLE=ON 且根 CMakeLists 的 fail-closed
-# 门禁通过时被加入：NEED_TEST、bbt_infra_rpc_net、bbt::infra_redis_net、
+# 门禁通过时被加入：NEED_TEST、bbt::infra_rpc_net、bbt::infra_redis_net、
 # bbt::infra_mongo 四项齐备，缺任一条件在 configure 阶段即 FATAL。因此这里的
 # 三个 target 不需要再做条件判定，也不会出现「缺依赖时静默少编译一个二进制」。
 

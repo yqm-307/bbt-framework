@@ -4,7 +4,6 @@
 #include <utility>
 
 #include <bbt/framework/internal/CallOptionsAdapter.hpp>
-#include <bbt/framework/internal/ErrorDomainRule.hpp>
 #include <bbt/framework/internal/InboundDispatcher.hpp>
 #include <bbt/framework/internal/RpcBridge.hpp>
 
@@ -123,12 +122,7 @@ bbt_co_async result<bbt::infra::rpc::Response> AppRuntimeState::Dispatch(
         return result<bbt::infra::rpc::Response>::err(MakeError(
             ErrorCode::RuntimeUnavailable,
             "dispatch runtime not published or already released"));
-    auto reply = bbt_co_await dispatcher->Dispatch(request, on_dispatched, local_attempt_id, local);
-    if (!reply) {
-        if (auto valid = ValidateErrorAtBoundary(reply.error()); !valid)
-            return result<bbt::infra::rpc::Response>::err(std::move(valid.error()));
-    }
-    return reply;
+    return bbt_co_await dispatcher->Dispatch(request, on_dispatched, local_attempt_id, local);
 }
 
 }

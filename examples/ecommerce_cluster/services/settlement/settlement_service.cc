@@ -22,13 +22,10 @@ bbt_co_async result<void> SettlementService::OnStart() {
     auto db = GetComponent<MongoDbResource>("bills");
     if (!db)
         return result<void>::err(std::move(db.error()));
-    auto borrow = db.value().Borrow();
-    if (!borrow)
-        return result<void>::err(std::move(borrow.error()));
     auto filter = bbt::infra::mongo::Document::FromJson("{}");
     if (!filter)
         return result<void>::err(std::move(filter.error()));
-    auto coll = borrow.value().Get().DefaultCollection();
+    auto coll = db.value()->DefaultCollection();
     if (!coll)
         return result<void>::err(std::move(coll.error()));
     auto read = bbt_co_await coll.value()->FindOne(
@@ -60,13 +57,10 @@ CoRpcResp SettlementService::Settle(CoRpcReq req) {
         auto db = GetComponent<MongoDbResource>("bills");
         if (!db)
             return fail(db.error());
-        auto borrow = db.value().Borrow();
-        if (!borrow)
-            return fail(borrow.error());
         auto budget = StorageBudget();
         if (!budget)
             return fail(budget.error());
-        MongoDbResource& coll = borrow.value().Get();
+        MongoDbResource& coll = *db.value();
         auto old = ReadRecord(coll, order.order_id(), budget.value());
         if (!old && old.error().code != ErrorCode::NotFound)
             return fail(old.error());
@@ -99,13 +93,10 @@ CoRpcResp SettlementService::GetBill(CoRpcReq req) {
         auto db = GetComponent<MongoDbResource>("bills");
         if (!db)
             return CoRpcResp::Error(db.error());
-        auto borrow = db.value().Borrow();
-        if (!borrow)
-            return CoRpcResp::Error(borrow.error());
         auto budget = StorageBudget();
         if (!budget)
             return CoRpcResp::Error(budget.error());
-        auto r = ReadRecord(borrow.value().Get(), q.value().order_id(), budget.value());
+        auto r = ReadRecord(*db.value(), q.value().order_id(), budget.value());
         if (!r)
             return CoRpcResp::Error(r.error());
         StorageHop("settlement", "GetBill", q.value().order_id(), true);

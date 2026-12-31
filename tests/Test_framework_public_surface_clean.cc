@@ -75,14 +75,14 @@ CHECK_REMOVED_MEMBER(fw::CoApp, EntityLookup, &T::REMOVED_NAME(Find, Actor));
 CHECK_REMOVED_MEMBER(fw::CoApp, EntityInstall, &T::template REMOVED_NAME(CoInstall, Actor) < int >);
 CHECK_REMOVED_MEMBER(fw::CoApp, EntityRegister, &T::template REMOVED_NAME(CoRegister, ActorType) < int >);
 CHECK_REMOVED_MEMBER(fw::CoApp, EntityUninstall, &T::template REMOVED_NAME(CoUninstall, Actor) < int >);
-CHECK_REMOVED_MEMBER(fw::AppObjectAddress, EntityAddress, T::Actor(std::string{}, std::string{}));
-CHECK_REMOVED_MEMBER(fw::AppObjectAddress, EntityAddressWithApp, T::Actor(std::string{}, std::string{}, std::string{}));
 CHECK_REMOVED_MEMBER(fw::CoApp, LegacyRegistry, std::declval<const T&>().RegistryForTest());
 CHECK_REMOVED_MEMBER(fw::CoApp, MutableLegacyRegistry, std::declval<T&>().RegistryForTest());
 CHECK_REMOVED_MEMBER(fw::OrderedSession, LegacyOpen, T::OpenForTest(std::declval<const fw::OrderedGrant&>(), std::uint64_t{}));
 CHECK_REMOVED_MEMBER(fw::InboundDispatcher, LegacyServiceEntry, typename T::ServiceEntry{});
 CHECK_REMOVED_MEMBER(fw::InboundDispatcher, LegacyDispatch, T(std::declval<std::map<std::string, typename T::ServiceEntry>>()));
 CHECK_REMOVED_MEMBER(fw::ExecutionPolicy, LegacySerialPolicy, T::REMOVED_NAME(Actor, Serial));
+CHECK_REMOVED_MEMBER(fw::CoApp, LegacyRebindRole, &T::CoRebindRole);
+CHECK_REMOVED_MEMBER(fw::CoApp, LegacyRebindComponent, &T::template CoRebindComponent<fw::CoComponent>);
 #undef CHECK_REMOVED_MEMBER
 #undef REMOVED_NAME
 
@@ -94,10 +94,10 @@ static_assert(std::string_view(BBT_FRAMEWORK_NATIVE_WAIT_HEADERS).empty(),
 template <class... T>
 constexpr bool AllCoOnly = ((!bbt::co::IsCrossDomainSafe_v<T>) && ...);
 
-static_assert(AllCoOnly<fw::ComponentHandle<fw::CoComponent>, fw::ComponentBorrow<fw::CoComponent>,
-                        fw::ObserverToken, fw::OrderedSession, fw::OrderedTicket, fw::OrderedStamp,
+static_assert(AllCoOnly<fw::ObserverToken, fw::OrderedSession, fw::OrderedTicket, fw::OrderedStamp,
                         fw::ServiceCaller, fw::CallOptions>);
-static_assert(bbt::co::IsCrossDomainSafe_v<fw::ObjectHandle, fw::ObjectInfo, fw::TypeId, fw::TypeInfo,
+static_assert(bbt::co::IsCrossDomainSafe_v<fw::ObjectHandle, fw::ObjectInfo, fw::ObjectEventKind, fw::ObjectStateEvent,
+                                           fw::TypeId, fw::TypeInfo,
                                            fw::PublishedMethodInfo, fw::CleanupInfo, fw::LifecycleFailure,
                                            fw::RegistryStats, fw::DispatcherStats, fw::RequestScopeStats,
                                            fw::DynamicRouteSnapshot, fw::OrderedGrant, fw::BindingSnapshot,
@@ -160,6 +160,26 @@ constexpr const char* kRemovedHostSymbols[] = {
     "Actor",
     "AppTrafficClass::"
     "Actor",
+    "CoRebindRole",
+    "CoRebindComponent",
+    "OnBindingChanged",
+    "ComponentBorrow",
+    "ComponentHandle",
+    "BorrowComponent",
+    "BindingEvent",
+    "BindingLease",
+    "CoLeaseBase",
+    "ComponentBindingSnapshot",
+    "WaitBindingDrained",
+    "WithClient",
+    "retiring_bindings",
+    "active_borrows",
+    "retiring_borrows",
+    "borrows_acquired_total",
+    "borrows_released_total",
+    "borrows_rejected_total",
+    "pending_borrows",
+    "component_borrows",
 };
 
 struct Forbidden {
@@ -315,6 +335,9 @@ BOOST_AUTO_TEST_CASE(legacy_bridge_headers_are_gone) {
     BOOST_CHECK(!fs::exists(root / "bbt/framework/ShutdownState.hpp"));
     BOOST_CHECK(!fs::exists(root / "bbt/framework/host/HostLifecycle.cc"));
     BOOST_CHECK(!fs::exists(root / "bbt/framework/host/App.cc"));
+    BOOST_CHECK(!fs::exists(root / "bbt/framework/Address.hpp"));
+    BOOST_CHECK(!fs::exists(root / "bbt/framework/__TObject.hpp"));
+    BOOST_CHECK(!fs::exists(root / "bbt/framework/host/HttpProtocolOwner.cc"));
 
     /**
      * 唯一聚合头与新接线在场。

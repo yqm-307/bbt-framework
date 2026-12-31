@@ -3,7 +3,7 @@
  *
  * 业务形态：单进程托管一个 Concurrent 服务 "storage"，真实后端经
  * CoApp::CoInstallComponent 装配为 RedisNetResource（"cache"）和
- * MongoDbResource（"docs"），handler 经 GetComponent + Borrow 取用。
+ * MongoDbResource（"docs"），handler 经 GetComponent + Client/DefaultCollection 取用。
  * Redis 与 RPC 共用 App 宿主网络；网络就绪后显式启动服务，Redis Connect
  * 失败时不发布服务。Redis 只接受数值 IPv4/IPv6，两端地址均由 CLI 传入。
  *
@@ -164,13 +164,12 @@ public:
         auto h = GetComponent<fw::RedisNetResource>("cache");
         if (!h)
             return fw::result<void>::err(std::move(h.error()));
-        auto b = h.value().Borrow();
-        if (!b)
-            return fw::result<void>::err(std::move(b.error()));
+        auto cli = h.value()->Client();
+        if (!cli)
+            return fw::result<void>::err(std::move(cli.error()));
         const inf::CallOptions o{
             std::chrono::steady_clock::now() + kRedisConnectBudget};
-        auto connected = bbt_co_await b.value().Get().WithClient(
-            [&](auto& cli) { return bbt_co_await cli.Connect(o); });
+        auto connected = bbt_co_await cli.value()->Connect(o);
         if (!connected)
             return fw::result<void>::err(std::move(connected.error()));
         return fw::result<void>::ok();
@@ -197,15 +196,12 @@ public:
         auto cache = GetComponent<fw::RedisNetResource>("cache");
         if (!cache)
             return ResErr(cache.error());
-        auto cache_b = cache.value().Borrow();
-        if (!cache_b)
-            return ResErr(cache_b.error());
+        auto cache_cli = cache.value()->Client();
+        if (!cache_cli)
+            return ResErr(cache_cli.error());
         auto docs = GetComponent<fw::MongoDbResource>("docs");
         if (!docs)
             return ResErr(docs.error());
-        auto docs_b = docs.value().Borrow();
-        if (!docs_b)
-            return ResErr(docs_b.error());
         auto budget = ResourceBudget();
         if (!budget)
             return fw::CoRpcResp::Error(budget.error());
@@ -214,11 +210,9 @@ public:
         /**
          * 真实双写：Redis SET 与 Mongo 写入都确认才回复成功；两者不具备原子性。
          */
-        if (auto r = bbt_co_await cache_b.value().Get().WithClient(
-                [&](auto& cli) { return bbt_co_await cli.Set(key, value, o); });
-            !r)
+        if (auto r = bbt_co_await cache_cli.value()->Set(key, value, o); !r)
             return fw::CoRpcResp::Error(r.error());
-        auto coll = docs_b.value().Get().DefaultCollection();
+        auto coll = docs.value()->DefaultCollection();
         if (!coll)
             return fw::CoRpcResp::Error(coll.error());
         auto changed = bbt_co_await coll.value()->UpdateOne(DocKey(key), DocSet(value), o);
@@ -246,15 +240,12 @@ public:
         auto cache = GetComponent<fw::RedisNetResource>("cache");
         if (!cache)
             return ResErr(cache.error());
-        auto cache_b = cache.value().Borrow();
-        if (!cache_b)
-            return ResErr(cache_b.error());
+        auto cache_cli = cache.value()->Client();
+        if (!cache_cli)
+            return ResErr(cache_cli.error());
         auto docs = GetComponent<fw::MongoDbResource>("docs");
         if (!docs)
             return ResErr(docs.error());
-        auto docs_b = docs.value().Borrow();
-        if (!docs_b)
-            return ResErr(docs_b.error());
         auto budget = ResourceBudget();
         if (!budget)
             return fw::CoRpcResp::Error(budget.error());
@@ -262,13 +253,12 @@ public:
         /**
          * 真实读路径：Redis GET 命中即回；miss 回退 Mongo FindOne。
          */
-        auto hit = bbt_co_await cache_b.value().Get().WithClient(
-            [&](auto& cli) { return bbt_co_await cli.Get(args.value(), o); });
+        auto hit = bbt_co_await cache_cli.value()->Get(args.value(), o);
         if (!hit)
             return fw::CoRpcResp::Error(hit.error());
         if (hit.value().has_value())
             return fw::CoRpcResp::From(hit.value().value());
-        auto coll = docs_b.value().Get().DefaultCollection();
+        auto coll = docs.value()->DefaultCollection();
         if (!coll)
             return fw::CoRpcResp::Error(coll.error());
         auto doc = bbt_co_await coll.value()->FindOne(DocKey(args.value()), o);
@@ -296,24 +286,20 @@ public:
         auto cache = GetComponent<fw::RedisNetResource>("cache");
         if (!cache)
             return ResErr(cache.error());
-        auto cache_b = cache.value().Borrow();
-        if (!cache_b)
-            return ResErr(cache_b.error());
+        auto cache_cli = cache.value()->Client();
+        if (!cache_cli)
+            return ResErr(cache_cli.error());
         auto docs = GetComponent<fw::MongoDbResource>("docs");
         if (!docs)
             return ResErr(docs.error());
-        auto docs_b = docs.value().Borrow();
-        if (!docs_b)
-            return ResErr(docs_b.error());
         auto budget = ResourceBudget();
         if (!budget)
             return fw::CoRpcResp::Error(budget.error());
         const inf::CallOptions& o = budget.value();
-        auto rn = bbt_co_await cache_b.value().Get().WithClient(
-            [&](auto& cli) { return bbt_co_await cli.Delete({args.value()}, o); });
+        auto rn = bbt_co_await cache_cli.value()->Delete({args.value()}, o);
         if (!rn)
             return fw::CoRpcResp::Error(rn.error());
-        auto coll = docs_b.value().Get().DefaultCollection();
+        auto coll = docs.value()->DefaultCollection();
         if (!coll)
             return fw::CoRpcResp::Error(coll.error());
         auto mn = bbt_co_await coll.value()->DeleteOne(DocKey(args.value()), o);
@@ -522,14 +508,22 @@ int bbtco_main(int argc, char* argv[]) {
          * Redis 的拨号源在 CoStart 完成后才可用；服务 OnStart 仍须建连成功才发布。
          */
         auto installed = bbt_co_await app->CoInstallService<StorageSvc>(
-            fw::ServiceOptions{}.SetExecution(fw::ExecutionPolicy::Concurrent).SetMaxInflight(64).BindComponent<fw::RedisNetResource>("cache").BindComponent<fw::MongoDbResource>("docs"));
+            fw::ServiceOptions{}.SetExecution(fw::ExecutionPolicy::Concurrent).SetMaxInflight(64));
         if (!installed) {
             std::fprintf(stderr, "[svc_a] CoInstallService failed: %s\n", installed.error().message.c_str());
             return 2;
         }
-        auto service = app->FindService(StorageSvc::kServiceName);
-        auto activated = service ? bbt_co_await app->CoStartObject(service.value(), startup)
-                                 : fw::result<void>::err(std::move(service.error()));
+        auto bind_cache = app->CoBindRole(installed.value(), "cache", cache.value());
+        if (!bind_cache) {
+            std::fprintf(stderr, "[svc_a] CoBindRole(cache) failed: %s\n", bind_cache.error().message.c_str());
+            return 2;
+        }
+        auto bind_docs = app->CoBindRole(installed.value(), "docs", docs.value());
+        if (!bind_docs) {
+            std::fprintf(stderr, "[svc_a] CoBindRole(docs) failed: %s\n", bind_docs.error().message.c_str());
+            return 2;
+        }
+        auto activated = bbt_co_await app->CoStartObject(installed.value(), startup);
         if (!activated) {
             std::fprintf(stderr, "[svc_a] storage start failed: %s\n", activated.error().message.c_str());
             return 2;

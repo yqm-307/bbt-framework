@@ -102,8 +102,7 @@ template <class S>
 S* ManagedService(fw::CoApp& app, std::shared_ptr<void>& owner) {
     const auto reg = fw::RegistryForTest(app);
     std::lock_guard<std::mutex> lk(reg->Mutex());
-    auto* e = reg->FindByTypeNameLocked(
-        fw::ObjectKind::Service, S::kServiceName);
+    auto* e = reg->FindServiceLocked(S::kServiceName);
     if (!e)
         return nullptr;
     owner = e->object;
@@ -120,7 +119,7 @@ void InstallAdmissionForTest(
     const std::shared_ptr<std::shared_ptr<fw::CoApp>>& app_slot) {
     host->InstallRpcHandler(
         [app_slot](const inf::rpc::Request& request,
-                   const std::function<void()>& dispatched)
+                   const std::function<void()>& dispatched, std::uint64_t)
             -> fw::result<inf::rpc::Response> {
             /**
              * DispatchInboundForTest 不透传 on_dispatched（候选缝签名缺口，
@@ -599,7 +598,9 @@ BOOST_AUTO_TEST_CASE(ordered_uninstall_reinstall_same_address_rejects_old_grant)
                 grant.receiver_epoch = "receiver-epoch-1";
                 grant.peer_principal.clear();
                 BOOST_REQUIRE(app->grant_ordered_stream(grant));
-                BOOST_REQUIRE(bbt_co_await app->CoUninstallService<OrderedSvc>());
+                const auto svc_h = app->FindService("ordered");
+                BOOST_REQUIRE(svc_h);
+                BOOST_REQUIRE(bbt_co_await app->CoUninstall(svc_h.value()));
                 BOOST_REQUIRE(bbt_co_await app->CoInstallService<OrderedSvc>(opts));
                 BOOST_REQUIRE(bbt_co_await app->CoStart());
                 {
@@ -630,7 +631,9 @@ BOOST_AUTO_TEST_CASE(ordered_uninstall_reinstall_same_address_rejects_old_grant)
                     BOOST_REQUIRE(first);
                     BOOST_CHECK_EQUAL(hits.load(), 1);
                 }
-                BOOST_REQUIRE(bbt_co_await app2->CoUninstallService<OrderedSvc>());
+                const auto svc2_h = app2->FindService("ordered");
+                BOOST_REQUIRE(svc2_h);
+                BOOST_REQUIRE(bbt_co_await app2->CoUninstall(svc2_h.value()));
                 BOOST_REQUIRE(bbt_co_await app2->CoInstallService<OrderedSvc>(opts));
                 auto reinstalled = app2->FindService("ordered");
                 BOOST_REQUIRE(reinstalled);

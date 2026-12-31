@@ -3,25 +3,15 @@
 namespace bbt::framework {
 
 template <class C>
-result<ComponentHandle<C>> CoComponent::GetComponent(
-    std::string_view name) const {
+result<C*> CoComponent::GetComponent(std::string_view name) const {
     static_assert(std::is_base_of_v<CoComponent, C>,
                   "GetComponent: C must derive from CoComponent");
     if (auto ctx = _CheckGetComponentContext(); !ctx)
-        return result<ComponentHandle<C>>::err(std::move(ctx.error()));
-    auto b = _GetComponentLookup(typeid(C), name);
-    if (!b)
-        return result<ComponentHandle<C>>::err(std::move(b.error()));
-    return result<ComponentHandle<C>>::ok(
-        detail::MakeComponentHandle<C>(std::move(b.value())));
+        return result<C*>::err(std::move(ctx.error()));
+    auto found = _GetComponentLookup(typeid(C), name);
+    if (!found)
+        return result<C*>::err(std::move(found.error()));
+    return result<C*>::ok(static_cast<C*>(found.value()));
 }
 
-template <class C>
-result<ComponentBorrow<C>> CoComponent::BorrowComponent(std::string_view name) const {
-    auto handle = GetComponent<C>(name);
-    if (!handle)
-        return result<ComponentBorrow<C>>::err(std::move(handle.error()));
-    return handle.value().Borrow();
 }
-
-} // namespace bbt::framework

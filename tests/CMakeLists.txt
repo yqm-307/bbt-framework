@@ -15,7 +15,7 @@
 #               profile/分层契约见 docs/guides/testing.md。
 
 # 核心对象装配：CoApp 唯一根与生命周期、Service/Component/
-# Actor 受控构造与 Install/Uninstall、BindComponent/Borrow/Unbind 与
+# Component 受控构造与 Install/Uninstall、CoBindRole/CoUnbindRole 与
 # handle 失效、Observe 事件、placement 校验；无网络依赖，真实受管协程公共面。
 add_executable(Test_framework_core_assembly Test_framework_core_assembly.cc)
 target_link_libraries(Test_framework_core_assembly PRIVATE bbt::framework)
@@ -140,7 +140,7 @@ set_tests_properties(framework.diagnostics PROPERTIES
     TIMEOUT 30 LABELS "unit")
 
 add_executable(Test_framework_diag_correlator Test_framework_diag_correlator.cc)
-target_link_libraries(Test_framework_diag_correlator PRIVATE bbt::framework_diag_ext)
+target_link_libraries(Test_framework_diag_correlator PRIVATE bbt::framework_diag_ext bbt::infra_http_net)
 target_compile_options(Test_framework_diag_correlator PRIVATE -Wall -Wextra)
 add_test(NAME framework.diag_correlator COMMAND Test_framework_diag_correlator)
 set_tests_properties(framework.diag_correlator PROPERTIES
@@ -255,7 +255,7 @@ endif()
 # 强制 live 验收开关（默认 OFF）：live runner/CI 显式
 # -DBBT_REQUIRE_RESOURCE_LIVE_TESTS=ON 时，Redis/Mongo 任一 infra 模块未注册即
 # configure 阶段 FATAL——不允许静默缺模块导致验收证据缺口（与 framework.rpc_xlang
-# 对 bbt_infra_rpc_net 的 fail-closed 同一口径）。OFF 时维持可选 target：缺模块走
+# 对 bbt::infra_rpc_net 的 fail-closed 同一口径）。OFF 时维持可选 target：缺模块走
 # 下面的 STATUS 提示，环境缺后端时进程 77 退出配合 SKIP_RETURN_CODE 标 Skipped，
 # 均不宣称 live 通过。
 option(BBT_REQUIRE_RESOURCE_LIVE_TESTS
@@ -351,19 +351,19 @@ else()
         "bbt::infra_mongo 同时在场，本配置无联合 live 门禁")
 endif()
 
-# V2 SessionFrame 的跨语言互通验证：C++ 服务端消费 bbt::infra_rpc_net +
-# bbt::infra_http_net；Python 客户端经 tests/rpc_wire.py（唯一 codec）
+# V2 SessionFrame 的跨语言互通验证：C++ 服务端消费 bbt::infra_rpc_net；
+# Python 客户端经 tests/rpc_wire.py（唯一 codec）
 # 走真实 TCP + u32be 分帧 + Hello/HelloAck 收发 SessionFrame。
 # fail-closed：本测试是 wire 契约验收的强制项。infra 未注册
-# bbt_infra_rpc_net 目标（例如接入时漏给 BBT_PROTOBUF_PREFIX）时必须在
+# bbt::infra_rpc_net 目标（例如接入时漏给 BBT_PROTOBUF_PREFIX）时必须在
 # configure 阶段非零失败，不允许静默跳过导致验收证据缺口。
-if(NOT TARGET bbt_infra_rpc_net)
+if(NOT TARGET bbt::infra_rpc_net)
     message(FATAL_ERROR
-        "bbt_infra_rpc_net 目标未注册：framework.rpc_xlang 是强制验收测试，"
+        "bbt::infra_rpc_net 目标未注册：framework.rpc_xlang 是强制验收测试，"
         "不允许静默跳过。请为接入的 infra 提供 "
         "-DBBT_PROTOBUF_PREFIX=<protobuf-3.21.12 前缀>（须含 protoc 与 "
         "libprotobuf，详见 infra docs/dependencies/protobuf-3.21.12.provenance.md），"
-        "使 bbt_infra_rpc_net 目标被注册后重新配置。")
+        "使 bbt::infra_rpc_net 目标被注册后重新配置。")
 endif()
 find_package(Boost REQUIRED)
 find_package(Threads REQUIRED)
@@ -387,7 +387,7 @@ set_tests_properties(framework.host_runtime PROPERTIES
 
 add_executable(rpc_xlang_server rpc_xlang_server.cc)
 target_link_libraries(rpc_xlang_server PRIVATE
-    bbt::framework bbt::infra_rpc_net bbt::infra_http_net Boost::boost Threads::Threads)
+    bbt::framework bbt::infra_rpc_net Boost::boost Threads::Threads)
 target_compile_options(rpc_xlang_server PRIVATE -Wall -Wextra)
 
 # Python 客户端零依赖（tests/rpc_wire.py 手写 proto3 wire format），仅需

@@ -212,9 +212,6 @@ struct Evidence {
                     else
                         PreferRelation(attempt_for(id).scope, relation);
                     break;
-                case fw::RelationKind::ComponentBorrow:
-                    borrows.push_back(relation);
-                    break;
                 default:
                     break;
                 }
@@ -270,7 +267,6 @@ struct Evidence {
     const fw::RelationSnapshot* fw_relations;
     std::vector<AttemptEvidence> attempts;
     std::vector<InfraRelation> downstream;
-    std::vector<FwRelation> borrows;
 };
 
 bool IsDownstream(infra::RelationKind kind) {
@@ -384,11 +380,6 @@ void AddAttempts(CorrelatedReport& report, const Evidence& evidence, const Corre
         for (auto relation : evidence.downstream) {
             if (relation.record->coroutine_id == handler && IsDownstream(relation.record->kind) &&
                 Overlaps(execution.interval, relation.interval) && !Append(item.downstream_infra, *relation.record, limit, report))
-                break;
-        }
-        for (auto borrow : evidence.borrows) {
-            if (borrow.record->exec_coroutine_id == handler && Overlaps(execution.interval, borrow.interval) &&
-                !Append(item.component_borrows, *borrow.record, limit, report))
                 break;
         }
     }
@@ -638,16 +629,9 @@ fw::RelationSnapshot CaptureFramework(const CaptureBudget& budget, const fw::Con
         return snapshot;
 
     /**
-     * 借用不携带本地尝试标识；排队交接没有执行协程。单独补读，不把过滤器错误地施加在关联边上。
+     * 排队交接没有执行协程。单独补读，不把过滤器错误地施加在关联边上。
      */
-    if (query.local_attempt_id != 0) {
-        fw::QueryOptions borrow;
-        borrow.kind_filter = fw::RelationKind::ComponentBorrow;
-        borrow.coroutine_id_filter = query.coroutine_id;
-        auto extra = read(borrow);
-        RemoveRelations(extra, [](const auto& record) { return record.local_attempt_id != 0; });
-        Merge(snapshot, extra);
-    } else if (query.coroutine_id != 0) {
+    if (query.local_attempt_id == 0 && query.coroutine_id != 0) {
         fw::QueryOptions handoff;
         handoff.kind_filter = fw::RelationKind::InboundHandoff;
         auto extra = read(handoff);
@@ -655,16 +639,6 @@ fw::RelationSnapshot CaptureFramework(const CaptureBudget& budget, const fw::Con
             return record.exec_coroutine_id == query.coroutine_id || record.dispatch_coroutine_id == query.coroutine_id;
         });
         Merge(snapshot, extra);
-
-        fw::QueryOptions mailbox;
-        mailbox.kind_filter = fw::RelationKind::MailboxTask;
-        mailbox.entity_name_filter = query.service_name;
-        mailbox.entity_generation_filter = query.service_generation;
-        auto hotspots = read(std::move(mailbox));
-        hotspots.active_relations.clear();
-        hotspots.recent_events.clear();
-        if (Merge(snapshot, hotspots))
-            snapshot.mailbox_hotspots = std::move(hotspots.mailbox_hotspots);
     }
     return snapshot;
 }

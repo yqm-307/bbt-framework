@@ -6,13 +6,13 @@
  * OnInstall 失败 → InstallFailed、Uninstall 有 active binding → Overloaded、
  * Unbind 封旧 handle generation。
  * - Service 逻辑地址校验、Uninstall 后 handle 失效、generation 失配 Info() 报错。
- * - 动态绑定寿命契约：默认解绑不等在途 Borrow、四参数解绑排空与超时
- * 续等、关闭等显式 Borrow 而不等普通 shared_ptr、原子换绑与失败保留
- * 旧关系、同实例 ABA 的 IsBound 代次判定、换绑 hook 锁外可见性。
- * - Observe：状态事件按 revision 单调到达，observer 卸载后 token 失效。
+ * - 静态冻结拓扑：绑定/解绑仅在 subject 非激活态允许，运行期/暂停期拒绝；
+ *   存在激活使用者时拒绝单独暂停/停止/卸载目标组件；停服/卸载按逆拓扑保证指针寿命。
+ * - 无锁 GetComponent 与控制面 CoApp::GetComponent（强引用不阻塞关闭）。
+ * - Observe：状态事件与轻量 Reloaded 事件按 revision 单调到达。
  *
  * 不依赖网络；生命周期断言运行在真实协程中，全部断言走真实公共面
- * （CoApp + 公开 handle/组件借用），不走 stub。
+ * （CoApp + 公开 handle 与组件访问），不走 stub。
  */
 
 #define BOOST_TEST_MODULE framework.core_assembly
@@ -101,16 +101,13 @@ public:
     int start_count = 0;
     int stop_count = 0;
     int uninstall_count = 0;
-    int binding_changed_count = 0;
 
-    /*
-     * 真实模板消费者：OnBindingChanged 内走受保护 GetComponent（编译期
-     * 实例化 + 运行期绑定表断言），结果写入静态计数供用例断言。
-     * AnotherComponent 未在声明集合内，必须 InvalidArgument。
-     */
-    static std::atomic<int> s_gc_ok;
-    static std::atomic<int> s_gc_undeclared_rejected;
-    static std::atomic<int> s_gc_borrow_ok;
+    static std::atomic<int> s_gc_start_ok;
+    static std::atomic<int> s_gc_stop_ok;
+
+    result<CounterComponent*> ReadCounter(std::string_view role) const {
+        return GetComponent<CounterComponent>(role);
+    }
 
 protected:
     ~EchoService() noexcept override = default;
@@ -121,37 +118,23 @@ protected:
     }
     bbt_co_async result<void> OnStart() override {
         ++start_count;
+        if (auto c = GetComponent<CounterComponent>("counter"); c)
+            ++s_gc_start_ok;
         return result<void>::ok();
     }
     bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
         ++stop_count;
+        if (auto c = GetComponent<CounterComponent>("counter"); c)
+            ++s_gc_stop_ok;
         return result<void>::ok();
     }
     void OnUninstall() override { ++uninstall_count; }
-    void OnBindingChanged(const fw::BindingEvent&) override {
-        ++binding_changed_count;
-
-        /*
-         * 绑定已回填后 GetComponent 应可见；借用成功证明真实实例化路径。
-         */
-        auto h = GetComponent<CounterComponent>("counter");
-        if (h) {
-            ++s_gc_ok;
-            auto b = h.value().Borrow();
-            if (b)
-                ++s_gc_borrow_ok;
-        }
-        auto bad = GetComponent<AnotherComponent>("counter");
-        if (!bad && bad.error().code == ErrorCode::InvalidArgument)
-            ++s_gc_undeclared_rejected;
-    }
 
     friend class fw::detail::Registry;
 };
 
-std::atomic<int> EchoService::s_gc_ok{0};
-std::atomic<int> EchoService::s_gc_undeclared_rejected{0};
-std::atomic<int> EchoService::s_gc_borrow_ok{0};
+std::atomic<int> EchoService::s_gc_start_ok{0};
+std::atomic<int> EchoService::s_gc_stop_ok{0};
 
 class FailInstallService final : public fw::CoService<> {
 public:
@@ -195,60 +178,8 @@ protected:
 };
 
 /**
- * 换绑探针服务：记录每次 OnBindingChanged 锁外查询到的绑定代与实例，
- * 验证换绑/解绑通知时槽位对 hook 的可见性。只查询不借用，不干扰排空。
- */
-class RebindProbeService final : public fw::CoService<CounterComponent> {
-public:
-    static constexpr std::string_view kServiceName = "rebind_probe";
-    explicit RebindProbeService(fw::detail::ConstructKey k)
-        : fw::CoService<CounterComponent>(k) {}
-
-    struct Observation {
-        bool bound = false;
-        std::uint64_t binding_generation = 0;
-        const CounterComponent* instance = nullptr;
-    };
-
-    static void Reset() {
-        std::lock_guard<std::mutex> lk(s_mtx);
-        s_seen.clear();
-    }
-    static std::vector<Observation> Snapshot() {
-        std::lock_guard<std::mutex> lk(s_mtx);
-        return s_seen;
-    }
-
-protected:
-    ~RebindProbeService() noexcept override = default;
-
-    void OnBindingChanged(const fw::BindingEvent& ev) override {
-        Observation o;
-        o.bound = ev.bound;
-        o.binding_generation = ev.binding_generation;
-
-        /*
-         * 锁外按事件槽位查询当前关系（GetComponent 取当前绑定）。
-         */
-        auto h = GetComponent<CounterComponent>(ev.slot);
-        if (h)
-            o.instance = h.value().lock().get();
-        std::lock_guard<std::mutex> lk(s_mtx);
-        s_seen.push_back(o);
-    }
-
-private:
-    static std::mutex s_mtx;
-    static std::vector<Observation> s_seen;
-    friend class fw::detail::Registry;
-};
-
-std::mutex RebindProbeService::s_mtx;
-std::vector<RebindProbeService::Observation> RebindProbeService::s_seen;
-
-/**
- * 装配借用探针服务：OnInstall 内经 GetComponent 借 Installed 依赖
- * （装配窗口）；OnStop 记录是否运行在受管协程内。
+ * 装配探针服务：OnInstall 内经 GetComponent 直取 Installed 依赖；
+ * OnStop 记录是否运行在受管协程内。
  */
 class ProbeService final : public fw::CoService<CounterComponent> {
 public:
@@ -256,63 +187,31 @@ public:
     explicit ProbeService(fw::detail::ConstructKey k)
         : fw::CoService<CounterComponent>(k) {}
 
-    static std::atomic<int> s_install_borrow_ok;
-    static std::atomic<int> s_install_borrow_value;
-
-    /*
-     * OnStart 在协程内执行次数
-     */
+    static std::atomic<int> s_install_ok;
+    static std::atomic<int> s_install_value;
     static std::atomic<int> s_onstart_co;
-
-    /*
-     * OnStop 在协程内执行次数
-     */
     static std::atomic<int> s_onstop_co;
-
-    /*
-     * bound=false 事件计数
-     */
-    static std::atomic<int> s_unbind_events;
-
-    /*
-     * hook 内再调宿主入口被拒
-     */
     static std::atomic<int> s_invalid_ctx;
-
-    /*
-     * 由用例设置：hook 内要探测的 CoApp（非拥有）。
-     */
     static fw::CoApp* s_app;
 
 protected:
     ~ProbeService() noexcept override = default;
 
     result<void> OnInstall() override {
-        auto h = GetComponent<CounterComponent>("counter");
-        if (h) {
-            auto b = h.value().Borrow();
-            if (b) {
-                ++s_install_borrow_ok;
-                s_install_borrow_value = b.value().Get().Get();
-            }
+        auto c = GetComponent<CounterComponent>("counter");
+        if (c) {
+            ++s_install_ok;
+            s_install_value = c.value()->Get();
         }
         return result<void>::ok();
     }
     bbt_co_async result<void> OnStart() override {
         if (bbt::co::GetLocalCoroutineId() != 0)
             ++s_onstart_co;
-
-        /**
-         * hook 内同协程再调宿主控制面 → InvalidContext（自等待）。
-         */
         if (s_app) {
             auto r = bbt_co_await s_app->CoPause();
             if (!r && r.error().code == ErrorCode::InvalidContext)
                 ++s_invalid_ctx;
-
-            /*
-             * CoStop 在协程内调用会等待自身 hook → InvalidContext。
-             */
             auto cr = bbt_co_await s_app->CoStop();
             if (!cr && cr.error().code == ErrorCode::InvalidContext)
                 ++s_invalid_ctx;
@@ -324,18 +223,13 @@ protected:
             ++s_onstop_co;
         return result<void>::ok();
     }
-    void OnBindingChanged(const fw::BindingEvent& ev) override {
-        if (!ev.bound)
-            ++s_unbind_events;
-    }
     friend class fw::detail::Registry;
 };
 
-std::atomic<int> ProbeService::s_install_borrow_ok{0};
-std::atomic<int> ProbeService::s_install_borrow_value{0};
+std::atomic<int> ProbeService::s_install_ok{0};
+std::atomic<int> ProbeService::s_install_value{0};
 std::atomic<int> ProbeService::s_onstart_co{0};
 std::atomic<int> ProbeService::s_onstop_co{0};
-std::atomic<int> ProbeService::s_unbind_events{0};
 std::atomic<int> ProbeService::s_invalid_ctx{0};
 fw::CoApp* ProbeService::s_app = nullptr;
 
@@ -404,8 +298,7 @@ std::atomic<int> DepComponent::s_start_co{0};
 std::atomic<int> DepComponent::s_stop_co{0};
 
 /**
- * 依赖组件：subject 侧，绑定 DepComponent 并在 OnBindingChanged 经
- * GetComponent 取依赖句柄（装配借用的组件路径）。
+ * 依赖组件：subject 侧，绑定 DepComponent 后在 GetComponent 中无锁直取指针。
  */
 class UserComponent final : public fw::CoComponent {
 public:
@@ -413,14 +306,19 @@ public:
     explicit UserComponent(fw::detail::ConstructKey k, Options)
         : fw::CoComponent(k) {}
 
+    template <class C>
+    result<C*> Lookup(std::string_view role) const {
+        return GetComponent<C>(role);
+    }
+
     static std::atomic<int> s_get_ok;
-    static std::atomic<int> s_borrow_ok;
-    static std::atomic<int> s_unbind_events;
 
 protected:
     ~UserComponent() noexcept override = default;
 
     bbt_co_async result<void> OnStart() override {
+        if (auto dep = GetComponent<DepComponent>("dep"); dep)
+            ++s_get_ok;
         std::lock_guard<std::mutex> lk(DepComponent::s_order_mtx);
         DepComponent::s_order.push_back("start:U");
         return result<void>::ok();
@@ -430,25 +328,10 @@ protected:
         DepComponent::s_order.push_back("stop:U");
         return result<void>::ok();
     }
-    void OnBindingChanged(const fw::BindingEvent& ev) override {
-        if (!ev.bound) {
-            ++s_unbind_events;
-            return;
-        }
-        auto h = GetComponent<DepComponent>("dep");
-        if (h) {
-            ++s_get_ok;
-            auto b = h.value().Borrow();
-            if (b)
-                ++s_borrow_ok;
-        }
-    }
     friend class fw::detail::Registry;
 };
 
 std::atomic<int> UserComponent::s_get_ok{0};
-std::atomic<int> UserComponent::s_borrow_ok{0};
-std::atomic<int> UserComponent::s_unbind_events{0};
 
 /**
  * 同一异常序列分别走组件与服务的真实安装、调度和卸载入口。
@@ -481,16 +364,6 @@ private:
 fw::AppOptions MakeAppOptions() {
     return fw::AppOptions{}
         .SetAppLimits({64, 64, 64})
-        .SetShutdownBudget(std::chrono::milliseconds(200))
-        .SetLifecycleBudget(std::chrono::milliseconds(200));
-}
-
-/**
- * 绑定配额回归用：max_bindings=1，其余额度充足。
- */
-fw::AppOptions MakeQuotaAppOptions() {
-    return fw::AppOptions{}
-        .SetAppLimits({64, 1, 64})
         .SetShutdownBudget(std::chrono::milliseconds(200))
         .SetLifecycleBudget(std::chrono::milliseconds(200));
 }
@@ -535,12 +408,7 @@ void CheckHookFailurePaths() {
         BOOST_CHECK_EQUAL(failures.front().phase, phase == 0 ? "install" : "start");
         BOOST_CHECK(failures.front().code == ErrorCode::InternalError);
 
-        auto uninstalled = [&] {
-            if constexpr (std::is_base_of_v<fw::CoComponent, T>)
-                return bbt_co_await app->CoUninstallComponent<T>("probe");
-            else
-                return bbt_co_await app->CoUninstallService<T>();
-        }();
+        auto uninstalled = bbt_co_await app->CoUninstall(handle.value());
         BOOST_REQUIRE(uninstalled);
         BOOST_CHECK(!handle.value().IsValid());
         failures = app->LifecycleFailures();
@@ -672,9 +540,25 @@ private:
 };
 
 /**
- * 阶段门闩服务（测试夹具，不改产品行为）：声明 DepComponent，仅作为停机屏障
- * 或换绑 subject/卸载目标；OnStop 与旧代 OnBindingChanged 进入后发布阶段信号
- * 并可阻塞至显式放行，全部等待有界，超时不改 hook 成功结果。
+ * 可显式触发轻量重载通知的测试组件。
+ */
+class ReloadableProbeComponent final : public fw::CoComponent {
+public:
+    struct Options {};
+    explicit ReloadableProbeComponent(fw::detail::ConstructKey k, Options)
+        : fw::CoComponent(k) {}
+
+    bbt_co_async void TriggerReload(bbt::co::Deadline deadline = bbt::co::Deadline::max()) {
+        (void)bbt_co_await CoCommitReload([] {}, {}, deadline);
+    }
+
+protected:
+    ~ReloadableProbeComponent() noexcept override = default;
+    friend class fw::detail::Registry;
+};
+
+/**
+ * 阶段门闩服务（测试夹具）：仅作为停机屏障。
  */
 class PhaseService final : public fw::CoService<DepComponent> {
 public:
@@ -682,116 +566,37 @@ public:
     explicit PhaseService(fw::detail::ConstructKey k)
         : fw::CoService<DepComponent>(k) {}
 
-    static std::atomic<std::uint64_t> s_seq;
-    static std::atomic<std::uint64_t> s_stop_seq;
-    static std::atomic<std::uint64_t> s_uninstall_seq;
-    static std::atomic<std::uint64_t> s_bc_old_seq;
-    static std::atomic<std::uint64_t> s_bc_new_seq;
-    static std::atomic<int> s_stop_entered;
-    static std::atomic<int> s_bc_old_entered;
-    static std::atomic<int> s_bc_new_seen;
-    static std::atomic<std::uint64_t> s_new_gen;
-
-    /* 初始 bind 已完成后置 true；初始 bind 的 bound=true 通知不计入新代。 */
-    static std::atomic<bool> s_initial_bind_done;
     static std::atomic<bool> s_hold_stop;
-
     static void hold_stop() { s_hold_stop.store(true); }
 
     static std::shared_ptr<StageGate> s_stop_enter_gate;
     static std::shared_ptr<StageGate> s_stop_done_gate;
     static std::shared_ptr<StageGate> s_stop_finish_gate;
-    static std::shared_ptr<StageGate> s_bc_enter_gate;
-    static std::shared_ptr<StageGate> s_bc_release_gate;
-    static std::shared_ptr<StageGate> s_rebind_finish_gate;
-
-    /* 屏障等待超时计数（超时不改 hook 成功结果，仅记录诊断）。 */
-    static std::atomic<int> s_stop_done_wait_timedouts;
-    static std::atomic<int> s_bc_release_wait_timedouts;
 
     static void reset() {
-        s_seq.store(0);
-        s_stop_seq.store(0);
-        s_uninstall_seq.store(0);
-        s_bc_old_seq.store(0);
-        s_bc_new_seq.store(0);
-        s_stop_entered.store(0);
-        s_bc_old_entered.store(0);
-        s_bc_new_seen.store(0);
-        s_new_gen.store(0);
-        s_initial_bind_done.store(false);
         s_hold_stop.store(false);
         s_stop_enter_gate = std::make_shared<StageGate>();
         s_stop_done_gate = std::make_shared<StageGate>();
         s_stop_finish_gate = std::make_shared<StageGate>();
-        s_bc_enter_gate = std::make_shared<StageGate>();
-        s_bc_release_gate = std::make_shared<StageGate>();
-        s_rebind_finish_gate = std::make_shared<StageGate>();
-        s_stop_done_wait_timedouts.store(0);
-        s_bc_release_wait_timedouts.store(0);
     }
 
 protected:
     ~PhaseService() noexcept override = default;
 
     bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
-        s_stop_seq.store(s_seq.fetch_add(1, std::memory_order_relaxed) + 1,
-                         std::memory_order_relaxed);
-        ++s_stop_entered;
         if (s_stop_enter_gate)
             s_stop_enter_gate->Open();
-        if (s_hold_stop.load(std::memory_order_acquire) && s_stop_done_gate) {
-            int rc = s_stop_done_gate->Wait(3000);
-            if (rc != 0)
-                s_stop_done_wait_timedouts.fetch_add(1, std::memory_order_relaxed);
-        }
+        if (s_hold_stop.load(std::memory_order_acquire) && s_stop_done_gate)
+            (void)s_stop_done_gate->Wait(3000);
         return result<void>::ok();
-    }
-    void OnUninstall() override {
-        s_uninstall_seq.store(s_seq.fetch_add(1, std::memory_order_relaxed) + 1,
-                              std::memory_order_relaxed);
-    }
-    void OnBindingChanged(const fw::BindingEvent& ev) override {
-        if (!ev.bound) {
-            s_bc_old_seq.store(s_seq.fetch_add(1, std::memory_order_relaxed) + 1,
-                               std::memory_order_relaxed);
-            ++s_bc_old_entered;
-            if (s_bc_enter_gate)
-                s_bc_enter_gate->Open();
-            if (s_bc_release_gate) {
-                int rc = s_bc_release_gate->Wait(3000);
-                if (rc != 0)
-                    s_bc_release_wait_timedouts.fetch_add(1, std::memory_order_relaxed);
-            }
-        } else if (s_initial_bind_done.load(std::memory_order_acquire)) {
-            s_bc_new_seq.store(s_seq.fetch_add(1, std::memory_order_relaxed) + 1,
-                               std::memory_order_relaxed);
-            ++s_bc_new_seen;
-            s_new_gen.store(ev.binding_generation, std::memory_order_relaxed);
-        }
     }
     friend class fw::detail::Registry;
 };
 
-std::atomic<std::uint64_t> PhaseService::s_seq{0};
-std::atomic<std::uint64_t> PhaseService::s_stop_seq{0};
-std::atomic<std::uint64_t> PhaseService::s_uninstall_seq{0};
-std::atomic<std::uint64_t> PhaseService::s_bc_old_seq{0};
-std::atomic<std::uint64_t> PhaseService::s_bc_new_seq{0};
-std::atomic<int> PhaseService::s_stop_entered{0};
-std::atomic<int> PhaseService::s_bc_old_entered{0};
-std::atomic<int> PhaseService::s_bc_new_seen{0};
-std::atomic<std::uint64_t> PhaseService::s_new_gen{0};
-std::atomic<bool> PhaseService::s_initial_bind_done{false};
 std::atomic<bool> PhaseService::s_hold_stop{false};
 std::shared_ptr<StageGate> PhaseService::s_stop_enter_gate;
 std::shared_ptr<StageGate> PhaseService::s_stop_done_gate;
 std::shared_ptr<StageGate> PhaseService::s_stop_finish_gate;
-std::shared_ptr<StageGate> PhaseService::s_bc_enter_gate;
-std::shared_ptr<StageGate> PhaseService::s_bc_release_gate;
-std::shared_ptr<StageGate> PhaseService::s_rebind_finish_gate;
-std::atomic<int> PhaseService::s_stop_done_wait_timedouts{0};
-std::atomic<int> PhaseService::s_bc_release_wait_timedouts{0};
 
 BOOST_AUTO_TEST_SUITE(core_assembly)
 
@@ -849,7 +654,7 @@ CO_TEST_CASE(component_install_find_lifecycle) {
     info = h.value().Info();
     BOOST_CHECK(info.value().state == fw::ObjectState::Running);
 
-    BOOST_REQUIRE(bbt_co_await app->CoUninstallComponent<CounterComponent>("counter"));
+    BOOST_REQUIRE(bbt_co_await app->CoUninstall(h.value()));
     BOOST_CHECK(!h.value().IsValid());
 }
 
@@ -917,29 +722,27 @@ static void VerifyServiceAddressDispatch() {
     }();
     auto request = fw::CoRpcReq::From(std::string{"account-1"});
     BOOST_REQUIRE(request);
-    const auto send = [&](const fw::AppObjectAddress& target) {
+    const auto send = [&](std::string_view target_name) {
         fw::CallOptions options;
         options.target = fw::CallTarget::Local();
         options.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-        return bbt_co_await caller.Call(target.ServiceName(), "deliver", request.value(), {}, options);
+        return bbt_co_await caller.Call(target_name, "deliver", request.value(), {}, options);
     };
     for (auto name : {AddressProbe<false>::kServiceName, AddressProbe<true>::kServiceName}) {
-        const auto address = fw::AppObjectAddress::Service(std::string(name));
-        BOOST_REQUIRE(address.Validate());
-        auto reply = send(address);
+        auto reply = send(name);
         BOOST_REQUIRE_MESSAGE(static_cast<bool>(reply), (reply ? std::string{} : reply.error().message));
         auto value = fw::CoRpcReq(reply.value().payload()).Parse<std::string>();
         BOOST_REQUIRE(value);
         BOOST_CHECK_EQUAL(value.value(), std::string(name) + ":account-1");
 
-        auto target = app->FindService(address.ServiceName());
+        auto target = app->FindService(name);
         BOOST_REQUIRE(target);
         BOOST_REQUIRE(bbt_co_await app->CoUninstall(target.value()));
-        auto removed = send(address);
+        auto removed = send(name);
         BOOST_REQUIRE(!removed);
         BOOST_CHECK(removed.error().code == ErrorCode::NotFound || removed.error().code == ErrorCode::Closed);
     }
-    auto unknown = send(fw::AppObjectAddress::Service("unknown-address"));
+    auto unknown = send("unknown-address");
     BOOST_REQUIRE(!unknown);
     BOOST_CHECK(unknown.error().code == ErrorCode::NotFound);
     BOOST_REQUIRE(bbt_co_await app->CoStop());
@@ -965,26 +768,12 @@ CO_TEST_CASE(service_lifecycle_hooks) {
     BOOST_CHECK(h.value().Info().value().state ==
                 fw::ObjectState::Running);
 
-    const auto local_address = fw::AppObjectAddress::Service("echo");
-    BOOST_REQUIRE(local_address.Validate());
-    BOOST_CHECK_EQUAL(local_address.ServiceName(), "echo");
-    BOOST_CHECK(local_address.App().empty());
-
-    const auto address = fw::AppObjectAddress::Service("echo", "target-app");
-    BOOST_REQUIRE(address.Validate());
-    BOOST_CHECK_EQUAL(address.ServiceName(), "echo");
-    BOOST_CHECK_EQUAL(address.App(), "target-app");
-    const auto invalid = fw::AppObjectAddress::Service("", "target-app").Validate();
-    BOOST_REQUIRE(!invalid);
-    BOOST_CHECK(invalid.error().code == ErrorCode::InvalidArgument);
-
-    BOOST_REQUIRE(bbt_co_await app->CoUninstallService<EchoService>());
+    BOOST_REQUIRE(bbt_co_await app->CoUninstall(h.value()));
     BOOST_CHECK(!h.value().IsValid());
     BOOST_CHECK(!h.value().Info());
-    const auto removed = app->FindService(address.ServiceName());
+    const auto removed = app->FindService("echo");
     BOOST_REQUIRE(!removed);
     BOOST_CHECK(removed.error().code == ErrorCode::NotFound);
-    BOOST_CHECK(address.Validate());
     {
         auto reinstall = bbt_co_await app->CoInstallService<EchoService>(
             fw::ServiceOptions{}.SetMaxInflight(1));
@@ -1017,7 +806,7 @@ CO_TEST_CASE(service_install_failed) {
     BOOST_CHECK_EQUAL(failed.created_total, before.created_total + 1);
     BOOST_CHECK_EQUAL(failed.alive, before.alive + 1);
     BOOST_CHECK_EQUAL(failed.destroyed_total, before.destroyed_total);
-    BOOST_REQUIRE(bbt_co_await app->CoUninstallService<FailInstallService>());
+    BOOST_REQUIRE(bbt_co_await app->CoUninstall(h.value()));
     BOOST_CHECK(!h.value().IsValid());
     const auto after = fw::GetEntityLifecycleStats(fw::ObjectKind::Service);
     BOOST_CHECK_EQUAL(after.created_total, failed.created_total);
@@ -1049,67 +838,217 @@ CO_TEST_CASE(service_constructor_throw_does_not_change_entity_stats) {
     BOOST_CHECK_EQUAL(after.alive, before.alive);
 }
 
-CO_TEST_CASE(bind_component_and_borrow) {
+static_assert(!EchoService::kAllowsComponent<AnotherComponent>);
+static_assert(EchoService::kAllowsComponent<CounterComponent>);
+
+namespace {
+
+struct Ac13Trace {
+    mutable std::mutex mtx;
+    std::vector<std::string> events;
+    std::atomic<bool> task_entered{false};
+    std::atomic<bool> task_seen_valid{true};
+    std::atomic<int> component_tag{0};
+    void Add(const std::string& e) {
+        std::lock_guard<std::mutex> lk(mtx);
+        events.push_back(e);
+    }
+    std::size_t IndexOf(const std::string& e) const {
+        std::lock_guard<std::mutex> lk(mtx);
+        for (std::size_t i = 0; i < events.size(); ++i)
+            if (events[i] == e)
+                return i;
+        return events.size();
+    }
+    std::size_t Size() const {
+        std::lock_guard<std::mutex> lk(mtx);
+        return events.size();
+    }
+};
+
+struct TracedComp final : public fw::CoComponent {
+    struct Options {
+        std::shared_ptr<Ac13Trace> trace;
+        int tag = 0;
+    };
+    TracedComp(fw::detail::ConstructKey k, Options o) : fw::CoComponent(k), m_trace(std::move(o.trace)), m_tag(o.tag) {}
+    int Tag() const noexcept { return m_tag; }
+
+protected:
+    ~TracedComp() noexcept override {
+        if (m_trace)
+            m_trace->Add("comp_destroy");
+    }
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
+        if (m_trace)
+            m_trace->Add("comp_stop");
+        return result<void>::ok();
+    }
+
+private:
+    std::shared_ptr<Ac13Trace> m_trace;
+    int m_tag;
+    friend class fw::detail::Registry;
+};
+
+struct TracedSvc final : public fw::CoService<TracedComp> {
+    static constexpr std::string_view kServiceName = "traced_svc";
+    struct Options {
+        std::shared_ptr<Ac13Trace> trace;
+    };
+    TracedSvc(fw::detail::ConstructKey k, Options o) : fw::CoService<TracedComp>(k), m_trace(std::move(o.trace)) {}
+
+protected:
+    ~TracedSvc() noexcept override = default;
+    bbt_co_async result<void> OnStart() override {
+        auto trace = m_trace;
+        return SpawnTask("reader", [this, trace](fw::ObjectStopToken token) {
+            trace->task_entered.store(true, std::memory_order_release);
+            while (!token.IsStopRequested()) {
+                auto ptr = GetComponent<TracedComp>("res");
+                if (!ptr || ptr.value()->Tag() != 42)
+                    trace->task_seen_valid.store(false, std::memory_order_release);
+                bbtco_sleep(5);
+            }
+            auto ptr = GetComponent<TracedComp>("res");
+            if (ptr)
+                trace->component_tag.store(ptr.value()->Tag(), std::memory_order_release);
+            trace->Add("task_exit");
+        });
+    }
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
+        if (m_trace)
+            m_trace->Add("svc_stop");
+        return result<void>::ok();
+    }
+
+private:
+    std::shared_ptr<Ac13Trace> m_trace;
+    friend class fw::detail::Registry;
+};
+
+}
+
+/**
+ * 在途受管任务持续通过裸指针访问组件时，CoStop 与私有联动卸载必须先排空任务、执行服务 OnStop，再停止/销毁组件。
+ */
+CO_TEST_CASE(stop_and_uninstall_preserve_component_pointer_until_drain) {
+    for (bool use_uninstall : {false, true}) {
+        auto trace = std::make_shared<Ac13Trace>();
+        fw::AppOptions opts = MakeAppOptions();
+        opts.SetAppLimits({64, 64, 64, 16});
+        auto app = fw::CoApp::Create(opts);
+        BOOST_REQUIRE(bbt_co_await app->CoInstallService<TracedSvc>(
+            fw::ServiceOptions{}.SetConfig(TracedSvc::Options{trace})));
+        auto svc = app->FindService("traced_svc");
+        BOOST_REQUIRE(svc);
+        fw::ComponentOptions placement;
+        if (use_uninstall)
+            placement.SetScope(fw::ComponentScope::Service).SetOwner(svc.value()).SetCascadeLifecycle(true);
+        BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<TracedComp>("res", TracedComp::Options{trace, 42}, placement));
+        auto comp = app->FindComponent<TracedComp>("res", placement);
+        BOOST_REQUIRE(comp);
+        BOOST_REQUIRE(app->CoBindRole(svc.value(), "res", comp.value()));
+        BOOST_REQUIRE(bbt_co_await app->CoStart());
+        const auto wait_end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!trace->task_entered.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < wait_end)
+            bbtco_sleep(1);
+        BOOST_REQUIRE(trace->task_entered.load(std::memory_order_acquire));
+
+        if (use_uninstall) {
+            BOOST_REQUIRE(bbt_co_await app->CoUninstall(svc.value()));
+            BOOST_REQUIRE(bbt_co_await app->CoStop());
+        } else {
+            BOOST_REQUIRE(bbt_co_await app->CoStop());
+        }
+        BOOST_CHECK(trace->task_seen_valid.load());
+        BOOST_CHECK_EQUAL(trace->component_tag.load(), 42);
+        const auto total = trace->Size();
+        const auto t_exit = trace->IndexOf("task_exit");
+        const auto s_stop = trace->IndexOf("svc_stop");
+        const auto c_stop = trace->IndexOf("comp_stop");
+        const auto c_destroy = trace->IndexOf("comp_destroy");
+        BOOST_CHECK_LT(t_exit, s_stop);
+        BOOST_CHECK_LT(s_stop, c_stop);
+        BOOST_CHECK_LT(c_stop, c_destroy);
+        BOOST_CHECK_LT(c_destroy, total);
+    }
+}
+
+CO_TEST_CASE(bind_component_and_get_component) {
+    EchoService::s_gc_start_ok = 0;
+    EchoService::s_gc_stop_ok = 0;
     auto app = fw::CoApp::Create(MakeAppOptions());
     CounterComponent::Options opts;
     opts.initial = 7;
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>("counter", opts));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoService>(
-        fw::ServiceOptions{}.SetMaxInflight(4)));
-    BOOST_REQUIRE(bbt_co_await app->CoStart());
+    auto counter_h = bbt_co_await app->CoInstallComponent<CounterComponent>("counter", opts);
+    auto svc_h = bbt_co_await app->CoInstallService<EchoService>(
+        fw::ServiceOptions{}.SetMaxInflight(4));
+    BOOST_REQUIRE(counter_h && svc_h);
 
-    auto svc_h = app->FindService("echo");
-    BOOST_REQUIRE(svc_h);
-
-    auto bad = bbt_co_await app->CoBindComponent<AnotherComponent>(svc_h.value(), "other");
+    auto other_h = bbt_co_await app->CoInstallComponent<AnotherComponent>("other", AnotherComponent::Options{});
+    BOOST_REQUIRE(other_h);
+    auto bad = app->CoBindRole(svc_h.value(), "other", other_h.value());
     BOOST_CHECK(!bad && bad.error().code == ErrorCode::InvalidArgument);
 
-    auto bind = bbt_co_await app->CoBindComponent<CounterComponent>(svc_h.value(), "counter");
-    BOOST_REQUIRE(bind);
-    BOOST_CHECK(bind.value().IsValid());
+    BOOST_REQUIRE(app->CoBindRole(svc_h.value(), "counter", counter_h.value()));
+    BOOST_REQUIRE(bbt_co_await app->CoStart());
+    BOOST_CHECK_EQUAL(EchoService::s_gc_start_ok.load(), 1);
 
-    /**
-     * OnBindingChanged 已在锁外同步执行：GetComponent 真实实例化路径
-     * 找到绑定并成功 Borrow；未声明类型被 InvalidArgument 拒绝。
-     */
-    BOOST_CHECK(EchoService::s_gc_ok.load() >= 1);
-    BOOST_CHECK(EchoService::s_gc_borrow_ok.load() >= 1);
-    BOOST_CHECK(EchoService::s_gc_undeclared_rejected.load() >= 1);
+    auto comp = app->GetComponent<CounterComponent>("counter");
+    BOOST_REQUIRE(comp);
+    comp.value()->Inc();
+    comp.value()->Inc();
+    BOOST_CHECK_EQUAL(comp.value()->Get(), 9);
 
-    {
-        auto borrow = bind.value().Borrow();
-        BOOST_REQUIRE(borrow);
-        borrow.value().Get().Inc();
-        borrow.value().Get().Inc();
-        BOOST_CHECK(borrow.value().Get().Get() == 9);
-    }
+    auto wrong_type = app->GetComponent<AnotherComponent>("counter");
+    BOOST_CHECK(!wrong_type && wrong_type.error().code == ErrorCode::InvalidArgument);
+    auto missing = app->GetComponent<CounterComponent>("missing");
+    BOOST_CHECK(!missing && missing.error().code == ErrorCode::NotFound);
 
-    {
-        auto b2 = bind.value().Borrow();
-        BOOST_REQUIRE(b2);
-        BOOST_CHECK(b2.value().Get().Get() == 9);
-    }
+    auto late_unbind = app->CoUnbindRole(svc_h.value(), "counter");
+    BOOST_CHECK(!late_unbind && late_unbind.error().code == ErrorCode::InvalidArgument);
+    auto late_bind = app->CoBindRole(svc_h.value(), "extra", counter_h.value());
+    BOOST_CHECK(!late_bind && late_bind.error().code == ErrorCode::InvalidArgument);
 
-    BOOST_REQUIRE(bbt_co_await app->CoUnbindComponent<CounterComponent>(svc_h.value(),
-                                                                        "counter"));
-    auto b3 = bind.value().Borrow();
-    BOOST_CHECK(!b3 && b3.error().code == ErrorCode::Closed);
+    BOOST_REQUIRE(bbt_co_await app->CoStop());
+    BOOST_CHECK(app->State() == fw::AppState::Stopped);
+    BOOST_CHECK_EQUAL(EchoService::s_gc_stop_ok.load(), 1);
+    BOOST_CHECK_EQUAL(comp.value()->Get(), 9);
 }
 
-CO_TEST_CASE(uninstall_component_busy_with_binding) {
+CO_TEST_CASE(uninstall_pause_stop_component_busy_with_active_user) {
     auto app = fw::CoApp::Create(MakeAppOptions());
     CounterComponent::Options opts;
     BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>("c", opts));
     BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoService>(
         fw::ServiceOptions{}.SetMaxInflight(1)));
-    BOOST_REQUIRE(bbt_co_await app->CoStart());
     auto svc_h = app->FindService("echo");
-    BOOST_REQUIRE(svc_h);
-    BOOST_REQUIRE(bbt_co_await app->CoBindComponent<CounterComponent>(svc_h.value(), "c"));
+    auto comp_h = app->FindComponent<CounterComponent>("c");
+    BOOST_REQUIRE(svc_h && comp_h);
+    BOOST_REQUIRE(app->CoBindRole(svc_h.value(), "c", comp_h.value()));
+    BOOST_REQUIRE(bbt_co_await app->CoStart());
 
-    auto r = bbt_co_await app->CoUninstallComponent<CounterComponent>("c");
-    BOOST_CHECK(!r && r.error().code == ErrorCode::Overloaded);
-    BOOST_CHECK(app->FindComponent<CounterComponent>("c").value().IsValid());
+    auto pause_r = bbt_co_await app->CoPauseObject(comp_h.value());
+    BOOST_CHECK(!pause_r && pause_r.error().code == ErrorCode::Overloaded);
+    auto stop_r = bbt_co_await app->CoStopObject(comp_h.value());
+    BOOST_CHECK(!stop_r && stop_r.error().code == ErrorCode::Overloaded);
+    auto uninstall_r = bbt_co_await app->CoUninstall(comp_h.value());
+    BOOST_CHECK(!uninstall_r && uninstall_r.error().code == ErrorCode::Overloaded);
+    BOOST_CHECK(comp_h.value().Info().value().state == fw::ObjectState::Running);
+
+    BOOST_REQUIRE(bbt_co_await app->CoPauseObject(svc_h.value()));
+    BOOST_CHECK(svc_h.value().Info().value().state == fw::ObjectState::Paused);
+    auto paused_comp_pause = bbt_co_await app->CoPauseObject(comp_h.value());
+    BOOST_CHECK(!paused_comp_pause && paused_comp_pause.error().code == ErrorCode::Overloaded);
+    auto paused_stop = bbt_co_await app->CoStopObject(comp_h.value());
+    BOOST_CHECK(!paused_stop && paused_stop.error().code == ErrorCode::Overloaded);
+    BOOST_REQUIRE(bbt_co_await app->CoResumeObject(svc_h.value()));
+
+    BOOST_REQUIRE(bbt_co_await app->CoPause());
+    BOOST_CHECK(comp_h.value().Info().value().state == fw::ObjectState::Paused);
+    BOOST_REQUIRE(bbt_co_await app->CoResume());
+    BOOST_REQUIRE(bbt_co_await app->CoStop());
 }
 
 CO_TEST_CASE(observe_state_events) {
@@ -1119,27 +1058,46 @@ CO_TEST_CASE(observe_state_events) {
     auto svc_h = app->FindService("echo");
     BOOST_REQUIRE(svc_h);
 
-    std::vector<fw::ObjectState> seen;
+    struct SeenStates {
+        std::mutex mtx;
+        std::vector<fw::ObjectState> states;
+    };
+    auto seen = std::make_shared<SeenStates>();
+    auto wait_state = [seen](fw::ObjectState expected) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < until) {
+            {
+                std::lock_guard<std::mutex> lk(seen->mtx);
+                if (std::find(seen->states.begin(), seen->states.end(), expected) != seen->states.end())
+                    return true;
+            }
+            bbtco_sleep(1);
+        }
+        return false;
+    };
 
     /**
      * 观察者用 App 自身 handle（observer 与 target 不同对象）。
      */
-    auto token = bbt_co_await app->CoObserve(app->Handle(), svc_h.value(),
-                                             [&seen](const fw::ObjectStateEvent& ev) {
-                                                 seen.push_back(ev.state);
-                                             });
+    auto token = app->CoObserve(app->Handle(), svc_h.value(),
+                                [seen](const fw::ObjectStateEvent& ev) {
+                                    std::lock_guard<std::mutex> lk(seen->mtx);
+                                    seen->states.push_back(ev.state);
+                                });
     BOOST_REQUIRE(token);
     BOOST_CHECK(token.value().IsActive());
 
     BOOST_REQUIRE(bbt_co_await app->CoStart());
-    BOOST_CHECK(!seen.empty());
-    BOOST_CHECK(seen.back() == fw::ObjectState::Running);
-
-    seen.clear();
+    BOOST_REQUIRE(wait_state(fw::ObjectState::Running));
+    {
+        std::lock_guard<std::mutex> lk(seen->mtx);
+        BOOST_CHECK(seen->states.back() == fw::ObjectState::Running);
+        seen->states.clear();
+    }
     BOOST_REQUIRE(bbt_co_await app->CoStop());
     BOOST_CHECK(app->State() == fw::AppState::Stopped);
-    BOOST_CHECK(std::find(seen.begin(), seen.end(),
-                          fw::ObjectState::Destroyed) != seen.end());
+    BOOST_REQUIRE(wait_state(fw::ObjectState::Destroyed));
+    BOOST_REQUIRE(bbt_co_await token.value().CoRevoke(std::chrono::steady_clock::now() + std::chrono::seconds(2)));
 }
 
 CO_TEST_CASE(stop_then_invalid) {
@@ -1180,453 +1138,121 @@ CO_TEST_CASE(component_placement_validation) {
     BOOST_CHECK(!r2 && r2.error().code == ErrorCode::InvalidArgument);
 }
 
-/**
- * 装配借用：subject 处于 Installing（OnInstall 执行中）时，允许借
- * Installed 依赖做纯内存装配；同一时刻非装配窗口的普通 borrow 被拒。
- */
-CO_TEST_CASE(assembly_borrow_during_oninstall) {
-    auto app = fw::CoApp::Create(MakeAppOptions());
-    CounterComponent::Options opts;
-    opts.initial = 33;
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>("counter", opts));
-
-    /*
-     * 未 Running 且非装配窗口：直接 Borrow 被拒（Installed 态）。
-     */
-    auto comp_h = app->FindComponent<CounterComponent>("counter");
-    BOOST_REQUIRE(comp_h);
-    auto direct = bbt_co_await app->CoBindComponent<CounterComponent>(app->Handle(), "counter");
-
-    /**
-     * App handle 不是合法 subject
-     */
-    BOOST_CHECK(!direct);
-
-    ProbeService::s_install_borrow_ok = 0;
-    ProbeService::s_install_borrow_value = 0;
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<ProbeService>(
-        fw::ServiceOptions{}.SetMaxInflight(1).BindComponent<CounterComponent>("counter")));
-
-    /**
-     * OnInstall 装配窗口内借到 Installed 组件并完成纯内存读取。
-     */
-    BOOST_CHECK(ProbeService::s_install_borrow_ok.load() >= 1);
-    BOOST_CHECK(ProbeService::s_install_borrow_value.load() == 33);
-}
-
-/**
- * 两 subject 绑定同一组件：Unbind 只等自身 borrow 排空，不影响
- * 另一 subject 的借用；retiring 边在 borrow 归零后收口。
- */
-CO_TEST_CASE(two_subjects_independent_unbind) {
-    auto app = fw::CoApp::Create(MakeAppOptions());
-    CounterComponent::Options opts;
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>("counter", opts));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoService>(
-        fw::ServiceOptions{}.SetMaxInflight(4)));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<Echo2Service>(
-        fw::ServiceOptions{}.SetMaxInflight(4)));
-    BOOST_REQUIRE(bbt_co_await app->CoStart());
-
-    auto svc1 = app->FindService("echo");
-    auto svc2 = app->FindService("echo2");
-    BOOST_REQUIRE(svc1 && svc2);
-    auto h1 = bbt_co_await app->CoBindComponent<CounterComponent>(svc1.value(), "counter");
-    auto h2 = bbt_co_await app->CoBindComponent<CounterComponent>(svc2.value(), "counter");
-    BOOST_REQUIRE(h1 && h2);
-
-    /*
-     * svc1 持有一个 borrow；Unbind svc1 只等该 binding 归零。
-     */
-    auto h1v = h1.value().Borrow();
-    BOOST_REQUIRE(h1v);
-    auto r = bbt_co_await app->CoUnbindComponent<CounterComponent>(
-        svc1.value(), "counter", {},
-        fw::LifecycleOptions{}.SetDeadline(
-            std::chrono::steady_clock::now() +
-            std::chrono::milliseconds(50)));
-
-    /**
-     * 在途 borrow 未归零 → TimedOut；svc2 的 binding 不受影响。
-     */
-    BOOST_CHECK(!r && r.error().code == ErrorCode::TimedOut);
-    {
-        auto b2 = h2.value().Borrow();
-        BOOST_CHECK(b2);
-    }
-
-    /**
-     * 显式归还 borrow（离开作用域析构归还计数）。
-     */
-    {
-        auto released = std::move(h1v.value());
-        (void)released;
-    }
-
-    /**
-     * 归还后同一四参数入口续等该代 → 排空收口成功（默认入口不续等）。
-     */
-    BOOST_REQUIRE(bbt_co_await app->CoUnbindComponent<CounterComponent>(
-        svc1.value(), "counter", {},
-        fw::LifecycleOptions{}.SetDeadline(
-            std::chrono::steady_clock::now() +
-            std::chrono::milliseconds(500))));
-
-    /*
-     * svc1 旧 handle 失效；svc2 仍可借。
-     */
-    auto b1 = h1.value().Borrow();
-    BOOST_CHECK(!b1 && b1.error().code == ErrorCode::Closed);
-    auto b2 = h2.value().Borrow();
-    BOOST_CHECK(b2);
-}
-
-/**
- * 组件→组件依赖：subject 组件的 GetComponent 可取得依赖句柄并借用；
- * 环绑定被拒绝（InvalidArgument）。
- */
 CO_TEST_CASE(component_dep_getcomponent_and_cycle) {
     auto app = fw::CoApp::Create(MakeAppOptions());
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<DepComponent>("dep",
-                                                                     DepComponent::Options{7}));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<UserComponent>("user",
-                                                                      UserComponent::Options{}));
-    BOOST_REQUIRE(bbt_co_await app->CoStart());
-
-    auto dep_h = app->FindComponent<DepComponent>("dep");
-    auto user_h = app->FindComponent<UserComponent>("user");
+    auto dep_h = bbt_co_await app->CoInstallComponent<DepComponent>("dep", DepComponent::Options{7});
+    auto user_h = bbt_co_await app->CoInstallComponent<UserComponent>("user", UserComponent::Options{});
     BOOST_REQUIRE(dep_h && user_h);
 
-    /**
-     * user（Component subject）→ dep：GetComponent 真实实例化 + Borrow。
-     */
-    UserComponent::s_get_ok = 0;
-    UserComponent::s_borrow_ok = 0;
-    auto bind = bbt_co_await app->CoBindComponent<DepComponent>(user_h.value(), "dep");
-    BOOST_REQUIRE(bind);
-    BOOST_CHECK(UserComponent::s_get_ok.load() >= 1);
-    BOOST_CHECK(UserComponent::s_borrow_ok.load() >= 1);
+    auto direct = app->CoBindRole(app->Handle(), "dep", dep_h.value());
+    BOOST_CHECK(!direct);
 
-    /*
-     * dep → user 会成环（user 已依赖 dep）→ InvalidArgument。
-     */
-    auto cyc = bbt_co_await app->CoBindComponent<UserComponent>(dep_h.value(), "user");
+    UserComponent::s_get_ok = 0;
+    BOOST_REQUIRE(app->CoBindRole(user_h.value(), "dep", dep_h.value()));
+
+    auto cyc = app->CoBindRole(dep_h.value(), "user", user_h.value());
     BOOST_CHECK(!cyc && cyc.error().code == ErrorCode::InvalidArgument);
 
-    /**
-     * 解绑派发 bound=false 事件。
-     */
-    UserComponent::s_unbind_events = 0;
-    BOOST_REQUIRE(bbt_co_await app->CoUnbindComponent<DepComponent>(user_h.value(), "dep"));
-    BOOST_CHECK(UserComponent::s_unbind_events.load() >= 1);
-}
-
-/**
- * 默认解绑不等在途显式 Borrow：摘除关系立即成功；旧代新 Borrow 被拒，
- * 在途 Borrow 保有原资源保证直至归还；同槽位随即发布的新代不受影响。
- */
-CO_TEST_CASE(default_unbind_immediate_with_outstanding_borrow) {
-    auto app = fw::CoApp::Create(MakeAppOptions());
-    CounterComponent::Options opts;
-    opts.initial = 7;
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>("counter", opts));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoService>(
-        fw::ServiceOptions{}.SetMaxInflight(4)));
-    BOOST_REQUIRE(bbt_co_await app->CoStart());
-    auto svc = app->FindService("echo");
-    BOOST_REQUIRE(svc);
-    auto h1 = bbt_co_await app->CoBindComponent<CounterComponent>(svc.value(), "counter");
-    BOOST_REQUIRE(h1);
-    const auto gen1 = h1.value().BindingGeneration();
-    BOOST_CHECK(h1.value().IsBound());
-
-    auto borrow = h1.value().Borrow();
-    BOOST_REQUIRE(borrow);
-    borrow.value().Get().Inc();
-
-    /**
-     * 旧 Borrow 在途：默认解绑立即返回，不等排空。
-     */
-    BOOST_REQUIRE(bbt_co_await app->CoUnbindComponent<CounterComponent>(
-        svc.value(), "counter"));
-    BOOST_CHECK(!h1.value().IsBound());
-    auto rejected = h1.value().Borrow();
-    BOOST_CHECK(!rejected && rejected.error().code == ErrorCode::Closed);
-
-    /**
-     * 在途 Borrow 保有原资源保证；期间同槽位可发布新代绑定。
-     */
-    borrow.value().Get().Inc();
-    BOOST_CHECK_EQUAL(borrow.value().Get().Get(), 9);
-    auto h2 = bbt_co_await app->CoBindComponent<CounterComponent>(svc.value(), "counter");
-    BOOST_REQUIRE(h2);
-    BOOST_CHECK(h2.value().IsBound());
-    BOOST_CHECK(h2.value().BindingGeneration() != gen1);
-    BOOST_CHECK(!h1.value().IsBound());
-}
-
-/**
- * 关闭（卸载）等已发放显式 Borrow：限时未归还 → UninstallIncomplete 且
- * 对象保留；归还后重试推进真实终态。普通 lock() 强引用不参与排空，
- * 收口完成后仍保活同一 C++ 对象，但资源面 Borrow 已被拒。
- */
-CO_TEST_CASE(component_close_drains_outstanding_borrow) {
-    auto app = fw::CoApp::Create(MakeAppOptions());
-    CounterComponent::Options opts;
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>("c", opts));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoService>(
-        fw::ServiceOptions{}.SetMaxInflight(4)));
-    BOOST_REQUIRE(bbt_co_await app->CoStart());
-    auto svc = app->FindService("echo");
-    BOOST_REQUIRE(svc);
-    auto h1 = bbt_co_await app->CoBindComponent<CounterComponent>(svc.value(), "c");
-    BOOST_REQUIRE(h1);
-
-    /*
-     * 普通强引用（lock 分享安装控制块）：不阻塞关闭。
-     */
-    auto owner = h1.value().lock();
-    BOOST_REQUIRE(owner);
-    auto borrow = h1.value().Borrow();
-    BOOST_REQUIRE(borrow);
-
-    /**
-     * 默认解绑摘除关系（不等借用），该代 Borrow 记账保留到组件排空。
-     */
-    BOOST_REQUIRE(bbt_co_await app->CoUnbindComponent<CounterComponent>(svc.value(), "c"));
-
-    auto first = bbt_co_await app->CoUninstallComponent<CounterComponent>(
-        "c", {}, fw::LifecycleOptions{}.SetDeadline(std::chrono::steady_clock::now() + std::chrono::milliseconds(50)));
-    BOOST_CHECK(!first && first.error().code == ErrorCode::TimedOut);
-    auto still = app->FindComponent<CounterComponent>("c");
-    BOOST_REQUIRE(still);
-    BOOST_CHECK(still.value().Info().value().state ==
-                fw::ObjectState::UninstallIncomplete);
-
-    {
-        auto released = std::move(borrow.value());
-        (void)released;
-    }
-
-    /**
-     * 归还后重试：关闭推进到真实终态。
-     */
-    BOOST_REQUIRE(bbt_co_await app->CoUninstallComponent<CounterComponent>("c"));
-    BOOST_CHECK(!still.value().IsValid());
-
-    /**
-     * 收口完成：普通 shared_ptr 仍保活对象；Borrow 资源面被拒。
-     */
-    BOOST_CHECK(owner);
-    BOOST_CHECK(h1.value().lock());
-    auto late = h1.value().Borrow();
-    BOOST_CHECK(!late && late.error().code == ErrorCode::Closed);
-    owner->Inc();
-    BOOST_CHECK_EQUAL(owner->Get(), 1);
-}
-
-/**
- * 四参数解绑超时续等原代：排空窗口内同槽位发布的新代保持挂载可用；
- * 重试仍续等原代（原代借用在途 → 超时，而非立即成功），归还后收口
- * 原代且不摘新代。
- */
-CO_TEST_CASE(unbind_drain_timeout_retry_keeps_new_binding) {
-    auto app = fw::CoApp::Create(MakeAppOptions());
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>(
-        "first", CounterComponent::Options{1}));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoService>(
-        fw::ServiceOptions{}.SetMaxInflight(4)));
-    BOOST_REQUIRE(bbt_co_await app->CoStart());
-    auto svc = app->FindService("echo");
-    BOOST_REQUIRE(svc);
-    auto h1 = bbt_co_await app->CoBindComponent<CounterComponent>(svc.value(), "first");
-    BOOST_REQUIRE(h1);
-
-    auto borrow = h1.value().Borrow();
-    BOOST_REQUIRE(borrow);
-    auto timeout = bbt_co_await app->CoUnbindComponent<CounterComponent>(
-        svc.value(), "first", {},
-        fw::LifecycleOptions{}.SetDeadline(
-            std::chrono::steady_clock::now() +
-            std::chrono::milliseconds(50)));
-    BOOST_CHECK(!timeout && timeout.error().code == ErrorCode::TimedOut);
-
-    /*
-     * 排空窗口内同槽位发布新代绑定（后续发布的绑定）；新代即时可用。
-     */
-    auto h2 = bbt_co_await app->CoBindComponent<CounterComponent>(svc.value(), "first");
-    BOOST_REQUIRE(h2);
-    BOOST_CHECK(h2.value().IsBound());
-    auto new_borrow = h2.value().Borrow();
-    BOOST_REQUIRE(new_borrow);
-    BOOST_CHECK_EQUAL(new_borrow.value().Get().Get(), 1);
-
-    /**
-     * 原代借用在途：重试续等原代 → 超时（等待对象不是新代）。
-     */
-    auto retry = bbt_co_await app->CoUnbindComponent<CounterComponent>(
-        svc.value(), "first", {},
-        fw::LifecycleOptions{}.SetDeadline(
-            std::chrono::steady_clock::now() +
-            std::chrono::milliseconds(50)));
-    BOOST_CHECK(!retry && retry.error().code == ErrorCode::TimedOut);
-    BOOST_CHECK(h2.value().IsBound());
-
-    {
-        auto released = std::move(borrow.value());
-        (void)released;
-    }
-    BOOST_REQUIRE(bbt_co_await app->CoUnbindComponent<CounterComponent>(
-        svc.value(), "first", {},
-        fw::LifecycleOptions{}.SetDeadline(
-            std::chrono::steady_clock::now() +
-            std::chrono::milliseconds(500))));
-    BOOST_CHECK(!h1.value().IsBound());
-
-    /**
-     * 原代收口不摘新代：新代保持挂载可用。
-     */
-    BOOST_CHECK(h2.value().IsBound());
-    auto again = h2.value().Borrow();
-    BOOST_REQUIRE(again);
-    BOOST_CHECK_EQUAL(again.value().Get().Get(), 1);
-}
-
-/**
- * 原子换绑：成功即同槽位发布新代；锁外旧/新 hook 均查到新实例；
- * 其他 subject 的关系保持独立；旧句柄仍锁定原实例且新 Borrow 被拒。
- */
-CO_TEST_CASE(rebind_atomic_replace_hooks_see_new_instance) {
-    auto app = fw::CoApp::Create(MakeAppOptions());
-    CounterComponent::Options first_opts;
-    first_opts.initial = 1;
-    CounterComponent::Options second_opts;
-    second_opts.initial = 2;
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>("first", first_opts));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>("second", second_opts));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<RebindProbeService>(
-        fw::ServiceOptions{}.SetMaxInflight(4)));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<Echo2Service>(
-        fw::ServiceOptions{}.SetMaxInflight(4)));
-    BOOST_REQUIRE(bbt_co_await app->CoStart());
-    auto svc = app->FindService("rebind_probe");
-    auto svc2 = app->FindService("echo2");
-    BOOST_REQUIRE(svc && svc2);
-
-    auto h1 = bbt_co_await app->CoBindComponent<CounterComponent>(svc.value(), "first");
-    BOOST_REQUIRE(h1);
-    const auto gen1 = h1.value().BindingGeneration();
-    auto first_owner = h1.value().lock();
-    BOOST_REQUIRE(first_owner);
-
-    /*
-     * 第二 subject 绑定同一目标：其关系独立于 svc 的换绑。
-     */
-    auto h_other = bbt_co_await app->CoBindComponent<CounterComponent>(svc2.value(), "first");
-    BOOST_REQUIRE(h_other);
-    auto kept = h_other.value().Borrow();
-    BOOST_REQUIRE(kept);
-
-    RebindProbeService::Reset();
-    auto rb = bbt_co_await app->CoRebindComponent<CounterComponent>(
-        svc.value(), "first", "second");
-    BOOST_REQUIRE(rb);
-    const auto gen2 = rb.value().BindingGeneration();
-    BOOST_CHECK(gen2 != gen1);
-    BOOST_CHECK(rb.value().IsBound());
-    BOOST_CHECK(!h1.value().IsBound());
-    BOOST_CHECK_EQUAL(h1.value().BindingGeneration(), gen1);
-
-    /**
-     * 旧句柄仍锁定原实例；新句柄锁定新实例。
-     */
-    BOOST_CHECK_EQUAL(h1.value().lock().get(), first_owner.get());
-    auto second_owner = rb.value().lock();
-    BOOST_REQUIRE(second_owner);
-    BOOST_CHECK_NE(second_owner.get(), first_owner.get());
-
-    /*
-     * 旧代新 Borrow 被拒；独立 subject 的借用不受影响。
-     */
-    auto old_borrow = h1.value().Borrow();
-    BOOST_CHECK(!old_borrow && old_borrow.error().code == ErrorCode::Closed);
-    BOOST_CHECK(kept);
-    kept.value().Get().Inc();
-    BOOST_CHECK_EQUAL(kept.value().Get().Get(), 2);
-
-    /*
-     * 锁外旧/新 hook 均查到已发布的新实例。
-     */
-    auto seen = RebindProbeService::Snapshot();
-    BOOST_REQUIRE_EQUAL(seen.size(), 2u);
-    BOOST_CHECK(!seen[0].bound);
-    BOOST_CHECK_EQUAL(seen[0].binding_generation, gen1);
-    BOOST_CHECK_EQUAL(seen[0].instance, second_owner.get());
-    BOOST_CHECK(seen[1].bound);
-    BOOST_CHECK_EQUAL(seen[1].binding_generation, gen2);
-    BOOST_CHECK_EQUAL(seen[1].instance, second_owner.get());
-
-    /**
-     * ABA：解绑后同实例重回同槽位，旧代句柄仍判未绑定，新代句柄
-     * 指向同一实例；解绑通知时槽位已空，锁外查询查不到实例。
-     */
-    RebindProbeService::Reset();
-    BOOST_REQUIRE(bbt_co_await app->CoUnbindComponent<CounterComponent>(
-        svc.value(), "first"));
-    auto h3 = bbt_co_await app->CoBindComponent<CounterComponent>(svc.value(), "first");
-    BOOST_REQUIRE(h3);
-    BOOST_CHECK(h3.value().BindingGeneration() != gen1);
-    BOOST_CHECK_EQUAL(h3.value().lock().get(), first_owner.get());
-    BOOST_CHECK(!h1.value().IsBound());
-    BOOST_CHECK(h3.value().IsBound());
-    auto aba_seen = RebindProbeService::Snapshot();
-    BOOST_REQUIRE_EQUAL(aba_seen.size(), 2u);
-    BOOST_CHECK(!aba_seen[0].bound);
-    BOOST_CHECK(aba_seen[0].instance == nullptr);
-    BOOST_CHECK(aba_seen[1].bound);
-    BOOST_CHECK_EQUAL(aba_seen[1].instance, first_owner.get());
-}
-
-/**
- * 换绑验证失败保留旧关系：目标缺失、槽位已指向目标、槽位未绑定均被拒，
- * 原绑定保持挂载可借且无新事件。
- */
-CO_TEST_CASE(rebind_failure_keeps_old_binding) {
-    auto app = fw::CoApp::Create(MakeAppOptions());
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>(
-        "first", CounterComponent::Options{5}));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<RebindProbeService>(
-        fw::ServiceOptions{}.SetMaxInflight(4)));
-    BOOST_REQUIRE(bbt_co_await app->CoStart());
-    auto svc = app->FindService("rebind_probe");
-    BOOST_REQUIRE(svc);
-    auto h = bbt_co_await app->CoBindComponent<CounterComponent>(svc.value(), "first");
-    BOOST_REQUIRE(h);
-    const auto gen = h.value().BindingGeneration();
-
-    /**
-     * 首绑通知已消费，后续仅观察失败尝试是否派发事件。
-     */
-    RebindProbeService::Reset();
-
-    auto missing = bbt_co_await app->CoRebindComponent<CounterComponent>(
-        svc.value(), "first", "missing");
+    auto user_sp = app->GetComponent<UserComponent>(user_h.value());
+    BOOST_REQUIRE(user_sp);
+    auto ok_ptr = user_sp.value()->Lookup<DepComponent>("dep");
+    BOOST_REQUIRE(ok_ptr);
+    BOOST_CHECK_EQUAL(ok_ptr.value()->Tag(), 7);
+    auto bad_type = user_sp.value()->Lookup<CounterComponent>("dep");
+    BOOST_CHECK(!bad_type && bad_type.error().code == ErrorCode::InvalidArgument);
+    auto missing = user_sp.value()->Lookup<DepComponent>("missing");
     BOOST_CHECK(!missing && missing.error().code == ErrorCode::NotFound);
 
-    auto same = bbt_co_await app->CoRebindComponent<CounterComponent>(
-        svc.value(), "first", "first");
-    BOOST_CHECK(!same && same.error().code == ErrorCode::InvalidArgument);
+    BOOST_REQUIRE(bbt_co_await app->CoStart());
+    BOOST_CHECK_EQUAL(UserComponent::s_get_ok.load(), 1);
 
-    auto unbound_slot = bbt_co_await app->CoRebindComponent<CounterComponent>(
-        svc.value(), "never_bound", "first");
-    BOOST_CHECK(!unbound_slot && unbound_slot.error().code == ErrorCode::NotFound);
+    auto reject_unbind = app->CoUnbindRole(user_h.value(), "dep");
+    BOOST_CHECK(!reject_unbind && reject_unbind.error().code == ErrorCode::InvalidArgument);
+    BOOST_REQUIRE(bbt_co_await app->CoStopObject(user_h.value()));
+    BOOST_REQUIRE(app->CoUnbindRole(user_h.value(), "dep"));
+    BOOST_REQUIRE(bbt_co_await app->CoStop());
+}
 
-    BOOST_CHECK(h.value().IsBound());
-    BOOST_CHECK_EQUAL(h.value().BindingGeneration(), gen);
-    BOOST_CHECK(RebindProbeService::Snapshot().empty());
-    auto b = h.value().Borrow();
-    BOOST_REQUIRE(b);
-    BOOST_CHECK_EQUAL(b.value().Get().Get(), 5);
+CO_TEST_CASE(notify_reloaded_emits_event_only_when_running) {
+    auto app = fw::CoApp::Create(MakeAppOptions());
+    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<ReloadableProbeComponent>("rel", {}));
+    auto h = app->FindComponent<ReloadableProbeComponent>("rel");
+    BOOST_REQUIRE(h);
+    auto comp = app->GetComponent<ReloadableProbeComponent>(h.value());
+    BOOST_REQUIRE(comp);
+
+    struct ObservedEvents {
+        std::mutex mtx;
+        std::vector<fw::ObjectStateEvent> events;
+    };
+    auto obs = std::make_shared<ObservedEvents>();
+    auto wait_event = [obs](auto pred, fw::ObjectStateEvent* out = nullptr) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < until) {
+            {
+                std::lock_guard<std::mutex> lk(obs->mtx);
+                for (auto it = obs->events.rbegin(); it != obs->events.rend(); ++it) {
+                    if (pred(*it)) {
+                        if (out)
+                            *out = *it;
+                        return true;
+                    }
+                }
+            }
+            bbtco_sleep(1);
+        }
+        return false;
+    };
+    auto token = app->CoObserve(app->Handle(), h.value(), [obs](const fw::ObjectStateEvent& ev) {
+        std::lock_guard<std::mutex> lk(obs->mtx);
+        obs->events.push_back(ev);
+    });
+    BOOST_REQUIRE(token);
+
+    bbt_co_await comp.value()->TriggerReload();
+    bbtco_sleep(5);
+    {
+        std::lock_guard<std::mutex> lk(obs->mtx);
+        BOOST_CHECK(obs->events.empty());
+    }
+
+    BOOST_REQUIRE(bbt_co_await app->CoStart());
+    fw::ObjectStateEvent running_ev{};
+    BOOST_REQUIRE(wait_event([](const fw::ObjectStateEvent& ev) { return ev.state == fw::ObjectState::Running; }, &running_ev));
+    const auto running_rev = running_ev.revision;
+    bbt_co_await comp.value()->TriggerReload();
+    fw::ObjectStateEvent ev{};
+    BOOST_REQUIRE(wait_event([running_rev](const fw::ObjectStateEvent& item) {
+        return item.kind == fw::ObjectEventKind::Reloaded && item.revision > running_rev;
+    },
+                             &ev));
+    BOOST_CHECK(ev.state == fw::ObjectState::Running);
+    BOOST_REQUIRE(bbt_co_await token.value().CoRevoke(std::chrono::steady_clock::now() + std::chrono::seconds(2)));
+    BOOST_REQUIRE(bbt_co_await app->CoStop());
+}
+
+CO_TEST_CASE(stopped_service_allows_reconfigure_before_restart) {
+    auto app = fw::CoApp::Create(MakeAppOptions());
+    auto first = bbt_co_await app->CoInstallComponent<CounterComponent>("first", CounterComponent::Options{1});
+    auto second = bbt_co_await app->CoInstallComponent<CounterComponent>("second", CounterComponent::Options{2});
+    auto svc = bbt_co_await app->CoInstallService<EchoService>(fw::ServiceOptions{}.SetMaxInflight(4));
+    BOOST_REQUIRE(first && second && svc);
+    BOOST_REQUIRE(app->CoBindRole(svc.value(), "counter", first.value()));
+    BOOST_REQUIRE(bbt_co_await app->CoStart());
+    BOOST_REQUIRE(bbt_co_await app->CoStopObject(svc.value()));
+    BOOST_REQUIRE(app->CoUnbindRole(svc.value(), "counter"));
+    BOOST_REQUIRE(app->CoBindRole(svc.value(), "counter", second.value()));
+    BOOST_REQUIRE(bbt_co_await app->CoStartObject(svc.value()));
+    auto reg = fw::RegistryForTest(*app);
+    std::shared_ptr<EchoService> echo;
+    {
+        std::lock_guard lk(reg->Mutex());
+        echo = std::static_pointer_cast<EchoService>(reg->FindEntryLocked(svc.value().Id())->object);
+    }
+    auto ptr = echo->ReadCounter("counter");
+    BOOST_REQUIRE(ptr);
+    BOOST_CHECK_EQUAL(ptr.value()->Get(), 2);
+    BOOST_REQUIRE(bbt_co_await app->CoStop());
 }
 
 /**
@@ -1640,9 +1266,11 @@ CO_TEST_CASE(hooks_run_in_managed_coroutine) {
     ProbeService::s_onstop_co = 0;
     ProbeService::s_invalid_ctx = 0;
     CounterComponent::Options opts;
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>("counter", opts));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<ProbeService>(
-        fw::ServiceOptions{}.SetMaxInflight(1).BindComponent<CounterComponent>("counter")));
+    auto counter = bbt_co_await app->CoInstallComponent<CounterComponent>("counter", opts);
+    auto svc = bbt_co_await app->CoInstallService<ProbeService>(
+        fw::ServiceOptions{}.SetMaxInflight(1));
+    BOOST_REQUIRE(counter && svc);
+    BOOST_REQUIRE(app->CoBindRole(svc.value(), "counter", counter.value()));
     BOOST_REQUIRE(bbt_co_await app->CoStart());
     BOOST_CHECK(ProbeService::s_onstart_co.load() >= 1);
     BOOST_CHECK(ProbeService::s_invalid_ctx.load() >= 1);
@@ -1673,8 +1301,8 @@ CO_TEST_CASE(dependency_topo_start_and_reverse_stop) {
     auto cache = app->FindComponent<DepComponent>("redis_01");
     auto http = app->FindComponent<DepComponent>("http_01");
     BOOST_REQUIRE(user_h && cache && http);
-    BOOST_REQUIRE(bbt_co_await app->CoBindRole(user_h.value(), "cache", cache.value()));
-    BOOST_REQUIRE(bbt_co_await app->CoBindRole(user_h.value(), "http", http.value()));
+    BOOST_REQUIRE(app->CoBindRole(user_h.value(), "cache", cache.value()));
+    BOOST_REQUIRE(app->CoBindRole(user_h.value(), "http", http.value()));
     BOOST_REQUIRE(bbt_co_await app->CoStart());
     BOOST_REQUIRE(bbt_co_await app->CoStop());
     std::vector<std::string> order;
@@ -2197,10 +1825,10 @@ BOOST_AUTO_TEST_CASE(non_co_rejected_before_registry_or_hook_side_effects) {
     BOOST_CHECK(!installed && installed.error().code == ErrorCode::InvalidContext);
     (void)app->CoInstallComponent<CounterComponent>(
         "other", CounterComponent::Options{});
-    (void)app->CoUninstallService<EchoService>();
-    (void)app->CoUninstallComponent<CounterComponent>("counter");
-    (void)app->CoBindComponent<CounterComponent>(service, "counter");
-    (void)app->CoUnbindComponent<CounterComponent>(service, "counter");
+    (void)app->CoUninstall(service);
+    (void)app->CoUninstall(component);
+    (void)app->CoBindRole(service, "counter", component);
+    (void)app->CoUnbindRole(service, "counter");
     const auto observed = app->CoObserve(service, component,
                                          [&](const fw::ObjectStateEvent&) { ++events; });
     BOOST_CHECK(!observed && observed.error().code == ErrorCode::InvalidContext);
@@ -2538,96 +2166,6 @@ protected:
 }
 
 /**
- * 收口顺序：Stop 收口先等 borrow 排空再调 OnStop——探针先取得真实
- * borrow，CoStop 协程挂起在排空上；主协程释放 lease 后必须观察到
- * "release" 先于 "stop"（反序即回归「OnStop 先于排空」缺陷）。
- */
-CO_TEST_CASE(stop_waits_borrow_release_before_onstop) {
-    auto app = fw::CoApp::Create(MakeAppOptions());
-    {
-        std::lock_guard<std::mutex> lk(StopCtlComponent::s_mtx);
-        StopCtlComponent::s_seq.clear();
-    }
-    StopCtlComponent::s_fail = false;
-    StopCtlComponent::s_stop_calls = 0;
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<StopCtlComponent>(
-        "ctl", StopCtlComponent::Options{}));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<UserComponent>(
-        "user", UserComponent::Options{}));
-    BOOST_REQUIRE(bbt_co_await app->CoStart());
-    auto user_h = app->FindComponent<UserComponent>("user");
-    BOOST_REQUIRE(user_h);
-
-    /**
-     * 组件→组件绑定：subject=UserComponent（组件 subject 真实路径）。
-     */
-    auto bind = bbt_co_await app->CoBindComponent<StopCtlComponent>(
-        user_h.value(), "ctl");
-    BOOST_REQUIRE(bind);
-
-    /**
-     * 取得真实 borrow（optional 持有，reset 即归还 lease）。
-     */
-    auto borrow_opt = std::optional<fw::ComponentBorrow<StopCtlComponent>>{
-        std::nullopt};
-    {
-        auto b = bind.value().Borrow();
-        BOOST_REQUIRE(b);
-        borrow_opt.emplace(std::move(b.value()));
-    }
-
-    /*
-     * Stop 协程：_DestroyComponent 会阻塞在 borrow 排空上（deadline 给足）。
-     */
-    std::atomic<bool> stop_done{false};
-    bool sub = false;
-    g_scheduler->RegistCoroutineTask([app, &stop_done] {
-        auto r = bbt_co_await app->CoStop(
-            fw::LifecycleOptions{}.SetDeadline(
-                std::chrono::steady_clock::now() +
-                std::chrono::seconds(3)));
-        BOOST_CHECK(r);
-        stop_done.store(true);
-    },
-                                     sub);
-    BOOST_REQUIRE(sub);
-
-    /**
-     * 让 Stop 协程进入排空等待；随后归还 borrow 并记录次序。
-     */
-    bbtco_sleep(50);
-    BOOST_CHECK(!stop_done.load());
-    {
-        std::lock_guard<std::mutex> lk(StopCtlComponent::s_mtx);
-        StopCtlComponent::s_seq.push_back("release");
-    }
-
-    /**
-     * 归还 borrow → 排空解除
-     */
-    borrow_opt.reset();
-
-    for (int i = 0; i < 300 && !stop_done.load(); ++i)
-        bbtco_sleep(10);
-    BOOST_CHECK(stop_done.load());
-    BOOST_CHECK(app->State() == fw::AppState::Stopped);
-    {
-        std::lock_guard<std::mutex> lk(StopCtlComponent::s_mtx);
-        auto ri = std::find(StopCtlComponent::s_seq.begin(),
-                            StopCtlComponent::s_seq.end(), "release");
-        auto si = std::find(StopCtlComponent::s_seq.begin(),
-                            StopCtlComponent::s_seq.end(), "stop");
-        BOOST_REQUIRE(ri != StopCtlComponent::s_seq.end());
-        BOOST_REQUIRE(si != StopCtlComponent::s_seq.end());
-
-        /**
-         * 先归还 borrow，后执行 OnStop
-         */
-        BOOST_CHECK(ri < si);
-    }
-}
-
-/**
  * OnStop 失败保留 owner 并可再次收口：s_fail=true → 失败记 UninstallIncomplete
  * 且对象仍登记；清失败标志后再次卸载收口至销毁。
  */
@@ -2642,12 +2180,9 @@ CO_TEST_CASE(onstop_failure_retains_owner_then_settles) {
     BOOST_REQUIRE(h);
 
     StopCtlComponent::s_fail = true;
-    auto r1 = bbt_co_await app->CoUninstallComponent<StopCtlComponent>("ctl");
+    auto r1 = bbt_co_await app->CoUninstall(h.value());
     BOOST_CHECK(!r1);
 
-    /**
-     * owner 保留：对象未销毁
-     */
     BOOST_CHECK(h.value().IsValid());
     bool saw_onstop_fail = false;
     for (const auto& f : app->LifecycleFailures())
@@ -2655,81 +2190,54 @@ CO_TEST_CASE(onstop_failure_retains_owner_then_settles) {
             saw_onstop_fail = true;
     BOOST_CHECK(saw_onstop_fail);
 
-    /**
-     * 失败不是终态：清除失败源后再次卸载完成真实销毁。
-     */
     StopCtlComponent::s_fail = false;
-    auto r2 = bbt_co_await app->CoUninstallComponent<StopCtlComponent>("ctl");
+    auto r2 = bbt_co_await app->CoUninstall(h.value());
     BOOST_CHECK(r2);
     BOOST_CHECK(!h.value().IsValid());
     BOOST_CHECK(StopCtlComponent::s_stop_calls.load() >= 2);
 }
 
 /**
- * 多继承安全：Marker 在前的组件经 ComponentHandle::Borrow 取得正确
- * 派生地址（旧 void* static_cast 路径会读到 Marker 子对象 → 断言失败）。
+ * 多继承安全：Marker 在前的组件经 GetComponent 与 CoApp::GetComponent 取得
+ * 正确派生地址。
  */
-CO_TEST_CASE(multi_inheritance_borrow_returns_adjusted_pointer) {
+CO_TEST_CASE(multi_inheritance_get_component_returns_adjusted_pointer) {
     auto app = fw::CoApp::Create(MakeAppOptions());
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<MiComponent>(
-        "mi", MiComponent::Options{}));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoService>(
-        fw::ServiceOptions{}.SetMaxInflight(4)));
-    BOOST_REQUIRE(bbt_co_await app->CoStart());
-    auto svc_h = app->FindService("echo");
-    BOOST_REQUIRE(svc_h);
-
-    /**
-     * EchoService 声明集合只含 CounterComponent；直接以用户组件为 subject
-     * 做组件→组件绑定更贴近真实路径，改用组件 subject。
-     */
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<UserComponent>(
-        "user", UserComponent::Options{}));
+    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<MiComponent>("mi", MiComponent::Options{}));
+    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<UserComponent>("user", UserComponent::Options{}));
     auto user_h = app->FindComponent<UserComponent>("user");
-    BOOST_REQUIRE(user_h);
-    auto bind = bbt_co_await app->CoBindComponent<MiComponent>(
-        user_h.value(), "mi");
-    BOOST_REQUIRE(bind);
-    auto borrow = bind.value().Borrow();
-    BOOST_REQUIRE(borrow);
+    auto mi_h = app->FindComponent<MiComponent>("mi");
+    BOOST_REQUIRE(user_h && mi_h);
+    BOOST_REQUIRE(app->CoBindRole(user_h.value(), "mi", mi_h.value()));
+    BOOST_REQUIRE(bbt_co_await app->CoStart());
 
-    /**
-     * 正确地址读真实字段
-     */
-    BOOST_CHECK_EQUAL(borrow.value().Get().value, 77);
-    borrow.value().Get().value = 78;
-    auto borrow2 = bind.value().Borrow();
-    BOOST_REQUIRE(borrow2);
-    BOOST_CHECK_EQUAL(borrow2.value().Get().value, 78);
-
-    /* lock() 共享安装控制块并做多继承指针调整：
-     * 与 Borrow().Get() 指向同一完整对象，CoComponent 子对象地址因前置
-     * 基类 MarkerBase 而错位（调整真实发生）。
-     */
-    auto locked = bind.value().lock();
-    BOOST_REQUIRE(locked);
-    BOOST_CHECK(locked.get() == &borrow.value().Get());
-
-    /**
-     * 多继承下 CoComponent 子对象在 MiComponent 内有非零偏置：用原始地址
-     * 比较（直接指针 != 会做派生到基类的调整，看不见偏置）。
-     */
-    BOOST_CHECK(reinterpret_cast<std::uintptr_t>(locked.get()) !=
+    auto user_sp = app->GetComponent<UserComponent>(user_h.value());
+    auto locked = app->GetComponent<MiComponent>(mi_h.value());
+    BOOST_REQUIRE(user_sp && locked);
+    auto ptr = user_sp.value()->Lookup<MiComponent>("mi");
+    BOOST_REQUIRE(ptr);
+    BOOST_CHECK_EQUAL(ptr.value()->value, 77);
+    ptr.value()->value = 78;
+    BOOST_CHECK_EQUAL(locked.value()->value, 78);
+    BOOST_CHECK(locked.value().get() == ptr.value());
+    BOOST_CHECK(reinterpret_cast<std::uintptr_t>(locked.value().get()) !=
                 reinterpret_cast<std::uintptr_t>(
-                    static_cast<const fw::CoComponent*>(&borrow.value().Get())));
+                    static_cast<const fw::CoComponent*>(ptr.value())));
+    BOOST_REQUIRE(bbt_co_await app->CoStop());
 }
 
 /**
  * 跨 App 句柄身份：两个 CoApp 各自 Registry 的句柄互不相同——
- * CoBindComponent/CoUnbindComponent 对外来 subject 句柄返回
+ * CoBindRole/CoUnbindRole 对外来 subject 句柄返回
  * InvalidArgument，不操作本 Registry 对象。
  */
 CO_TEST_CASE(cross_app_subject_handle_rejected) {
     auto app_a = fw::CoApp::Create(MakeAppOptions());
     auto app_b = fw::CoApp::Create(MakeAppOptions());
     CounterComponent::Options opts;
-    BOOST_REQUIRE(bbt_co_await app_a->CoInstallComponent<CounterComponent>(
-        "c", opts));
+    auto local_c = bbt_co_await app_a->CoInstallComponent<CounterComponent>(
+        "c", opts);
+    BOOST_REQUIRE(local_c);
     BOOST_REQUIRE(bbt_co_await app_b->CoInstallComponent<CounterComponent>(
         "c", opts));
     BOOST_REQUIRE(bbt_co_await app_b->CoInstallService<EchoService>(
@@ -2741,15 +2249,13 @@ CO_TEST_CASE(cross_app_subject_handle_rejected) {
     /**
      * 外来 service 句柄作 subject 绑定本 App 组件 → InvalidArgument。
      */
-    auto r = bbt_co_await app_a->CoBindComponent<CounterComponent>(
-        foreign_svc.value(), "c");
+    auto r = app_a->CoBindRole(foreign_svc.value(), "c", local_c.value());
     BOOST_CHECK(!r && r.error().code == ErrorCode::InvalidArgument);
 
     /**
      * 同一句柄用于解绑同样拒绝，且不触碰本 Registry 对象。
      */
-    auto u = bbt_co_await app_a->CoUnbindComponent<CounterComponent>(
-        foreign_svc.value(), "c");
+    auto u = app_a->CoUnbindRole(foreign_svc.value(), "c");
     BOOST_CHECK(!u && u.error().code == ErrorCode::InvalidArgument);
 
     /*
@@ -2777,7 +2283,7 @@ CO_TEST_CASE(observer_revoke_reclaims_and_drains) {
 
     int delivered = 0;
     {
-        auto token = bbt_co_await app->CoObserve(
+        auto token = app->CoObserve(
             app->Handle(), svc_h.value(),
             [&delivered](const fw::ObjectStateEvent&) { ++delivered; });
         BOOST_REQUIRE(token);
@@ -2790,7 +2296,7 @@ CO_TEST_CASE(observer_revoke_reclaims_and_drains) {
      * 额度已回收：同 App 再次订阅成功（max_observers 未收紧也无碍——
      * 断言额度语义用收紧的 app2 更严谨）。
      */
-    auto token2 = bbt_co_await app->CoObserve(
+    auto token2 = app->CoObserve(
         app->Handle(), svc_h.value(),
         [&delivered](const fw::ObjectStateEvent&) { ++delivered; });
     BOOST_REQUIRE(token2);
@@ -2805,11 +2311,11 @@ CO_TEST_CASE(observer_revoke_reclaims_and_drains) {
     auto svc2 = app2->FindService("echo");
     BOOST_REQUIRE(svc2);
     {
-        auto t1 = bbt_co_await app2->CoObserve(
+        auto t1 = app2->CoObserve(
             app2->Handle(), svc2.value(),
             [](const fw::ObjectStateEvent&) {});
         BOOST_REQUIRE(t1);
-        auto t2 = bbt_co_await app2->CoObserve(
+        auto t2 = app2->CoObserve(
             app2->Handle(), svc2.value(),
             [](const fw::ObjectStateEvent&) {});
         BOOST_CHECK(!t2 && t2.error().code == ErrorCode::Overloaded);
@@ -2818,7 +2324,7 @@ CO_TEST_CASE(observer_revoke_reclaims_and_drains) {
          * 撤销即回收额度
          */
         t1.value().Revoke();
-        auto t3 = bbt_co_await app2->CoObserve(
+        auto t3 = app2->CoObserve(
             app2->Handle(), svc2.value(),
             [](const fw::ObjectStateEvent&) {});
         BOOST_REQUIRE(t3);
@@ -2835,7 +2341,7 @@ CO_TEST_CASE(observer_revoke_reclaims_and_drains) {
      */
     BOOST_CHECK(delivered >= 0);
     const auto before_uninstall = delivered;
-    BOOST_REQUIRE(bbt_co_await app->CoUninstallService<EchoService>());
+    BOOST_REQUIRE(bbt_co_await app->CoUninstall(svc_h.value()));
 
     /**
      * 活跃观察者收到事件流
@@ -2860,7 +2366,7 @@ CO_TEST_CASE(observer_closure_released_before_owner) {
     auto probe = std::make_shared<int>(1);
     std::weak_ptr<int> weak_probe = probe;
     {
-        auto token = bbt_co_await app->CoObserve(
+        auto token = app->CoObserve(
             obs_h.value(), svc_h.value(),
             [probe](const fw::ObjectStateEvent&) { (void)*probe; });
         BOOST_REQUIRE(token);
@@ -2880,14 +2386,13 @@ CO_TEST_CASE(observer_closure_released_before_owner) {
     auto probe2 = std::make_shared<int>(2);
     std::weak_ptr<int> weak_probe2 = probe2;
     {
-        auto token = bbt_co_await app->CoObserve(
+        auto token = app->CoObserve(
             obs_h.value(), svc_h.value(),
             [probe2](const fw::ObjectStateEvent&) { (void)*probe2; });
         BOOST_REQUIRE(token);
         token.value().Revoke();
     }
-    BOOST_REQUIRE(bbt_co_await app->CoUninstallComponent<CounterComponent>(
-        "observer_obj"));
+    BOOST_REQUIRE(bbt_co_await app->CoUninstall(obs_h.value()));
     probe2.reset();
     BOOST_CHECK(weak_probe2.expired());
 }
@@ -2916,7 +2421,7 @@ CO_TEST_CASE(observer_auto_revoke_with_inflight_callback) {
     auto entered = std::make_shared<std::promise<void>>();
     auto entered_f = entered->get_future();
     std::atomic<int> delivered{0};
-    auto token = bbt_co_await app->CoObserve(
+    auto token = app->CoObserve(
         obs_h.value(), svc_h.value(),
         [gate, entered, &delivered](const fw::ObjectStateEvent&) {
             entered->set_value();
@@ -2948,8 +2453,7 @@ CO_TEST_CASE(observer_auto_revoke_with_inflight_callback) {
      */
     auto uninstall = std::async(std::launch::async, [&] {
         return RunInManagedCoroutine([&] {
-            auto r = bbt_co_await
-                         app->CoUninstallComponent<CounterComponent>("observer_obj");
+            auto r = bbt_co_await app->CoUninstall(obs_h.value());
             (void)r;
         });
     });
@@ -2974,186 +2478,27 @@ CO_TEST_CASE(observer_auto_revoke_with_inflight_callback) {
 }
 
 /**
- * P1-4：共享组件上其他 subject 的合法 borrow 不阻塞本 service 收口——
- * 按边排空只等本 subject 的 retiring 边归零（WaitBindingDrained）。
+ * 卸载一个服务不影响绑定同一共享组件的其他服务。
  */
-CO_TEST_CASE(service_stop_not_blocked_by_other_subject_borrow) {
+CO_TEST_CASE(service_stop_not_blocked_by_other_subject) {
     auto app = fw::CoApp::Create(MakeAppOptions());
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>(
-        "shared", CounterComponent::Options{}));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoService>(
-        fw::ServiceOptions{}.SetMaxInflight(4)));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<Echo2Service>(
-        fw::ServiceOptions{}.SetMaxInflight(4)));
+    auto shared_h = bbt_co_await app->CoInstallComponent<CounterComponent>("shared", CounterComponent::Options{});
+    auto svc_a = bbt_co_await app->CoInstallService<EchoService>(fw::ServiceOptions{}.SetMaxInflight(4));
+    auto svc_b = bbt_co_await app->CoInstallService<Echo2Service>(fw::ServiceOptions{}.SetMaxInflight(4));
+    BOOST_REQUIRE(shared_h && svc_a && svc_b);
+    BOOST_REQUIRE(app->CoBindRole(svc_a.value(), "shared", shared_h.value()));
+    BOOST_REQUIRE(app->CoBindRole(svc_b.value(), "shared", shared_h.value()));
     BOOST_REQUIRE(bbt_co_await app->CoStart());
-    auto svc_a = app->FindService("echo");
-    auto svc_b = app->FindService("echo2");
-    BOOST_REQUIRE(svc_a && svc_b);
-    auto h_a = bbt_co_await
-                   app->CoBindComponent<CounterComponent>(svc_a.value(), "shared");
-    auto h_b = bbt_co_await
-                   app->CoBindComponent<CounterComponent>(svc_b.value(), "shared");
-    BOOST_REQUIRE(h_a && h_b);
 
-    /*
-     * Service B 经自己的 binding handle 持有一个合法 borrow；Service A
-     * 无任何 borrow。A 的收口只等自己那条 retiring 边归零，不被 B 的
-     * 借用阻塞——修复前 A 会等整个 component_borrows 归零而超时。
-     */
-    auto borrow_b = h_b.value().Borrow();
-    BOOST_REQUIRE(borrow_b);
-    const auto stop_a = bbt_co_await app->CoUninstallService<EchoService>(
-        fw::LifecycleOptions{}.SetDeadline(
-            std::chrono::steady_clock::now() + std::chrono::seconds(2)));
-
-    /**
-     * 不得 TimedOut/StopIncomplete
-     */
-    BOOST_CHECK(stop_a);
-    BOOST_CHECK(app->FindService("echo").error().code ==
-                ErrorCode::NotFound);
-
-    /**
-     * B 的 borrow 仍存活（收口不动其他 subject 的边）。
-     */
-    borrow_b.value().Get().Inc();
-    BOOST_CHECK(borrow_b.value().Get().Get() == 1);
+    BOOST_REQUIRE(bbt_co_await app->CoUninstall(svc_a.value()));
+    BOOST_CHECK(app->FindService("echo").error().code == ErrorCode::NotFound);
+    auto shared = app->GetComponent<CounterComponent>("shared");
+    BOOST_REQUIRE(shared);
+    shared.value()->Inc();
+    BOOST_CHECK_EQUAL(shared.value()->Get(), 1);
+    BOOST_REQUIRE(bbt_co_await app->CoStop());
 }
 
-/**
- * P1-4 直接回归：本 subject 自己持 borrow 时卸载超时；borrow 未归还时重试
- * 必须继续等同一条（原 generation）retiring 边——不得跳过它进入
- * OnStop/OnUninstall/销毁。归还后重试成功且不残留 retiring 边；同组件上
- * 其他 subject 的 borrow 不参与本 subject 的排空。
- */
-class DrainRetryService final : public fw::CoService<CounterComponent> {
-public:
-    static constexpr std::string_view kServiceName = "drain_retry";
-    explicit DrainRetryService(fw::detail::ConstructKey k)
-        : fw::CoService<CounterComponent>(k) {}
-
-    static std::atomic<int> s_onstop;
-    static std::atomic<int> s_onuninstall;
-    static std::atomic<int> s_destroyed;
-
-protected:
-    ~DrainRetryService() noexcept override { ++s_destroyed; }
-    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
-        ++s_onstop;
-        return result<void>::ok();
-    }
-    void OnUninstall() override { ++s_onuninstall; }
-    friend class fw::detail::Registry;
-};
-std::atomic<int> DrainRetryService::s_onstop{0};
-std::atomic<int> DrainRetryService::s_onuninstall{0};
-std::atomic<int> DrainRetryService::s_destroyed{0};
-
-CO_TEST_CASE(service_uninstall_retry_keeps_waiting_own_borrow) {
-    auto app = fw::CoApp::Create(MakeAppOptions());
-    DrainRetryService::s_onstop = 0;
-    DrainRetryService::s_onuninstall = 0;
-    DrainRetryService::s_destroyed = 0;
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>(
-        "shared", CounterComponent::Options{}));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<DrainRetryService>(
-        fw::ServiceOptions{}.SetMaxInflight(4)));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<Echo2Service>(
-        fw::ServiceOptions{}.SetMaxInflight(4)));
-    BOOST_REQUIRE(bbt_co_await app->CoStart());
-    auto svc_a = app->FindService("drain_retry");
-    auto svc_b = app->FindService("echo2");
-    BOOST_REQUIRE(svc_a && svc_b);
-    const auto id_a = svc_a.value().Id();
-    auto h_a = bbt_co_await app->CoBindComponent<CounterComponent>(
-        svc_a.value(), "shared");
-    auto h_b = bbt_co_await app->CoBindComponent<CounterComponent>(
-        svc_b.value(), "shared");
-    BOOST_REQUIRE(h_a && h_b);
-
-    std::optional<fw::ComponentBorrow<CounterComponent>> borrow_a;
-    {
-        auto b = h_a.value().Borrow();
-        BOOST_REQUIRE(b);
-        borrow_a.emplace(std::move(b.value()));
-    }
-
-    /*
-     * 其他 subject 的 borrow 同时存在：不属于本 subject 的排空范围。
-     */
-    auto borrow_b = h_b.value().Borrow();
-    BOOST_REQUIRE(borrow_b);
-
-    const auto short_life = [] {
-        return fw::LifecycleOptions{}.SetDeadline(
-            std::chrono::steady_clock::now() +
-            std::chrono::milliseconds(300));
-    };
-
-    /**
-     * 首次：本 subject 的 borrow 未归还 → TimedOut，hook 不推进。
-     */
-    const auto first = bbt_co_await
-                           app->CoUninstallService<DrainRetryService>(short_life());
-    BOOST_CHECK(!first);
-    BOOST_CHECK(first.error().code == ErrorCode::TimedOut);
-    BOOST_CHECK(DrainRetryService::s_onstop.load() == 0);
-    BOOST_CHECK(DrainRetryService::s_onuninstall.load() == 0);
-    BOOST_CHECK(DrainRetryService::s_destroyed.load() == 0);
-
-    /**
-     * owner 保留
-     */
-    BOOST_REQUIRE(app->FindService("drain_retry"));
-
-    /**
-     * 重试（borrow 仍持有）：必须续等既有 retiring 边并再次 TimedOut。
-     */
-    const auto second = bbt_co_await
-                            app->CoUninstallService<DrainRetryService>(short_life());
-    BOOST_CHECK(!second);
-    BOOST_CHECK(second.error().code == ErrorCode::TimedOut);
-    BOOST_CHECK(DrainRetryService::s_onstop.load() == 0);
-    BOOST_CHECK(DrainRetryService::s_onuninstall.load() == 0);
-    BOOST_CHECK(DrainRetryService::s_destroyed.load() == 0);
-
-    /**
-     * 归还本 subject 的 borrow：重试成功；B 的 borrow 仍在但不阻塞。
-     */
-    borrow_a.reset();
-    const auto third = bbt_co_await app->CoUninstallService<DrainRetryService>(
-        fw::LifecycleOptions{}.SetDeadline(
-            std::chrono::steady_clock::now() + std::chrono::seconds(2)));
-    BOOST_CHECK(third);
-    BOOST_CHECK(DrainRetryService::s_onstop.load() == 1);
-    BOOST_CHECK(DrainRetryService::s_onuninstall.load() == 1);
-    BOOST_CHECK(DrainRetryService::s_destroyed.load() == 1);
-    BOOST_CHECK(app->FindService("drain_retry").error().code ==
-                ErrorCode::NotFound);
-    {
-        auto reg = fw::RegistryForTest(*app);
-        std::lock_guard<std::mutex> lk(reg->Mutex());
-        std::size_t residual = 0;
-        for (const auto& cid :
-             reg->ListIdsByKindLocked(fw::ObjectKind::Component)) {
-            const auto* x = reg->FindEntryLocked(cid);
-            if (!x)
-                continue;
-            for (const auto& b : x->bindings)
-                if (b.subject_id == id_a && b.retiring)
-                    ++residual;
-        }
-        BOOST_CHECK_EQUAL(residual, 0u);
-    }
-    borrow_b.value().Get().Inc();
-    BOOST_CHECK(borrow_b.value().Get().Get() == 1);
-}
-
-/**
- * P1-3：subject 已封口（销毁/收口进行中）后新增 Bind 必须被拒绝——
- * BindLocked 在同一 Registry 临界区检查 subject gate_closed/
- * op_in_progress/关闭语义状态。
- */
 class ClosingService final : public fw::CoService<CounterComponent> {
 public:
     static constexpr std::string_view kServiceName = "closing_svc";
@@ -3179,499 +2524,72 @@ CO_TEST_CASE(bind_rejected_when_subject_closing) {
     auto app = fw::CoApp::Create(MakeAppOptions());
     ClosingService::s_gate = std::make_shared<CoGate>();
     ClosingService::s_onstop_entered = 0;
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>(
-        "c", CounterComponent::Options{}));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<ClosingService>(
-        fw::ServiceOptions{}.SetMaxInflight(1)));
+    auto c_h = bbt_co_await app->CoInstallComponent<CounterComponent>("c", CounterComponent::Options{});
+    auto svc = bbt_co_await app->CoInstallService<ClosingService>(fw::ServiceOptions{}.SetMaxInflight(1));
+    BOOST_REQUIRE(c_h && svc);
     BOOST_REQUIRE(bbt_co_await app->CoStart());
-    auto svc = app->FindService("closing_svc");
-    BOOST_REQUIRE(svc);
 
-    /**
-     * 卸载进行到 OnStop 挂起点：subject 处于 op_in_progress +
-     * Uninstalling——同一临界区的 Bind gate 必须返回 Closed，不会在
-     * retiring 边外新增 active 边。
-     */
     auto uninstall = std::async(std::launch::async, [&] {
         return RunInManagedCoroutine([&] {
-            auto r = bbt_co_await
-                         app->CoUninstallService<ClosingService>();
-            (void)r;
+            (void)bbt_co_await app->CoUninstall(svc.value());
         });
     });
-    {
-        const auto deadline = std::chrono::steady_clock::now() +
-                              std::chrono::seconds(2);
-        while (ClosingService::s_onstop_entered.load() < 1 &&
-               std::chrono::steady_clock::now() < deadline)
-            bbtco_sleep(1);
-    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (ClosingService::s_onstop_entered.load() < 1 && std::chrono::steady_clock::now() < deadline)
+        bbtco_sleep(1);
     BOOST_REQUIRE(ClosingService::s_onstop_entered.load() >= 1);
-    const auto during = bbt_co_await
-                            app->CoBindComponent<CounterComponent>(svc.value(), "c");
+    const auto during = app->CoBindRole(svc.value(), "c", c_h.value());
     BOOST_CHECK(!during && during.error().code == ErrorCode::Closed);
     ClosingService::s_gate->Open();
-    BOOST_REQUIRE(uninstall.wait_for(std::chrono::seconds(4)) ==
-                  std::future_status::ready);
+    BOOST_REQUIRE(uninstall.wait_for(std::chrono::seconds(4)) == std::future_status::ready);
     BOOST_CHECK(uninstall.get());
 
-    /*
-     * subject 已移除：组件上不应残留指向已销毁 service 的 active 边。
-     */
     auto reg = fw::RegistryForTest(*app);
     std::lock_guard<std::mutex> lk(reg->Mutex());
     bool dangling = false;
-    for (const auto& cid :
-         reg->ListIdsByKindLocked(fw::ObjectKind::Component)) {
+    for (const auto& cid : reg->ListIdsByKindLocked(fw::ObjectKind::Component)) {
         const auto* x = reg->FindEntryLocked(cid);
         if (!x)
             continue;
         for (const auto& b : x->bindings)
-            if (b.subject_id == svc.value().Id() && !b.retiring)
+            if (b.subject_id == svc.value().Id())
                 dangling = true;
     }
     BOOST_CHECK(!dangling);
     ClosingService::s_gate.reset();
 }
 
-/**
- * P1（契约锁定）：OnBindingChanged 抛错不改变绑定结果——通知抛错仍可
- * 借，绑定保持 active，异常只记 LifecycleFailure（binding_changed_hook），
- * 不回滚、不外泄。
- */
-class BindingThrowService final : public fw::CoService<CounterComponent> {
-public:
-    static constexpr std::string_view kServiceName = "binding_throw";
-    explicit BindingThrowService(fw::detail::ConstructKey k)
-        : fw::CoService<CounterComponent>(k) {}
-
-    static std::atomic<int> s_bind_hooks;
-    static std::atomic<int> s_unbind_hooks;
-
-protected:
-    ~BindingThrowService() noexcept override = default;
-    void OnBindingChanged(const fw::BindingEvent& ev) override {
-        if (ev.bound) {
-            ++s_bind_hooks;
-            throw std::runtime_error("binding hook probe");
-        }
-        ++s_unbind_hooks;
-    }
-    friend class fw::detail::Registry;
-};
-std::atomic<int> BindingThrowService::s_bind_hooks{0};
-std::atomic<int> BindingThrowService::s_unbind_hooks{0};
-
-CO_TEST_CASE(bind_hook_throw_records_failure_and_still_borrowable) {
-    BindingThrowService::s_bind_hooks = 0;
-    BindingThrowService::s_unbind_hooks = 0;
-    auto app = fw::CoApp::Create(MakeAppOptions());
-    CounterComponent::Options opts;
-    opts.initial = 3;
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>(
-        "counter", opts));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<BindingThrowService>(
-        fw::ServiceOptions{}.SetMaxInflight(4)));
-    BOOST_REQUIRE(bbt_co_await app->CoStart());
-    auto svc = app->FindService("binding_throw");
-    BOOST_REQUIRE(svc);
-
-    const auto bind = bbt_co_await
-                          app->CoBindComponent<CounterComponent>(svc.value(), "counter");
-
-    /**
-     * hook 确已执行且异常未外泄：bind 正常返回成功。
-     */
-    BOOST_REQUIRE(bind);
-    BOOST_CHECK_EQUAL(BindingThrowService::s_bind_hooks.load(), 1);
-
-    /**
-     * 绑定仍可借：借用手感与未抛错一致。
-     */
-    {
-        auto borrow = bind.value().Borrow();
-        BOOST_REQUIRE(borrow);
-        borrow.value().Get().Inc();
-        BOOST_CHECK(borrow.value().Get().Get() == 4);
-    }
-
-    /*
-     * 抛错只记诊断：operation=bind、phase=binding_changed_hook。
-     */
-    const auto failures = app->LifecycleFailures();
-    BOOST_REQUIRE_EQUAL(failures.size(), 1u);
-    BOOST_CHECK_EQUAL(failures.front().operation, "bind");
-    BOOST_CHECK_EQUAL(failures.front().phase, "binding_changed_hook");
-    BOOST_CHECK(failures.front().code == ErrorCode::InternalError);
-}
-
-/**
- * P1（契约锁定）：解绑通知在存量借用归还后送达——borrow 未归还时解绑
- * 超时且 bound=false 通知不得提前送达；归还后重试收口并恰好通知一次。
- */
-CO_TEST_CASE(unbind_notification_after_borrow_drain) {
-    ProbeService::s_unbind_events = 0;
-    auto app = fw::CoApp::Create(MakeAppOptions());
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>(
-        "counter", CounterComponent::Options{}));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<ProbeService>(
-        fw::ServiceOptions{}.SetMaxInflight(4)));
-    BOOST_REQUIRE(bbt_co_await app->CoStart());
-    auto svc = app->FindService("probe");
-    BOOST_REQUIRE(svc);
-    const auto bind = bbt_co_await
-                          app->CoBindComponent<CounterComponent>(svc.value(), "counter");
-    BOOST_REQUIRE(bind);
-
-    std::optional<fw::ComponentBorrow<CounterComponent>> held;
-    {
-        auto b = bind.value().Borrow();
-        BOOST_REQUIRE(b);
-        held.emplace(std::move(b.value()));
-    }
-
-    const auto short_life = [] {
-        return fw::LifecycleOptions{}.SetDeadline(
-            std::chrono::steady_clock::now() +
-            std::chrono::milliseconds(300));
-    };
-
-    /**
-     * 存量借用未归还：解绑 TimedOut，通知不得先于排空送达。
-     */
-    const auto first = bbt_co_await
-                           app->CoUnbindComponent<CounterComponent>(svc.value(), "counter", {},
-                                                                    short_life());
-    BOOST_REQUIRE(!first);
-    BOOST_CHECK(first.error().code == ErrorCode::TimedOut);
-    BOOST_CHECK_EQUAL(ProbeService::s_unbind_events.load(), 0);
-
-    /**
-     * 超时留痕：borrow_drain 相位记 LifecycleFailure，retiring 边保留。
-     */
-    {
-        const auto failures = app->LifecycleFailures();
-        BOOST_REQUIRE_EQUAL(failures.size(), 1u);
-        BOOST_CHECK_EQUAL(failures.front().operation, "unbind");
-        BOOST_CHECK_EQUAL(failures.front().phase, "borrow_drain");
-        BOOST_CHECK(failures.front().code == ErrorCode::TimedOut);
-    }
-
-    /**
-     * 归还后重试：排空完成才送达，且恰好一次。
-     */
-    held.reset();
-    const auto second = bbt_co_await
-                            app->CoUnbindComponent<CounterComponent>(svc.value(), "counter", {},
-                                                                     fw::LifecycleOptions{}.SetDeadline(
-                                                                         std::chrono::steady_clock::now() + std::chrono::seconds(2)));
-    BOOST_REQUIRE(second);
-    BOOST_CHECK_EQUAL(ProbeService::s_unbind_events.load(), 1);
-}
-
-/**
- * 在受管协程中销毁借用与订阅：借用归还后解绑可直接完成，
- * 没有在途回调的订阅在析构时释放闭包。
- */
-CO_TEST_CASE(borrow_and_observer_release_in_coroutine) {
-    auto app = fw::CoApp::Create(MakeAppOptions());
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>(
-        "counter", CounterComponent::Options{}));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoService>(
-        fw::ServiceOptions{}.SetMaxInflight(1)));
-    BOOST_REQUIRE(bbt_co_await app->CoStart());
-    auto svc_h = app->FindService("echo");
-    BOOST_REQUIRE(svc_h);
-    const auto bind = bbt_co_await
-                          app->CoBindComponent<CounterComponent>(svc_h.value(), "counter");
-    BOOST_REQUIRE(bind);
-
-    auto probe = std::make_shared<int>(7);
-    std::weak_ptr<int> weak_probe = probe;
-    {
-        auto borrow = bind.value().Borrow();
-        BOOST_REQUIRE(borrow);
-        auto token = bbt_co_await app->CoObserve(
-            app->Handle(), svc_h.value(),
-            [probe](const fw::ObjectStateEvent&) { (void)*probe; });
-        BOOST_REQUIRE(token);
-        BOOST_CHECK_EQUAL(borrow.value().Get().Get(), 0);
-        BOOST_CHECK(token.value().IsActive());
-        probe.reset();
-    }
-    BOOST_CHECK(weak_probe.expired());
-    BOOST_REQUIRE(bbt_co_await app->CoUnbindComponent<CounterComponent>(
-        svc_h.value(), "counter"));
-    auto closed = bind.value().Borrow();
-    BOOST_CHECK(!closed && closed.error().code == ErrorCode::Closed);
-    BOOST_REQUIRE(bbt_co_await app->CoStop());
-    BOOST_CHECK(app->State() == fw::AppState::Stopped);
-}
-
-/**
- * ---- 编译期负向断言（ConstructKey 不可聚合构造）----
- * C++17 下 `ConstructKey() = default` 首声明会使空类保持 aggregate；
- * user-provided `ConstructKey() {}` 关闭该绕过——静态断言钉死性质。
- */
 static_assert(!std::is_aggregate_v<fw::detail::ConstructKey>,
               "ConstructKey 必须不是 aggregate（业务不得 ConstructKey{} 绕过）");
 static_assert(!std::is_default_constructible_v<fw::detail::ConstructKey>,
               "ConstructKey 默认构造私有，业务不可直接构造");
 
-/**
- * Stop 已进入后，晚到的换绑/新绑一律拒绝（Closed）；原有挂载关系不被
- * 伪造摘除，原句柄仍锁定原代与实例。
- */
-CO_TEST_CASE(stop_rejects_late_rebind) {
+CO_TEST_CASE(stop_rejects_late_bind) {
     auto app = fw::CoApp::Create(MakeAppOptions());
-    CounterComponent::Options opts;
-    opts.initial = 3;
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>("c", opts));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoService>(
-        fw::ServiceOptions{}.SetMaxInflight(4)));
+    auto c_h = bbt_co_await app->CoInstallComponent<CounterComponent>("c", CounterComponent::Options{3});
+    auto svc = bbt_co_await app->CoInstallService<EchoService>(fw::ServiceOptions{}.SetMaxInflight(4));
+    BOOST_REQUIRE(c_h && svc);
+    BOOST_REQUIRE(app->CoBindRole(svc.value(), "c", c_h.value()));
     BOOST_REQUIRE(bbt_co_await app->CoStart());
-    auto svc = app->FindService("echo");
-    BOOST_REQUIRE(svc);
-    auto h = bbt_co_await app->CoBindComponent<CounterComponent>(svc.value(), "c");
-    BOOST_REQUIRE(h);
-    BOOST_CHECK(h.value().IsBound());
-
     BOOST_REQUIRE(bbt_co_await app->CoStop());
     BOOST_CHECK(app->State() == fw::AppState::Stopped);
-
-    /**
-     * 晚到换绑：同槽位替换被拒。
-     */
-    auto r = bbt_co_await app->CoRebindComponent<CounterComponent>(
-        svc.value(), "c", "c");
-    BOOST_CHECK(!r && r.error().code == ErrorCode::Closed);
-
-    /* 晚到新绑同样被拒。 */
-    auto nb = bbt_co_await app->CoBindComponent<CounterComponent>(svc.value(), "c");
+    auto nb = app->CoBindRole(svc.value(), "c", c_h.value());
     BOOST_CHECK(!nb && nb.error().code == ErrorCode::Closed);
-
-    /**
-     * 原句柄仍描述原代挂载，组件已随 Stop 收口故原句柄失效。
-     */
-    BOOST_CHECK(!h.value().IsValid());
 }
 
-/**
- * 换绑通知期间卸载等回调：旧代退役且有在途 Borrow 时，卸载旧目标被拒且
- * 对象保留；两个通知分别携带自己的代；归还后卸载推进，新代不受影响。
- */
-CO_TEST_CASE(rebind_retiring_uninstall_window) {
+CO_TEST_CASE(phase_onstop_hold_rejects_bind_no_new_dependency) {
     auto app = fw::CoApp::Create(MakeAppOptions());
-    CounterComponent::Options first_opts;
-    first_opts.initial = 7;
-    CounterComponent::Options second_opts;
-    second_opts.initial = 8;
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>(
-        "first", first_opts));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>(
-        "second", second_opts));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<RebindProbeService>(
-        fw::ServiceOptions{}.SetMaxInflight(4)));
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService<PhaseService>(fw::ServiceOptions{}.SetMaxInflight(4)));
+    auto user_h = bbt_co_await app->CoInstallComponent<UserComponent>("user", UserComponent::Options{});
+    auto a_h = bbt_co_await app->CoInstallComponent<DepComponent>("A", DepComponent::Options{1});
+    auto b_h = bbt_co_await app->CoInstallComponent<DepComponent>("B", DepComponent::Options{2});
+    BOOST_REQUIRE(user_h && a_h && b_h);
+    BOOST_REQUIRE(app->CoBindRole(user_h.value(), "A", a_h.value()));
     BOOST_REQUIRE(bbt_co_await app->CoStart());
-    auto svc = app->FindService("rebind_probe");
-    BOOST_REQUIRE(svc);
-
-    auto h1 = bbt_co_await app->CoBindComponent<CounterComponent>(
-        svc.value(), "first");
-    BOOST_REQUIRE(h1);
-    const auto gen1 = h1.value().BindingGeneration();
-    auto borrow1 = h1.value().Borrow();
-    BOOST_REQUIRE(borrow1);
-    borrow1.value().Get().Inc();
-
-    /**
-     * 换绑：旧代退役（borrows=1，保留条目），新代挂载。
-     */
-    RebindProbeService::Reset();
-    auto rb = bbt_co_await app->CoRebindComponent<CounterComponent>(
-        svc.value(), "first", "second");
-    BOOST_REQUIRE(rb);
-    const auto gen2 = rb.value().BindingGeneration();
-    BOOST_CHECK(gen2 != gen1);
-    auto seen = RebindProbeService::Snapshot();
-    BOOST_REQUIRE_EQUAL(seen.size(), 2u);
-    BOOST_CHECK(!seen[0].bound && seen[0].binding_generation == gen1 &&
-                seen[0].instance != nullptr);
-    BOOST_CHECK(seen[1].bound && seen[1].binding_generation == gen2 &&
-                seen[1].instance != nullptr);
-
-    /* 卸载旧目标：在途 Borrow → 排空超时，UninstallIncomplete，对象保留。 */
-    auto first_lookup = app->FindComponent<CounterComponent>("first");
-    BOOST_REQUIRE(first_lookup);
-    auto blocked = bbt_co_await app->CoUninstallComponent<CounterComponent>(
-        "first", {},
-        fw::LifecycleOptions{}.SetDeadline(
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(100)));
-    BOOST_CHECK(!blocked && blocked.error().code == ErrorCode::TimedOut);
-    first_lookup = app->FindComponent<CounterComponent>("first");
-    BOOST_REQUIRE(first_lookup);
-    BOOST_CHECK(first_lookup.value().IsValid());
-    BOOST_CHECK(first_lookup.value().Info().value().state ==
-                fw::ObjectState::UninstallIncomplete);
-
-    /**
-     * 新代不受影响。
-     */
-    BOOST_CHECK(!h1.value().IsBound());
-    BOOST_CHECK(rb.value().IsBound());
-    auto borrow2 = rb.value().Borrow();
-    BOOST_REQUIRE(borrow2);
-    BOOST_CHECK_EQUAL(borrow2.value().Get().Get(), 8);
-
-    /**
-     * 归还在途 Borrow：退役条目清空，重试卸载推进到真实终态。
-     */
-    {
-        auto released = std::move(borrow1.value());
-        (void)released;
-    }
-    BOOST_REQUIRE(bbt_co_await app->CoUninstallComponent<CounterComponent>("first"));
-    auto gone = app->FindComponent<CounterComponent>("first");
-    BOOST_CHECK(!gone);
-
-    /**
-     * 旧句柄不再绑定；新句柄仍挂载可借。
-     */
-    BOOST_CHECK(!h1.value().IsBound());
-    BOOST_CHECK(rb.value().IsBound());
-    auto again = rb.value().Borrow();
-    BOOST_REQUIRE(again);
-    BOOST_CHECK_EQUAL(again.value().Get().Get(), 8);
-}
-
-/**
- * retiring 绑定仍占用 max_bindings：满额时新建绑定被拒；旧 Borrow 归还后
- * 退役条目清空，配额释放，新绑定方可通过。
- */
-CO_TEST_CASE(quota_retiring_occupies_limit) {
-    auto app = fw::CoApp::Create(MakeQuotaAppOptions());
-    CounterComponent::Options opts;
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>("c1", opts));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>("c2", opts));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoService>(
-        fw::ServiceOptions{}.SetMaxInflight(4)));
-    BOOST_REQUIRE(bbt_co_await app->CoStart());
-    auto svc = app->FindService("echo");
-    BOOST_REQUIRE(svc);
-
-    auto h1 = bbt_co_await app->CoBindComponent<CounterComponent>(svc.value(), "c1");
-
-    /**
-     * 第 1 条绑定，达到 max_bindings=1
-     */
-    BOOST_REQUIRE(h1);
-    auto borrow = h1.value().Borrow();
-    BOOST_REQUIRE(borrow);
-
-    /**
-     * 默认解绑不等在途归还：代退役但保留（borrows=1），继续占用配额。
-     */
-    BOOST_REQUIRE(bbt_co_await app->CoUnbindComponent<CounterComponent>(
-        svc.value(), "c1"));
-    BOOST_CHECK(!h1.value().IsBound());
-
-    /* 新建不同槽位的绑定：退役条目仍占额度 → Overloaded。 */
-    auto h2 = bbt_co_await app->CoBindComponent<CounterComponent>(svc.value(), "c2");
-    BOOST_CHECK(!h2 && h2.error().code == ErrorCode::Overloaded);
-
-    /**
-     * 归还在途 Borrow：退役条目擦除，配额释放，新绑定通过。
-     */
-    {
-        auto released = std::move(borrow.value());
-        (void)released;
-    }
-    auto h3 = bbt_co_await app->CoBindComponent<CounterComponent>(svc.value(), "c2");
-    BOOST_REQUIRE(h3);
-    BOOST_CHECK(h3.value().IsBound());
-}
-
-/**
- * 有在途不能破限：满额且原代有在途 Borrow 时，原地换绑被拒，原关系保持
- * 挂载；归还后同一槽位原地换绑净增为 0，满额时仍可。
- */
-CO_TEST_CASE(quota_in_flight_cannot_break_limit) {
-    auto app = fw::CoApp::Create(MakeQuotaAppOptions());
-    CounterComponent::Options o1;
-    o1.initial = 1;
-    CounterComponent::Options o2;
-    o2.initial = 2;
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>("c1", o1));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>("c2", o2));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoService>(
-        fw::ServiceOptions{}.SetMaxInflight(4)));
-    BOOST_REQUIRE(bbt_co_await app->CoStart());
-    auto svc = app->FindService("echo");
-    BOOST_REQUIRE(svc);
-
-    auto h1 = bbt_co_await app->CoBindComponent<CounterComponent>(svc.value(), "c1");
-    BOOST_REQUIRE(h1);
-    const auto gen1 = h1.value().BindingGeneration();
-    auto borrow = h1.value().Borrow();
-    BOOST_REQUIRE(borrow);
-
-    /**
-     * 满额且原代在途：换绑被拒，不能破限，原关系保持挂载。
-     */
-    auto rb = bbt_co_await app->CoRebindComponent<CounterComponent>(
-        svc.value(), "c1", "c2");
-    BOOST_CHECK(!rb && rb.error().code == ErrorCode::Overloaded);
-    BOOST_CHECK(h1.value().IsBound());
-    BOOST_CHECK_EQUAL(h1.value().BindingGeneration(), gen1);
-
-    /**
-     * 归还后：同一槽位原地换绑，净增为 0，满额时仍可。
-     */
-    {
-        auto released = std::move(borrow.value());
-        (void)released;
-    }
-    auto rb2 = bbt_co_await app->CoRebindComponent<CounterComponent>(
-        svc.value(), "c1", "c2");
-    BOOST_REQUIRE(rb2);
-    BOOST_CHECK(rb2.value().IsBound());
-    BOOST_CHECK(!h1.value().IsBound());
-    auto b2 = rb2.value().Borrow();
-    BOOST_REQUIRE(b2);
-    BOOST_CHECK_EQUAL(b2.value().Get().Get(), 2);
-}
-
-/**
- * 已停机的 App 再换绑被 App 停机门拒绝，不发布新依赖：旧关系保持挂载，对象
- * 在 OnStop 完成后按正常收口。PhaseService 仅作停机屏障（非换绑 subject）；
- * 换绑 subject 为独立 App scope 的 UserComponent，旧目标为 DepComponent A。
- */
-CO_TEST_CASE(phase_onstop_hold_rejects_rebind_no_new_dependency) {
-    auto app = fw::CoApp::Create(MakeAppOptions());
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<PhaseService>(
-        fw::ServiceOptions{}.SetMaxInflight(4)));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<UserComponent>(
-        "user", UserComponent::Options{}));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<DepComponent>(
-        "A", DepComponent::Options{1}));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<DepComponent>(
-        "B", DepComponent::Options{2}));
-    BOOST_REQUIRE(bbt_co_await app->CoStart());
-    auto user_h = app->FindComponent<UserComponent>("user");
-    BOOST_REQUIRE(user_h);
 
     PhaseService::reset();
     PhaseService::hold_stop();
 
-    auto ha = bbt_co_await app->CoBindComponent<DepComponent>(user_h.value(), "A");
-    BOOST_REQUIRE(ha);
-    BOOST_CHECK(ha.value().IsBound());
-    const auto gen_before = ha.value().BindingGeneration();
-
-    /**
-     * 后台受管协程：CoStop 阻塞于 OnStop 直至放行。结果经共享内存发布，避免在
-     * 协程挂起后悬空测试栈引用；停止结果必须为成功。
-     */
     struct StopTask {
         std::optional<result<void>> outcome;
         std::atomic<bool> published{false};
@@ -3681,8 +2599,7 @@ CO_TEST_CASE(phase_onstop_hold_rejects_rebind_no_new_dependency) {
     g_scheduler->RegistCoroutineTask(
         [app, stop_task] {
             auto r = bbt_co_await app->CoStop(
-                fw::LifecycleOptions{}.SetDeadline(
-                    std::chrono::steady_clock::now() + std::chrono::seconds(5)));
+                fw::LifecycleOptions{}.SetDeadline(std::chrono::steady_clock::now() + std::chrono::seconds(5)));
             stop_task->outcome = std::move(r);
             stop_task->published.store(true, std::memory_order_release);
             PhaseService::s_stop_finish_gate->Open();
@@ -3690,9 +2607,6 @@ CO_TEST_CASE(phase_onstop_hold_rejects_rebind_no_new_dependency) {
         sub);
     BOOST_REQUIRE(sub);
 
-    /**
-     * 任何退出路径都放行 OnStop，避免后台协程在测试作用域结束后仍活跃。
-     */
     struct StopReleaseGuard {
         ~StopReleaseGuard() {
             if (!released && PhaseService::s_stop_done_gate)
@@ -3702,33 +2616,10 @@ CO_TEST_CASE(phase_onstop_hold_rejects_rebind_no_new_dependency) {
         bool released = false;
     } stop_guard;
 
-    /**
-     * 有界等待 OnStop 明确进入（阶段信号，非 sleep 推断到达）。
-     */
     BOOST_REQUIRE_EQUAL(PhaseService::s_stop_enter_gate->Wait(2000), 0);
-    BOOST_REQUIRE_MESSAGE(PhaseService::s_stop_entered.load() > 0,
-                          "OnStop 未在预算内进入，挂起窗口未成立");
+    auto nb = app->CoBindRole(user_h.value(), "B", b_h.value());
+    BOOST_CHECK(!nb && nb.error().code == ErrorCode::Closed);
 
-    /**
-     * OnStop 仍挂起：组件和原关系有效。
-     */
-    BOOST_CHECK(ha.value().IsValid());
-    BOOST_CHECK(ha.value().IsBound());
-    BOOST_REQUIRE(ha.value().lock());
-
-    /**
-     * App 处于 Stopping：换绑命中 App 停机门，返回 Closed；未发布新依赖，
-     * 同一旧代仍 IsBound、代次不变。
-     */
-    auto rb = bbt_co_await app->CoRebindComponent<DepComponent>(
-        user_h.value(), "A", "B");
-    BOOST_CHECK(!rb && rb.error().code == ErrorCode::Closed);
-    BOOST_CHECK(ha.value().IsBound());
-    BOOST_CHECK_EQUAL(ha.value().BindingGeneration(), gen_before);
-
-    /**
-     * 显式放行 OnStop，验证 Stop 结果为成功。
-     */
     stop_guard.release();
     PhaseService::s_stop_done_gate->Open();
     BOOST_REQUIRE_EQUAL(PhaseService::s_stop_finish_gate->Wait(5000), 0);
@@ -3736,150 +2627,6 @@ CO_TEST_CASE(phase_onstop_hold_rejects_rebind_no_new_dependency) {
     BOOST_REQUIRE(stop_task->outcome.has_value());
     BOOST_CHECK(bool(*stop_task->outcome));
     BOOST_CHECK(app->State() == fw::AppState::Stopped);
-    BOOST_CHECK_EQUAL(PhaseService::s_stop_done_wait_timedouts.load(), 0);
-}
-
-/**
- * 旧代 OnBindingChanged 进入后保持通知暂停；在当前受管协程执行带短而有限
- * deadline 的 CoUninstallService<PhaseService>，观察 TimedOut、subject 保留/
- * Incomplete、OnStop/OnUninstall 均未执行。再放行，验证换绑任务返回成功、
- * 旧退役与新代通知真实次序、重试卸载成功、两通知都先于 OnStop/OnUninstall、
- * subject 最终 NotFound。初始 bind 通知不入新代计数。RAII 放行保证任何退出
- * 路径都释放旧代通知；wait 返回后不把超时当 Notify，超时不读未同步的 optional。
- */
-CO_TEST_CASE(phase_binding_change_notify_precedes_stop_uninstall) {
-    auto app = fw::CoApp::Create(MakeAppOptions());
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<PhaseService>(
-        fw::ServiceOptions{}.SetMaxInflight(4)));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<DepComponent>(
-        "A", DepComponent::Options{1}));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<DepComponent>(
-        "B", DepComponent::Options{2}));
-    BOOST_REQUIRE(bbt_co_await app->CoStart());
-    auto svc = app->FindService("phase_svc");
-    BOOST_REQUIRE(svc);
-
-    PhaseService::reset();
-
-    /* 初始 bind 的 bound=true 通知不计入新代计数。 */
-    auto ha = bbt_co_await app->CoBindComponent<DepComponent>(svc.value(), "A");
-    BOOST_REQUIRE(ha);
-    BOOST_CHECK(ha.value().IsBound());
-    const auto gen_before = ha.value().BindingGeneration();
-    PhaseService::s_initial_bind_done.store(true);
-
-    /**
-     * 后台受管协程：A->B 换绑阻塞在旧代 OnBindingChanged 暂停上。结果经共享
-     * 内存发布（release），完成信号开后方按 acquire 读取，超时不读 optional。
-     */
-    struct RebindTask {
-        std::optional<result<fw::ComponentHandle<DepComponent>>> outcome;
-        std::atomic<bool> published{false};
-    };
-    auto rebind_task = std::make_shared<RebindTask>();
-    bool sub = false;
-    g_scheduler->RegistCoroutineTask(
-        [app, subj = svc.value(), rebind_task] {
-            auto r = bbt_co_await app->CoRebindComponent<DepComponent>(
-                subj, "A", "B");
-            rebind_task->outcome = std::move(r);
-            rebind_task->published.store(true, std::memory_order_release);
-            PhaseService::s_rebind_finish_gate->Open();
-        },
-        sub);
-    BOOST_REQUIRE(sub);
-
-    /**
-     * RAII 放行：析构时若未显式放行，也释放旧代通知，避免后台协程悬空。
-     */
-    struct BcReleaseGuard {
-        std::shared_ptr<StageGate> gate;
-        bool released = false;
-        ~BcReleaseGuard() {
-            if (!released && gate)
-                gate->Open();
-        }
-        void release() {
-            released = true;
-            if (gate)
-                gate->Open();
-        }
-    } guard{PhaseService::s_bc_release_gate};
-
-    /**
-     * 有界等待旧代 OnBindingChanged 进入（阶段信号）。
-     */
-    BOOST_REQUIRE_EQUAL(PhaseService::s_bc_enter_gate->Wait(2000), 0);
-    BOOST_REQUIRE_MESSAGE(PhaseService::s_bc_old_entered.load() > 0,
-                          "旧代 OnBindingChanged 未在预算内进入，暂停窗口未成立");
-
-    /**
-     * 仍未放行时，当前受管协程执行带短有限 deadline 的 CoUninstallService。
-     */
-    auto uninstalled = bbt_co_await app->CoUninstallService<PhaseService>(
-        fw::LifecycleOptions{}.SetDeadline(
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(200)));
-    BOOST_CHECK(!uninstalled && uninstalled.error().code == ErrorCode::TimedOut);
-
-    /**
-     * subject 保留 / Incomplete，OnStop/OnUninstall 均未执行。
-     */
-    BOOST_CHECK(svc.value().IsValid());
-    auto st = svc.value().Info();
-    BOOST_REQUIRE(st);
-    BOOST_CHECK(st.value().state == fw::ObjectState::UninstallIncomplete);
-    BOOST_CHECK_EQUAL(PhaseService::s_stop_entered.load(), 0);
-    BOOST_CHECK_EQUAL(PhaseService::s_uninstall_seq.load(), 0);
-
-    /**
-     * 显式放行旧代通知，让换绑完成。
-     */
-    guard.release();
-
-    /**
-     * 换绑任务返回成功（wait 返回后不把超时当 Notify；超时不读未同步的 optional）。
-     */
-    BOOST_REQUIRE_EQUAL(PhaseService::s_rebind_finish_gate->Wait(5000), 0);
-    BOOST_REQUIRE(rebind_task->published.load(std::memory_order_acquire));
-    BOOST_REQUIRE(rebind_task->outcome.has_value());
-    auto& res_opt = *rebind_task->outcome;
-    BOOST_REQUIRE(bool(res_opt));
-    BOOST_CHECK(PhaseService::s_bc_new_seen.load() >= 1);
-    BOOST_CHECK_EQUAL(PhaseService::s_new_gen.load(),
-
-                      /**
-                       * 新通知代次匹配实际重绑结果
-                       */
-                      res_opt.value().BindingGeneration());
-
-    /**
-     * 代次相较首绑已更替
-     */
-    BOOST_CHECK(res_opt.value().BindingGeneration() != gen_before);
-
-    /**
-     * 旧代已退役
-     */
-    BOOST_CHECK(!ha.value().IsBound());
-
-    /**
-     * 重试卸载成功，subject 最终 NotFound。
-     */
-    BOOST_REQUIRE(bbt_co_await app->CoUninstallService<PhaseService>());
-    auto gone = app->FindService("phase_svc");
-    BOOST_CHECK(!gone && gone.error().code == ErrorCode::NotFound);
-
-    /**
-     * 两代通知都先于 OnStop/OnUninstall：0 < old < new < stop < uninstall。
-     */
-    BOOST_CHECK(PhaseService::s_stop_entered.load() >= 1);
-    BOOST_CHECK(PhaseService::s_stop_seq.load() > 0);
-    BOOST_CHECK(PhaseService::s_uninstall_seq.load() > 0);
-    BOOST_CHECK(PhaseService::s_bc_old_seq.load() > 0);
-    BOOST_CHECK(PhaseService::s_bc_new_seq.load() > PhaseService::s_bc_old_seq.load());
-    BOOST_CHECK(PhaseService::s_stop_seq.load() > PhaseService::s_bc_new_seq.load());
-    BOOST_CHECK(PhaseService::s_uninstall_seq.load() > PhaseService::s_stop_seq.load());
-    BOOST_CHECK_EQUAL(PhaseService::s_bc_release_wait_timedouts.load(), 0);
 }
 
 /**
@@ -3903,21 +2650,17 @@ CO_TEST_CASE(co_uninstall_service_retains_failed_component_dependencies) {
     BOOST_REQUIRE(svc);
     fw::ComponentOptions owned;
     owned.SetScope(fw::ComponentScope::Service).SetOwner(svc.value());
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<FailTagComponent>(
-        "d", FailTagComponent::Options{1}, owned));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<FailTagComponent>(
-        "u", FailTagComponent::Options{2}, owned));
+    auto d_h = bbt_co_await app->CoInstallComponent<FailTagComponent>(
+        "d", FailTagComponent::Options{1}, owned);
+    auto u_h = bbt_co_await app->CoInstallComponent<FailTagComponent>(
+        "u", FailTagComponent::Options{2}, owned);
+    BOOST_REQUIRE(d_h && u_h);
     BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<FailTagComponent>(
         "i", FailTagComponent::Options{3}, owned));
-    BOOST_REQUIRE(bbt_co_await app->CoStart());
-    auto u_h = app->FindComponent<FailTagComponent>("u", owned);
-    BOOST_REQUIRE(u_h);
 
-    /* U 绑定 D：subject=U、target=D，形成依赖边 U→D；同一 Service scope 内合法。 */
-    fw::ComponentOptions bind_placement;
-    bind_placement.SetScope(fw::ComponentScope::Service).SetOwner(svc.value());
-    BOOST_REQUIRE(bbt_co_await app->CoBindComponent<FailTagComponent>(
-        u_h.value(), "d", bind_placement));
+    /* U 绑定 D：subject=U、target=D，形成依赖边 U→D；启动前完成冻结。 */
+    BOOST_REQUIRE(app->CoBindRole(u_h.value(), "d", d_h.value()));
+    BOOST_REQUIRE(bbt_co_await app->CoStart());
 
     auto id_of = [&](const char* name) {
         auto h = app->FindComponent<FailTagComponent>(name, owned);
@@ -3930,7 +2673,7 @@ CO_TEST_CASE(co_uninstall_service_retains_failed_component_dependencies) {
      * 首次卸载：U.OnStop 失败。
      */
     FailTagComponent::s_fail_tag.store(2, std::memory_order_relaxed);
-    auto r1 = bbt_co_await app->CoUninstallService<DepRetainService>();
+    auto r1 = bbt_co_await app->CoUninstall(svc.value());
     BOOST_CHECK(!r1);
 
     /* owner 保留，进入 UninstallIncomplete。 */
@@ -3987,14 +2730,14 @@ CO_TEST_CASE(co_uninstall_service_retains_failed_component_dependencies) {
     BOOST_CHECK_EQUAL(DepRetainService::s_stop.load(std::memory_order_relaxed),
                       1);
     BOOST_CHECK_EQUAL(DepRetainService::s_uninstall.load(std::memory_order_relaxed),
-                      1);
+                      0);
 
     /**
      * 清除失败源后重试：U、D 按逆拓扑（先 U 后 D）收口，Service 销毁；
      * 已完成的 Service OnStop/OnUninstall 不重跑。
      */
     FailTagComponent::s_fail_tag.store(-1, std::memory_order_relaxed);
-    BOOST_REQUIRE(bbt_co_await app->CoUninstallService<DepRetainService>());
+    BOOST_REQUIRE(bbt_co_await app->CoUninstall(svc.value()));
     BOOST_CHECK(!app->FindService("dep_retain"));
     BOOST_CHECK(!app->FindComponent<FailTagComponent>("u", owned));
     BOOST_CHECK(!app->FindComponent<FailTagComponent>("d", owned));
@@ -4056,13 +2799,13 @@ CO_TEST_CASE(co_uninstall_service_revokes_observer_before_owned_close) {
     /**
      * 以 Service 本身为 observer 订阅其 owned 组件。
      */
-    auto token = bbt_co_await app->CoObserve(svc.value(), uobs.value(),
-                                             [&](const fw::ObjectStateEvent& ev) {
-                                                 std::lock_guard<std::mutex> lk(g_observe_mtx);
-                                                 g_observe_seen.push_back(ev.state);
-                                                 ObserveService::s_cb_total.fetch_add(1,
-                                                                                      std::memory_order_relaxed);
-                                             });
+    auto token = app->CoObserve(svc.value(), uobs.value(),
+                                [&](const fw::ObjectStateEvent& ev) {
+                                    std::lock_guard<std::mutex> lk(g_observe_mtx);
+                                    g_observe_seen.push_back(ev.state);
+                                    ObserveService::s_cb_total.fetch_add(1,
+                                                                         std::memory_order_relaxed);
+                                });
     BOOST_REQUIRE(token);
     BOOST_CHECK(token.value().IsActive());
     BOOST_REQUIRE(bbt_co_await app->CoStart());
@@ -4075,7 +2818,7 @@ CO_TEST_CASE(co_uninstall_service_revokes_observer_before_owned_close) {
         BOOST_CHECK(std::find(g_observe_seen.begin(), g_observe_seen.end(),
                               fw::ObjectState::Running) != g_observe_seen.end());
     }
-    BOOST_REQUIRE(bbt_co_await app->CoUninstallService<ObserveService>());
+    BOOST_REQUIRE(bbt_co_await app->CoUninstall(svc.value()));
 
     /**
      * 封门时撤销：token 已失效。
@@ -4122,20 +2865,17 @@ CO_TEST_CASE(co_start_rollback_rejects_bind_then_stop_collects) {
     FailNetHost::s_fail_create.store(true, std::memory_order_relaxed);
     BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<GateStopComponent>(
         "t2", GateStopComponent::Options{1}));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<GateStopComponent>(
-        "t", GateStopComponent::Options{2}));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<GateStopComponent>(
-        "c", GateStopComponent::Options{3}));
+    auto t_h = bbt_co_await app->CoInstallComponent<GateStopComponent>(
+        "t", GateStopComponent::Options{2});
+    auto c_h = bbt_co_await app->CoInstallComponent<GateStopComponent>(
+        "c", GateStopComponent::Options{3});
     BOOST_REQUIRE(bbt_co_await app->CoInstallService<PlainService>(
         fw::ServiceOptions{}.SetMaxInflight(1)));
     auto t2_h = app->FindComponent<GateStopComponent>("t2");
-    auto c_h = app->FindComponent<GateStopComponent>("c");
-    BOOST_REQUIRE(t2_h && c_h);
+    BOOST_REQUIRE(t2_h && t_h && c_h);
 
     /* c→t 依赖：关闭时 c 先于 t 收口；t2 独立，t2 先于 c 收口（名称字典序）。 */
-    fw::ComponentOptions bind_placement;
-    BOOST_REQUIRE(bbt_co_await app->CoBindComponent<GateStopComponent>(
-        c_h.value(), "t", bind_placement));
+    BOOST_REQUIRE(app->CoBindRole(c_h.value(), "t", t_h.value()));
 
     struct StartTask {
         std::optional<result<void>> outcome;
@@ -4160,14 +2900,10 @@ CO_TEST_CASE(co_start_rollback_rejects_bind_then_stop_collects) {
     BOOST_CHECK(app->State() == fw::AppState::Stopping);
 
     /**
-     * 绑定发布门已关：新增 bind 与原子换绑均返回 Closed。
+     * 绑定发布门已关：新增 bind 返回 Closed。
      */
-    auto nb = bbt_co_await app->CoBindComponent<GateStopComponent>(
-        t2_h.value(), "c", bind_placement);
+    auto nb = app->CoBindRole(t2_h.value(), "c", c_h.value());
     BOOST_CHECK(!nb && nb.error().code == ErrorCode::Closed);
-    auto rb = bbt_co_await app->CoRebindComponent<GateStopComponent>(
-        c_h.value(), "", "t2", bind_placement);
-    BOOST_CHECK(!rb && rb.error().code == ErrorCode::Closed);
 
     /**
      * 放行 c.OnStop 并使其失败：回退带错误结束。
@@ -4226,7 +2962,7 @@ protected:
     friend class fw::detail::Registry;
 };
 
-fw::ComponentHandle<CounterComponent> ReadAssemblyCache(fw::CoApp& app, const fw::ObjectHandle& service, std::string_view role) {
+CounterComponent* ReadAssemblyCache(fw::CoApp& app, const fw::ObjectHandle& service, std::string_view role) {
     auto registry = fw::RegistryForTest(app);
     std::shared_ptr<AssemblyConsumer> consumer;
     {
@@ -4238,7 +2974,7 @@ fw::ComponentHandle<CounterComponent> ReadAssemblyCache(fw::CoApp& app, const fw
     return AssemblyValue(consumer->Cache(role));
 }
 
-CO_TEST_CASE(type_directory_identity_and_role_replacement) {
+CO_TEST_CASE(type_directory_identity_and_static_topology) {
     auto app = fw::CoApp::Create(fw::AppOptions{});
     auto other = fw::CoApp::Create(fw::AppOptions{});
     fw::ServiceTypeSpec spec;
@@ -4268,11 +3004,11 @@ CO_TEST_CASE(type_directory_identity_and_role_replacement) {
     BOOST_CHECK_EQUAL(AssemblyValue(app->FindService("left")).Id(), a.Id());
     BOOST_CHECK_EQUAL(AssemblyValue(app->FindObject(b.Id())).Id(), AssemblyValue(app->FindService("right")).Id());
 
-    AssemblyReject(bbt_co_await app->CoBindRole(a, "cache", wrong), ErrorCode::InvalidArgument, "wrong type");
-    AssemblyReject(bbt_co_await app->CoBindRole(a, "unlisted", old), ErrorCode::InvalidArgument, "unlisted");
-    BOOST_REQUIRE(bbt_co_await app->CoBindRoleById(a.Id(), "cache", old.Id()));
-    BOOST_REQUIRE(bbt_co_await app->CoBindRole(b, "session", old));
-    BOOST_REQUIRE(bbt_co_await app->CoBindRole(b, "cache", next));
+    AssemblyReject(app->CoBindRole(a, "cache", wrong), ErrorCode::InvalidArgument, "wrong type");
+    AssemblyReject(app->CoBindRole(a, "unlisted", old), ErrorCode::InvalidArgument, "unlisted");
+    BOOST_REQUIRE(app->CoBindRole(a, "cache", old));
+    BOOST_REQUIRE(app->CoBindRole(b, "session", old));
+    BOOST_REQUIRE(app->CoBindRole(b, "cache", next));
     const auto private_left = fw::ComponentOptions{}.SetScope(fw::ComponentScope::Service).SetOwner(a).SetCascadeLifecycle(true);
     const auto private_right = fw::ComponentOptions{}.SetScope(fw::ComponentScope::Service).SetOwner(b).SetCascadeLifecycle(true);
     auto local_a = AssemblyValue(bbt_co_await app->CoCreateComponent(cache_type, "private", CounterComponent::Options{31}, private_left));
@@ -4280,64 +3016,26 @@ CO_TEST_CASE(type_directory_identity_and_role_replacement) {
     auto detached_placement = private_left;
     detached_placement.SetCascadeLifecycle(false);
     auto detached = AssemblyValue(bbt_co_await app->CoCreateComponent(cache_type, "detached", CounterComponent::Options{35}, detached_placement));
-    AssemblyReject(bbt_co_await app->CoBindRole(a, "session", local_b), ErrorCode::InvalidArgument, "scope");
+    AssemblyReject(app->CoBindRole(a, "session", local_b), ErrorCode::InvalidArgument, "scope");
+    BOOST_REQUIRE(app->CoBindRole(a, "session", local_a));
     BOOST_REQUIRE(bbt_co_await app->CoStart());
     BOOST_CHECK(AssemblyValue(local_a.Info()).state == fw::ObjectState::Running);
     BOOST_CHECK(AssemblyValue(local_b.Info()).state == fw::ObjectState::Running);
-    BOOST_REQUIRE(bbt_co_await app->CoBindRole(a, "session", local_a));
 
     BOOST_REQUIRE(bbt_co_await other->CoInstallComponent<CounterComponent>("redis_01", CounterComponent::Options{99}));
     auto foreign = AssemblyValue(other->FindComponent<CounterComponent>("redis_01"));
-    const auto original = ReadAssemblyCache(*app, a, "cache");
-    auto old_lease = AssemblyValue(original.Borrow());
-    AssemblyReject(bbt_co_await app->CoRebindRole(a, "cache", wrong), ErrorCode::InvalidArgument, "wrong type");
-    AssemblyReject(bbt_co_await app->CoRebindRole(a, "cache", local_b), ErrorCode::InvalidArgument, "scope");
-    AssemblyReject(bbt_co_await app->CoRebindRole(a, "cache", foreign), ErrorCode::InvalidArgument, "another");
-    AssemblyReject(bbt_co_await app->CoUnbindRole(a, "cache"), ErrorCode::InvalidArgument, "required role");
-    BOOST_CHECK_EQUAL(ReadAssemblyCache(*app, a, "cache").BindingGeneration(), original.BindingGeneration());
-    BOOST_CHECK_EQUAL(AssemblyValue(original.Borrow()).Get().Get(), 11);
+    BOOST_CHECK_EQUAL(ReadAssemblyCache(*app, a, "cache")->Get(), 11);
+    BOOST_CHECK_EQUAL(ReadAssemblyCache(*app, b, "cache")->Get(), 22);
+    BOOST_CHECK_EQUAL(ReadAssemblyCache(*app, b, "session")->Get(), 11);
+    AssemblyReject(app->CoBindRole(a, "cache", foreign), ErrorCode::InvalidArgument, "frozen");
+    AssemblyReject(app->CoUnbindRole(a, "cache"), ErrorCode::InvalidArgument, "frozen");
     AssemblyReject(bbt_co_await app->CoUninstall(old), ErrorCode::Overloaded, "UninstallComponent");
-    BOOST_REQUIRE(bbt_co_await app->CoRebindRole(a, "cache", next));
-    auto new_lease = AssemblyValue(ReadAssemblyCache(*app, a, "cache").Borrow());
-    BOOST_CHECK_EQUAL(new_lease.Get().Get(), 22);
-    BOOST_CHECK_EQUAL(old_lease.Get().Get(), 11);
-    BOOST_CHECK_EQUAL(AssemblyValue(ReadAssemblyCache(*app, b, "session").Borrow()).Get().Get(), 11);
-    BOOST_REQUIRE(bbt_co_await app->CoUnbindRole(b, "session"));
-    BOOST_CHECK(old.IsValid());
-    const auto short_deadline = fw::LifecycleOptions{}.SetDeadline(std::chrono::steady_clock::now() + std::chrono::milliseconds(40));
-    AssemblyReject(bbt_co_await app->CoUninstallById(old.Id(), short_deadline), ErrorCode::TimedOut, "borrow");
-    BOOST_CHECK(AssemblyValue(old.Info()).state == fw::ObjectState::UninstallIncomplete);
-    BOOST_CHECK_EQUAL(old_lease.Get().Get(), 11);
-    old_lease.Release();
-    BOOST_REQUIRE(bbt_co_await app->CoUninstallById(old.Id()));
-    BOOST_CHECK_EQUAL(new_lease.Get().Get(), 22);
-    new_lease.Release();
-
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>("redis_01", CounterComponent::Options{33}));
-    auto replacement = AssemblyValue(app->FindComponent<CounterComponent>("redis_01"));
-    BOOST_CHECK_NE(replacement.Id(), old.Id());
-    AssemblyReject(old.Info(), ErrorCode::NotFound, old.Id());
-    AssemblyReject(app->FindObject(old.Id()), ErrorCode::NotFound, old.Id());
-    AssemblyReject(app->FindObject(foreign.Id()), ErrorCode::NotFound, foreign.Id());
-    AssemblyReject(bbt_co_await app->CoBindRole(b, "session", old), ErrorCode::NotFound, old.Id());
-    AssemblyReject(bbt_co_await app->CoBindRoleById(b.Id(), "session", old.Id()), ErrorCode::NotFound, old.Id());
-    AssemblyReject(bbt_co_await app->CoBindRole(b, "session", foreign), ErrorCode::InvalidArgument, "another");
-    AssemblyReject(bbt_co_await app->CoBindComponent<CounterComponent>(old, "redis_02"), ErrorCode::NotFound, old.Id());
-    AssemblyReject(bbt_co_await app->CoBindComponent<CounterComponent>(foreign, "redis_02"), ErrorCode::InvalidArgument, "another");
-    AssemblyReject(bbt_co_await app->CoRebindRole(a, "cache", old), ErrorCode::NotFound, old.Id());
-    BOOST_CHECK(!original.Borrow());
-    AssemblyReject(bbt_co_await app->CoUninstall(old), ErrorCode::NotFound, old.Id());
-    AssemblyReject(bbt_co_await app->CoUninstallById(old.Id()), ErrorCode::NotFound, old.Id());
     AssemblyReject(bbt_co_await app->CoUninstall(foreign), ErrorCode::InvalidArgument, "another");
-    BOOST_REQUIRE(bbt_co_await app->CoStartObject(replacement));
-    BOOST_REQUIRE(bbt_co_await app->CoBindRole(b, "session", replacement));
-    BOOST_CHECK_EQUAL(AssemblyValue(ReadAssemblyCache(*app, b, "session").Borrow()).Get().Get(), 33);
-    BOOST_CHECK(!original.Borrow());
 
     BOOST_REQUIRE(bbt_co_await app->CoStopObject(a));
     BOOST_CHECK(AssemblyValue(local_a.Info()).state == fw::ObjectState::Stopped);
     BOOST_CHECK(AssemblyValue(detached.Info()).state == fw::ObjectState::Running);
-    BOOST_REQUIRE(bbt_co_await app->CoUninstallService<AssemblyConsumer>());
+    BOOST_REQUIRE(bbt_co_await app->CoUninstall(a));
     BOOST_CHECK(!a.IsValid());
     BOOST_CHECK(!local_a.IsValid());
     BOOST_CHECK(AssemblyValue(detached.Info()).state == fw::ObjectState::Running);
@@ -4365,18 +3063,17 @@ CO_TEST_CASE(role_graph_rejects_missing_supply_and_three_node_cycle) {
     auto c = AssemblyValue(bbt_co_await app->CoCreateComponent(node_type, "C", CounterComponent::Options{3}));
     auto d = AssemblyValue(bbt_co_await app->CoCreateComponent(node_type, "D", CounterComponent::Options{4}));
     auto info = AssemblyValue(bbt_co_await app->CoCreateComponent(info_type, "info", UserComponent::Options{}));
-    BOOST_REQUIRE(bbt_co_await app->CoBindRole(a, "next", b));
-    BOOST_REQUIRE(bbt_co_await app->CoBindRole(b, "next", c));
-    AssemblyReject(bbt_co_await app->CoBindRole(c, "next", a), ErrorCode::InvalidArgument, "C -> A -> B -> C");
+    BOOST_REQUIRE(app->CoBindRole(a, "next", b));
+    BOOST_REQUIRE(app->CoBindRole(b, "next", c));
+    AssemblyReject(app->CoBindRole(c, "next", a), ErrorCode::InvalidArgument, "C -> A -> B -> C");
     BOOST_CHECK(AssemblyValue(c.Info()).state == fw::ObjectState::Installed);
-    BOOST_REQUIRE(bbt_co_await app->CoBindRole(c, "next", d));
-    AssemblyReject(bbt_co_await app->CoRebindRole(c, "next", a), ErrorCode::InvalidArgument, "C -> A -> B -> C");
+    BOOST_REQUIRE(app->CoBindRole(c, "next", d));
     AssemblyReject(bbt_co_await app->CoStartObject(c), ErrorCode::NotFound, "D");
     BOOST_REQUIRE(bbt_co_await app->CoStartObject(d));
     BOOST_REQUIRE(bbt_co_await app->CoStartObject(c));
     BOOST_REQUIRE(bbt_co_await app->CoStartObject(b));
     BOOST_REQUIRE(bbt_co_await app->CoStartObject(a));
-    BOOST_REQUIRE(bbt_co_await app->CoBindRole(info, "cache", a));
+    BOOST_REQUIRE(app->CoBindRole(info, "cache", a));
     AssemblyReject(bbt_co_await app->CoStartObject(info), ErrorCode::NotFound, "role 'http'");
     BOOST_CHECK(AssemblyValue(info.Info()).state == fw::ObjectState::Installed);
     BOOST_CHECK(AssemblyValue(unrelated.Info()).state == fw::ObjectState::Running);
@@ -4483,36 +3180,27 @@ public:
 }
 
 /**
- * P1-03：强类型未注册 Running 服务换绑到未启动组件须拒绝并保留旧绑定；
- * Pausing 中摘除必需角色须拒绝；静态 RoleMethod 对已注册类型未声明角色须与动态发布一致拒绝。
+ * 强类型未注册 Running 服务新增绑定须拒绝；Pausing/Paused 中摘除必需角色须拒绝；
+ * 静态 RoleMethod 对已注册类型未声明角色须与动态发布一致拒绝。
  */
-CO_TEST_CASE(role_validation_unified_across_rebind_pausing_and_static_publish) {
+CO_TEST_CASE(role_validation_frozen_across_running_pausing_and_static_publish) {
     auto app = fw::CoApp::Create(MakeAppOptions());
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>("c1", CounterComponent::Options{1}));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoService>(
-        fw::ServiceOptions{}.SetMaxInflight(1).BindComponent<CounterComponent>("c1")));
+    auto c1 = AssemblyValue(bbt_co_await app->CoInstallComponent<CounterComponent>("c1", CounterComponent::Options{1}));
+    auto echo = AssemblyValue(bbt_co_await app->CoInstallService<EchoService>(
+        fw::ServiceOptions{}.SetMaxInflight(1)));
+    BOOST_REQUIRE(app->CoBindRole(echo, "c1", c1));
     BOOST_REQUIRE(bbt_co_await app->CoStart());
-    auto echo = AssemblyValue(app->FindService("echo"));
 
-    /**
-     * 1. 未显式 RegisterServiceType 的 Running 服务，换绑到未启动组件必须被拒绝且保旧。
-     */
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<CounterComponent>("c2_unstarted", CounterComponent::Options{2}));
-    auto c2 = AssemblyValue(app->FindComponent<CounterComponent>("c2_unstarted"));
-    BOOST_CHECK(AssemblyValue(c2.Info()).state == fw::ObjectState::Installed);
-    auto bad_rebind = bbt_co_await app->CoRebindComponent<CounterComponent>(echo, "c1", "c2_unstarted");
-    BOOST_CHECK(!bad_rebind && bad_rebind.error().code == ErrorCode::InvalidArgument);
-    auto bad_bind = bbt_co_await app->CoBindComponent<CounterComponent>(echo, "extra_unstarted", "c2_unstarted", {});
+    auto c2 = AssemblyValue(bbt_co_await app->CoInstallComponent<CounterComponent>("c2_unstarted", CounterComponent::Options{2}));
+    auto bad_bind = app->CoBindRole(echo, "extra_unstarted", c2);
     BOOST_CHECK(!bad_bind && bad_bind.error().code == ErrorCode::InvalidArgument);
     BOOST_REQUIRE(bbt_co_await app->CoStartObject(c2));
-    BOOST_REQUIRE(bbt_co_await app->CoRebindComponent<CounterComponent>(echo, "c1", "c2_unstarted"));
 
-    /* 2. Pausing 状态期间尝试摘除必需依赖，必须被拒绝。 */
     fw::ServiceTypeSpec req_spec;
     req_spec.RequireRole<CounterComponent>("store");
     auto req_type = AssemblyValue(app->RegisterServiceType<SlowPauseRequiredService>("slow.pause.req", req_spec));
     auto slow_svc = AssemblyValue(bbt_co_await app->CoCreateService(req_type, "slow_pause_req", fw::ServiceOptions{}));
-    BOOST_REQUIRE(bbt_co_await app->CoBindRole(slow_svc, "store", c2));
+    BOOST_REQUIRE(app->CoBindRole(slow_svc, "store", c2));
     BOOST_REQUIRE(bbt_co_await app->CoStartObject(slow_svc));
     auto pause_gate = std::make_shared<SlowPauseRequiredService::PauseGate>();
     SlowPauseRequiredService::SetPauseGate(pause_gate);
@@ -4530,7 +3218,7 @@ CO_TEST_CASE(role_validation_unified_across_rebind_pausing_and_static_publish) {
     wait_opts.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     BOOST_REQUIRE(bbt_co_await pause_gate->entered.Wait(wait_opts) == bbt::co::WaitStatus::Completed);
     BOOST_CHECK(AssemblyValue(slow_svc.Info()).state == fw::ObjectState::Pausing);
-    auto unbind_while_pausing = bbt_co_await app->CoUnbindRole(slow_svc, "store");
+    auto unbind_while_pausing = app->CoUnbindRole(slow_svc, "store");
     BOOST_CHECK(!unbind_while_pausing && unbind_while_pausing.error().code == ErrorCode::InvalidArgument);
     pause_gate->release.Notify();
     BOOST_REQUIRE(bbt_co_await pause_done->Wait(wait_opts) == bbt::co::WaitStatus::Completed);
@@ -4538,7 +3226,9 @@ CO_TEST_CASE(role_validation_unified_across_rebind_pausing_and_static_publish) {
     cleanup_pause_gate.set_active(false);
     SlowPauseRequiredService::SetPauseGate({});
 
-    /* 3. 已注册服务类型的静态 RoleMethod 若引用未声明角色，安装期必须与动态发布一致拒绝。 */
+    auto unbind_while_paused = app->CoUnbindRole(slow_svc, "store");
+    BOOST_CHECK(!unbind_while_paused && unbind_while_paused.error().code == ErrorCode::InvalidArgument);
+
     fw::ServiceTypeSpec empty_spec;
     auto static_type = AssemblyValue(app->RegisterServiceType<StaticRoleMethodService>("static.role.check", empty_spec));
     auto bad_static_create = bbt_co_await app->CoCreateService(static_type, "bad_static_1", fw::ServiceOptions{}.SetMaxInflight(1));
@@ -4602,6 +3292,215 @@ CO_TEST_CASE(partial_start_recovery_activates_deferred_network_phase) {
 
     BOOST_REQUIRE(bbt_co_await app->CoStop());
     BOOST_CHECK(app->State() == fw::AppState::Stopped);
+}
+
+/**
+ * app->Handle().Info() 在 Created / Running / Paused / Running / Stopped
+ * 间与 CoApp::State() 保持一致。
+ */
+CO_TEST_CASE(app_handle_info_tracks_app_state) {
+    auto app = fw::CoApp::Create(MakeAppOptions());
+    BOOST_CHECK(app->State() == fw::AppState::Created);
+    BOOST_CHECK(AssemblyValue(app->Handle().Info()).state == fw::ObjectState::Created);
+
+    BOOST_REQUIRE(bbt_co_await app->CoStart());
+    BOOST_CHECK(app->State() == fw::AppState::Running);
+    BOOST_CHECK(AssemblyValue(app->Handle().Info()).state == fw::ObjectState::Running);
+
+    BOOST_REQUIRE(bbt_co_await app->CoPause());
+    BOOST_CHECK(app->State() == fw::AppState::Paused);
+    BOOST_CHECK(AssemblyValue(app->Handle().Info()).state == fw::ObjectState::Paused);
+
+    BOOST_REQUIRE(bbt_co_await app->CoResume());
+    BOOST_CHECK(app->State() == fw::AppState::Running);
+    BOOST_CHECK(AssemblyValue(app->Handle().Info()).state == fw::ObjectState::Running);
+
+    BOOST_REQUIRE(bbt_co_await app->CoStop());
+    BOOST_CHECK(app->State() == fw::AppState::Stopped);
+    BOOST_CHECK(AssemblyValue(app->Handle().Info()).state == fw::ObjectState::Stopped);
+}
+
+struct CascadeProbeState {
+    std::mutex mtx;
+    std::vector<std::string> events;
+    std::atomic<bool> fail_parent_stop{false};
+    std::atomic<bool> saw_priv_not_found_in_parent_uninstall{false};
+
+    void Record(const std::string& e) {
+        std::lock_guard<std::mutex> lk(mtx);
+        events.push_back(e);
+    }
+
+    int IndexOf(const std::string& e) {
+        std::lock_guard<std::mutex> lk(mtx);
+        auto it = std::find(events.begin(), events.end(), e);
+        return it == events.end() ? -1 : static_cast<int>(it - events.begin());
+    }
+};
+
+class CascadeSharedComponent final : public fw::CoComponent {
+public:
+    struct Options {
+        std::shared_ptr<CascadeProbeState> state;
+    };
+    explicit CascadeSharedComponent(fw::detail::ConstructKey k, Options o)
+        : fw::CoComponent(k), m_state(std::move(o.state)) {}
+
+protected:
+    ~CascadeSharedComponent() noexcept override = default;
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
+        m_state->Record("G.stop");
+        return result<void>::ok();
+    }
+    void OnUninstall() override { m_state->Record("G.uninstall"); }
+
+private:
+    std::shared_ptr<CascadeProbeState> m_state;
+    friend class fw::detail::Registry;
+};
+
+class CascadePrivateComponent final : public fw::CoComponent {
+public:
+    struct Options {
+        std::shared_ptr<CascadeProbeState> state;
+    };
+    explicit CascadePrivateComponent(fw::detail::ConstructKey k, Options o)
+        : fw::CoComponent(k), m_state(std::move(o.state)) {}
+
+protected:
+    ~CascadePrivateComponent() noexcept override = default;
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
+        m_state->Record("P.stop");
+        return result<void>::ok();
+    }
+    void OnUninstall() override { m_state->Record("P.uninstall"); }
+
+private:
+    std::shared_ptr<CascadeProbeState> m_state;
+    friend class fw::detail::Registry;
+};
+
+class CascadeParentService final : public fw::CoService<CascadePrivateComponent> {
+public:
+    static constexpr std::string_view kServiceName = "cascade_parent";
+    inline static std::shared_ptr<CascadeProbeState> s_state;
+    explicit CascadeParentService(fw::detail::ConstructKey k)
+        : fw::CoService<CascadePrivateComponent>(k), m_state(s_state) {}
+
+protected:
+    ~CascadeParentService() noexcept override = default;
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
+        m_state->Record("S.stop");
+        if (m_state->fail_parent_stop.load(std::memory_order_acquire))
+            return result<void>::err(fw::MakeError(ErrorCode::TimedOut, "parent stop timed out"));
+        return result<void>::ok();
+    }
+    void OnUninstall() override {
+        m_state->Record("S.uninstall");
+        auto priv = GetComponent<CascadePrivateComponent>("priv");
+        m_state->saw_priv_not_found_in_parent_uninstall.store(
+            !priv && priv.error().code == ErrorCode::NotFound, std::memory_order_release);
+    }
+
+private:
+    std::shared_ptr<CascadeProbeState> m_state;
+    friend class fw::detail::Registry;
+};
+
+/**
+ * 级联私有组件关闭顺序：
+ * - CoUninstall(S) 与 CoStop() 均保证 S.OnStop < P.OnStop < P.OnUninstall < S.OnUninstall，
+ *   且在 S.OnUninstall 内 GetComponent<P> 返回 NotFound。
+ * - CoStop() 中 S.OnStop 超时时，App/Handle().Info() 为 StopIncomplete，P 与传递共享依赖 G
+ *   均不被停止或销毁，直到重试成功。
+ */
+CO_TEST_CASE(cascade_private_component_uninstall_order_and_stop_timeout_protects_deps) {
+    {
+        auto state = std::make_shared<CascadeProbeState>();
+        CascadeParentService::s_state = state;
+        auto app = fw::CoApp::Create(MakeAppOptions());
+        auto g = AssemblyValue(bbt_co_await app->CoInstallComponent<CascadeSharedComponent>(
+            "g", CascadeSharedComponent::Options{state}));
+        auto s = AssemblyValue(bbt_co_await app->CoInstallService<CascadeParentService>(fw::ServiceOptions{}));
+        fw::ComponentOptions owned;
+        owned.SetScope(fw::ComponentScope::Service).SetOwner(s);
+        auto p = AssemblyValue(bbt_co_await app->CoInstallComponent<CascadePrivateComponent>(
+            "p", CascadePrivateComponent::Options{state}, owned));
+        BOOST_REQUIRE(app->CoBindRole(s, "priv", p));
+        BOOST_REQUIRE(app->CoBindRole(p, "shared", g));
+        BOOST_REQUIRE(bbt_co_await app->CoStart());
+
+        BOOST_REQUIRE(bbt_co_await app->CoUninstall(s));
+        BOOST_CHECK(!app->FindService("cascade_parent"));
+        BOOST_CHECK(!app->FindComponent<CascadePrivateComponent>("p", owned));
+        auto g2 = app->FindComponent<CascadeSharedComponent>("g");
+        BOOST_REQUIRE(g2);
+        BOOST_CHECK(AssemblyValue(g2.value().Info()).state == fw::ObjectState::Running);
+
+        const int s_stop = state->IndexOf("S.stop");
+        const int p_stop = state->IndexOf("P.stop");
+        const int p_un = state->IndexOf("P.uninstall");
+        const int s_un = state->IndexOf("S.uninstall");
+        BOOST_REQUIRE(s_stop >= 0 && p_stop >= 0 && p_un >= 0 && s_un >= 0);
+        BOOST_CHECK(s_stop < p_stop);
+        BOOST_CHECK(p_stop < p_un);
+        BOOST_CHECK(p_un < s_un);
+        BOOST_CHECK(state->saw_priv_not_found_in_parent_uninstall.load(std::memory_order_acquire));
+
+        BOOST_REQUIRE(bbt_co_await app->CoStop());
+    }
+
+    {
+        auto state = std::make_shared<CascadeProbeState>();
+        state->fail_parent_stop.store(true, std::memory_order_release);
+        CascadeParentService::s_state = state;
+        auto app = fw::CoApp::Create(MakeAppOptions());
+        auto g = AssemblyValue(bbt_co_await app->CoInstallComponent<CascadeSharedComponent>(
+            "g", CascadeSharedComponent::Options{state}));
+        auto s = AssemblyValue(bbt_co_await app->CoInstallService<CascadeParentService>(fw::ServiceOptions{}));
+        fw::ComponentOptions owned;
+        owned.SetScope(fw::ComponentScope::Service).SetOwner(s);
+        auto p = AssemblyValue(bbt_co_await app->CoInstallComponent<CascadePrivateComponent>(
+            "p", CascadePrivateComponent::Options{state}, owned));
+        BOOST_REQUIRE(app->CoBindRole(s, "priv", p));
+        BOOST_REQUIRE(app->CoBindRole(p, "shared", g));
+        BOOST_REQUIRE(bbt_co_await app->CoStart());
+
+        BOOST_REQUIRE(bbt_co_await app->CoStop());
+        BOOST_CHECK(app->State() == fw::AppState::StopIncomplete);
+        BOOST_CHECK(AssemblyValue(app->Handle().Info()).state == fw::ObjectState::StopIncomplete);
+        BOOST_CHECK(AssemblyValue(s.Info()).state == fw::ObjectState::StopIncomplete);
+        BOOST_CHECK(AssemblyValue(p.Info()).state == fw::ObjectState::Running);
+        BOOST_CHECK(AssemblyValue(g.Info()).state == fw::ObjectState::Running);
+        BOOST_CHECK_EQUAL(state->IndexOf("P.stop"), -1);
+        BOOST_CHECK_EQUAL(state->IndexOf("P.uninstall"), -1);
+        BOOST_CHECK_EQUAL(state->IndexOf("S.uninstall"), -1);
+        BOOST_CHECK_EQUAL(state->IndexOf("G.stop"), -1);
+        BOOST_CHECK_EQUAL(state->IndexOf("G.uninstall"), -1);
+
+        state->fail_parent_stop.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(state->mtx);
+            state->events.clear();
+        }
+        BOOST_REQUIRE(bbt_co_await app->CoStop());
+        BOOST_CHECK(app->State() == fw::AppState::Stopped);
+        BOOST_CHECK(AssemblyValue(app->Handle().Info()).state == fw::ObjectState::Stopped);
+
+        const int s_stop = state->IndexOf("S.stop");
+        const int p_stop = state->IndexOf("P.stop");
+        const int p_un = state->IndexOf("P.uninstall");
+        const int s_un = state->IndexOf("S.uninstall");
+        const int g_stop = state->IndexOf("G.stop");
+        const int g_un = state->IndexOf("G.uninstall");
+        BOOST_REQUIRE(s_stop >= 0 && p_stop >= 0 && p_un >= 0 && s_un >= 0 && g_stop >= 0 && g_un >= 0);
+        BOOST_CHECK(s_stop < p_stop);
+        BOOST_CHECK(p_stop < p_un);
+        BOOST_CHECK(p_un < s_un);
+        BOOST_CHECK(s_un < g_stop);
+        BOOST_CHECK(g_stop < g_un);
+        BOOST_CHECK(state->saw_priv_not_found_in_parent_uninstall.load(std::memory_order_acquire));
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

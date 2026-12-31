@@ -1,8 +1,6 @@
 /**
- * framework 受管对象基类实现：身份观察与当前绑定查询。
+ * framework 受管对象基类实现：身份观察、无锁绑定查找与轻量重载通知。
  */
-
-#include <mutex>
 
 #include <bbt/framework/CoApp.hpp>
 #include <bbt/framework/Component.hpp>
@@ -33,23 +31,45 @@ result<void> ObjectBase::_CheckGetComponentContext() {
     return result<void>::ok();
 }
 
-result<detail::ComponentBindingSnapshot>
-ObjectBase::_GetComponentLookup(const std::type_info& type,
-                                std::string_view name) const {
-    if (auto registry = m_handle.m_reg.lock()) {
-        std::lock_guard<std::mutex> lk(registry->Mutex());
-        auto [component, binding] = registry->FindBindingLocked(m_handle.Id(), &type, name);
-        if (component)
-            return result<detail::ComponentBindingSnapshot>::ok(
-                registry->SnapshotBindingLocked(*component, binding->generation));
+result<CoComponent*> ObjectBase::_GetComponentLookup(
+    const std::type_info& type, std::string_view role) const {
+    auto table = std::atomic_load(&m_bound_components);
+    if (table) {
+        for (const auto& slot : table->slots) {
+            if (slot.role == role) {
+                if (!slot.type || *slot.type != type)
+                    return result<CoComponent*>::err(MakeError(
+                        ErrorCode::InvalidArgument,
+                        "GetComponent: component bound to role '" + std::string(role) + "' has the wrong type"));
+                return result<CoComponent*>::ok(slot.component);
+            }
+        }
     }
-    return result<detail::ComponentBindingSnapshot>::err(MakeError(
+    return result<CoComponent*>::err(MakeError(
         ErrorCode::NotFound,
-        "GetComponent: component '" + std::string(name) + "' is not bound"));
+        "GetComponent: component '" + std::string(role) + "' is not bound"));
 }
 
 ObjectInfo CoComponent::Info() const {
     return _ObjectInfo();
+}
+
+bool CoComponent::IsAcceptingReload() const noexcept {
+    if (auto reg = detail::Registry::FromObjectHandle(_ObjectHandle()))
+        return reg->IsAcceptingReload(_ObjectHandle());
+    return false;
+}
+
+bbt_co_async result<void> CoComponent::CoCommitReload(
+    std::function<void()> commit_swap,
+    std::function<void()> after_swap_unlocked,
+    bbt::co::Deadline deadline) {
+    if (!bbt::co::IsInCoroutineContext())
+        return result<void>::err(MakeError(ErrorCode::InvalidContext, "CoCommitReload requires coroutine context"));
+    if (auto reg = detail::Registry::FromObjectHandle(_ObjectHandle()))
+        return bbt_co_await reg->CoCommitReload(
+            _ObjectHandle(), std::move(commit_swap), std::move(after_swap_unlocked), deadline);
+    return result<void>::err(MakeError(ErrorCode::Closed, "CoCommitReload: registry closed"));
 }
 
 bbt_co_async result<std::shared_ptr<bbt::infra::net::ISource>> CoComponent::BorrowNetworkSource() const {
