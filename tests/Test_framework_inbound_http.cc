@@ -1052,14 +1052,21 @@ AppBox StartApp(std::chrono::milliseconds incoming_timeout,
     box.egress = egress_rt;
 
     fw::RpcSendAppFn send =
-        [host, egress = box.egress](std::string_view target,
-                                    const inf::rpc::Request& env,
-                                    const inf::CallOptions& o)
+        [host_weak = std::weak_ptr<fw::InfraHttpHost>(host),
+         egress_weak = std::weak_ptr<fw::InfraHttpHost>(box.egress)](std::string_view target,
+                                                                     const inf::rpc::Request& env,
+                                                                     const inf::CallOptions& o)
         -> fw::result<inf::rpc::Response> {
         if (g_probe) {
             g_probe->egress_calls.fetch_add(1, std::memory_order_acq_rel);
             g_probe->SetEgressDeadline(o.deadline);
         }
+        auto host = host_weak.lock();
+        auto egress = egress_weak.lock();
+        if (!host || !egress)
+            return fw::result<inf::rpc::Response>::err(fw::MakeError(
+                fw::ErrorCode::RuntimeUnavailable,
+                "egress host unavailable"));
         std::string ep(target);
         constexpr std::string_view kScheme = "tcp://";
         if (ep.rfind(kScheme, 0) == 0)

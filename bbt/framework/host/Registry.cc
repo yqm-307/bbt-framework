@@ -160,9 +160,9 @@ std::uint64_t IssueRegistryId() noexcept {
 
 }
 
-bbt_co_async bbt::co::WaitStatus Registry::WaitList::WaitUntilReady(std::mutex& mutex,
-                                                                    const std::shared_ptr<bbt::co::sync::CoWaiter>& waiter,
-                                                                    const std::function<bool()>& ready, const bbt::co::WaitOptions& options) {
+bbt_co_async bbt::co::WaitStatus WaitList::WaitUntilReady(std::mutex& mutex,
+                                                          const std::shared_ptr<bbt::co::sync::CoWaiter>& waiter,
+                                                          const std::function<bool()>& ready, const bbt::co::WaitOptions& options) {
     for (;;) {
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -194,7 +194,7 @@ bbt_co_async bbt::co::WaitStatus Registry::WaitList::WaitUntilReady(std::mutex& 
     }
 }
 
-void Registry::WaitList::NotifyAll(std::unique_lock<std::mutex> lock) {
+void WaitList::NotifyAll(std::unique_lock<std::mutex> lock) {
     decltype(m_waiters) waiters;
     waiters.swap(m_waiters);
     lock.unlock();
@@ -370,7 +370,7 @@ std::vector<ObjectId> Registry::ListIdsByKindLocked(ObjectKind kind) const {
  */
 
 ObserverEvents Registry::_CollectObserverEventsLocked(
-    const RegistryEntry& e, ObjectEventKind kind, ObjectState state, std::optional<ObjectError> err) {
+    const RegistryEntry& e, ObjectEventKind kind, ObjectState state, const std::optional<ObjectError>& err) {
     std::optional<ObjectStateEvent> ev;
     ObserverEvents out;
     for (const auto& [tid, rec] : m_observers) {
@@ -427,14 +427,18 @@ ObserverEvents Registry::RecordReloadedLocked(RegistryEntry& e) {
     if (e.state != ObjectState::Running || e.gate_closed)
         return {};
     ++e.revision;
-    return _CollectObserverEventsLocked(e, ObjectEventKind::Reloaded, ObjectState::Running, std::nullopt);
+    static const std::optional<ObjectError> kNoError{};
+    return _CollectObserverEventsLocked(e, ObjectEventKind::Reloaded, ObjectState::Running, kNoError);
 }
 
 bool Registry::IsAcceptingReload(const ObjectHandle& handle) const noexcept {
     std::lock_guard<std::mutex> lk(m_mtx);
-    const auto* e = FindEntryLocked(handle.Id());
-    return e != nullptr && e->generation == handle.Generation() &&
-           e->state == ObjectState::Running && !e->gate_closed;
+    const auto it = m_index.find(handle.Id());
+    if (it == m_index.end())
+        return false;
+    const auto& e = *it->second;
+    return e.generation == handle.Generation() &&
+           e.state == ObjectState::Running && !e.gate_closed;
 }
 
 bbt_co_async result<void> Registry::CoCommitReload(
@@ -1098,14 +1102,50 @@ bbt_co_async result<void> Registry::_WaitCoDrain(WaitList& waiters, const std::f
 }
 
 bbt_co_async result<void> Registry::WaitHooksSettled(const ObjectId& id, bbt::co::Deadline deadline) {
-    return bbt_co_await _WaitCoDrain(
-        m_hook_waiters,
+    if (!bbt::co::IsInCoroutineContext())
+        return result<void>::err(MakeError(ErrorCode::InvalidContext,
+                                           "lifecycle: hook-settle wait requires a managed coroutine"));
+    std::shared_ptr<WaitList> waiters;
+    {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        auto* e = FindEntryLocked(id);
+        if (!e || e->hooks_in_flight == 0)
+            return result<void>::ok();
+        if (!e->hook_waiters)
+            e->hook_waiters = std::make_shared<WaitList>();
+        waiters = e->hook_waiters;
+    }
+    bbt::co::WaitOptions wait;
+    wait.deadline = deadline;
+    const auto waiter = bbt::co::sync::CoWaiter::Create();
+    const auto status = bbt_co_await waiters->WaitUntilReady(
+        m_mtx, waiter,
         [&] {
             const auto* e = FindEntryLocked(id);
             return !e || e->hooks_in_flight == 0;
         },
-        deadline,
-        "lifecycle: prior hook still in flight at deadline");
+        wait);
+    switch (status) {
+    case bbt::co::WaitStatus::Completed:
+        return result<void>::ok();
+    case bbt::co::WaitStatus::TimedOut:
+        return result<void>::err(MakeError(ErrorCode::TimedOut,
+                                           "lifecycle: prior hook still in flight at deadline"));
+    case bbt::co::WaitStatus::Cancelled:
+        return result<void>::err(MakeError(ErrorCode::Cancelled,
+                                           "lifecycle: hook-settle wait cancelled"));
+    case bbt::co::WaitStatus::InvalidContext:
+        return result<void>::err(MakeError(ErrorCode::InvalidContext,
+                                           "lifecycle: hook-settle wait requires a managed coroutine"));
+    case bbt::co::WaitStatus::AlreadyWaiting:
+        return result<void>::err(MakeError(ErrorCode::Overloaded,
+                                           "lifecycle: another coroutine is already waiting for this object's hooks to settle"));
+    case bbt::co::WaitStatus::RuntimeUnavailable:
+        return result<void>::err(MakeError(ErrorCode::RuntimeUnavailable,
+                                           "lifecycle: coroutine wait runtime unavailable"));
+    }
+    return result<void>::err(MakeError(ErrorCode::InternalError,
+                                       "lifecycle: unknown wait status"));
 }
 
 void Registry::NoteHookSettled(const ObjectId& id, bool stop_completed) noexcept {
@@ -1132,7 +1172,8 @@ void Registry::_NoteExecutionSettled(const ObjectId& id, bool stop_completed,
         --e->hooks_in_flight;
     if (e && e->hooks_in_flight == 0) {
         e->component_start_deadline.reset();
-        m_hook_waiters.NotifyAll(std::move(lk));
+        if (auto waiters = e->hook_waiters)
+            waiters->NotifyAll(std::move(lk));
     }
 }
 
@@ -1307,17 +1348,16 @@ Registry::FinishDestroyLocked(RegistryEntry& e) {
         if (auto* subject = FindEntryLocked(subject_id))
             UnbindLocked(e, *subject, slot);
     }
-    const ObjectId id = e.id;
     std::shared_ptr<void> obj;
-    if (auto idx_it = m_index.find(id); idx_it != m_index.end()) {
+    if (auto idx_it = m_index.find(e.id); idx_it != m_index.end()) {
         auto entry_it = idx_it->second;
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
         for (const auto& binding : entry_it->bindings)
             EndBindingRelation(binding);
 #endif
         obj = std::move(entry_it->object);
-        m_entries.erase(entry_it);
         m_index.erase(idx_it);
+        m_entries.erase(entry_it);
     }
     return {std::move(obj), std::move(events)};
 }

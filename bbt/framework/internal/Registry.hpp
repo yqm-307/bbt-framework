@@ -91,6 +91,25 @@ struct Binding {
 };
 
 /**
+ * @brief 受管等待者队列：配合外部互斥锁避免登记与唤醒竞态。
+ */
+class WaitList {
+public:
+    bbt_co_async bbt::co::WaitStatus WaitUntilReady(std::mutex& mutex,
+                                                    const std::shared_ptr<bbt::co::sync::CoWaiter>& waiter,
+                                                    const std::function<bool()>& ready,
+                                                    const bbt::co::WaitOptions& options);
+
+    /**
+     * 接收修改谓词状态的同一把锁，保证摘除与状态更新之间没有登记插入。
+     */
+    void NotifyAll(std::unique_lock<std::mutex> lock);
+
+private:
+    std::vector<std::shared_ptr<bbt::co::sync::CoWaiter>> m_waiters;
+};
+
+/**
  * @brief 一个受管对象的全部簿记。
  *
  * 对象本体经 `shared_ptr<void>` + 类型化 deleter 强持有。
@@ -159,6 +178,9 @@ struct RegistryEntry {
     /* 收口重试跳过已完成的 hook，包括等待超时后才成功的 OnStop。 */
     bool stop_hook_done = false;
     bool uninstall_hook_done = false;
+
+    /* 按对象懒创建的 hook 排空等待队列，避免跨对象无关唤醒。 */
+    std::shared_ptr<WaitList> hook_waiters;
 
     /**
      * 控制面互斥
@@ -565,24 +587,8 @@ private:
     std::unordered_map<const RegistryEntry*, RuntimeActivity> _CollectRuntimeActivityLocked(const RegistryEntry* only, bool include_bindings) const;
     ObjectRuntimeSnapshot _MakeRuntimeSnapshotLocked(const RegistryEntry& entry, RuntimeActivity activity) const;
     static void _AppendCleanup(const RegistryEntry& entry, const RuntimeActivity& activity, std::vector<CleanupInfo>& out);
-    ObserverEvents _CollectObserverEventsLocked(const RegistryEntry& e, ObjectEventKind kind, ObjectState state, std::optional<ObjectError> err);
+    ObserverEvents _CollectObserverEventsLocked(const RegistryEntry& e, ObjectEventKind kind, ObjectState state, const std::optional<ObjectError>& err);
     RegistryStats _StatsLocked() const noexcept;
-
-    class WaitList {
-    public:
-        bbt_co_async bbt::co::WaitStatus WaitUntilReady(std::mutex& mutex,
-                                                        const std::shared_ptr<bbt::co::sync::CoWaiter>& waiter,
-                                                        const std::function<bool()>& ready,
-                                                        const bbt::co::WaitOptions& options);
-
-        /**
-         * 接收修改谓词状态的同一把锁，保证摘除与状态更新之间没有登记插入。
-         */
-        void NotifyAll(std::unique_lock<std::mutex> lock);
-
-    private:
-        std::vector<std::shared_ptr<bbt::co::sync::CoWaiter>> m_waiters;
-    };
 
     struct ManagedTask;
     void SettleManagedTask(const ObjectId& id, std::uint64_t coroutine_id) noexcept;
@@ -605,7 +611,6 @@ private:
     void _EraseInactiveObserversOf(const ObjectId& observer_id);
     WaitList m_observer_waiters;
     WaitList m_task_waiters;
-    WaitList m_hook_waiters;
     std::size_t m_managed_tasks_in_flight = 0;
     bool m_task_admission_closed = false;
     std::unordered_set<std::uint64_t> m_task_coroutines;

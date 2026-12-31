@@ -864,10 +864,15 @@ AppBox PrepareApp(std::chrono::milliseconds incoming_timeout,
                  * 形态）；路由门（服务名白名单）仍完整生效。出站是真实 V2 Call。
                  */
                 fw::RpcSendAppFn send =
-                    [eps, egress](std::string_view target,
-                                  const inf::rpc::Request& env,
-                                  const inf::CallOptions& o)
+                    [eps, egress_weak = std::weak_ptr<fw::InfraHttpHost>(egress)](std::string_view target,
+                                                                                  const inf::rpc::Request& env,
+                                                                                  const inf::CallOptions& o)
                     -> fw::result<inf::rpc::Response> {
+                    auto egress = egress_weak.lock();
+                    if (!egress)
+                        return fw::result<inf::rpc::Response>::err(fw::MakeError(
+                            fw::ErrorCode::RuntimeUnavailable,
+                            "egress host unavailable"));
                     std::string ep(target);
                     constexpr std::string_view kScheme = "tcp://";
                     if (ep.rfind(kScheme, 0) == 0)
@@ -2281,12 +2286,16 @@ void InstallHopProbeHandler(const std::shared_ptr<fw::InfraHttpHost>& host,
  */
 fw::RpcSendAppFn HopSeamSend(std::shared_ptr<EndpointSlot> eps,
                              std::shared_ptr<fw::InfraHttpHost> egress) {
-    return [eps, egress](std::string_view target,
-                         const inf::rpc::Request& env,
-                         const inf::CallOptions& o)
+    return [eps, egress_weak = std::weak_ptr<fw::InfraHttpHost>(std::move(egress))](std::string_view target,
+                                                                                    const inf::rpc::Request& env,
+                                                                                    const inf::CallOptions& o)
                -> fw::result<inf::rpc::Response> {
         if (g_hop)
             g_hop->SetAdapted(o.deadline);
+        auto egress = egress_weak.lock();
+        if (!egress)
+            return fw::result<inf::rpc::Response>::err(
+                fw::MakeError(fw::ErrorCode::RuntimeUnavailable, "hop egress host unavailable"));
         std::string ep(target);
         constexpr std::string_view kScheme = "tcp://";
         if (ep.rfind(kScheme, 0) == 0)

@@ -455,16 +455,15 @@ private:
     bbt_co_async result<ObjectHandle> _InstallServiceImpl(
         const detail::RegisteredType& type, std::string name, ServiceOptions options);
     class ComponentClosePass;
-    struct ServiceCloseOptions {
-        bool uninstall = false;
-        bool retain = false;
-        bool close_all_scoped = false;
-        bool record_pending_on_busy = false;
-        ComponentClosePass* shared_pass = nullptr;
-        const std::unordered_set<ObjectId>* allowed_components = nullptr;
-    };
+    class ServiceCloseBatch;
+    bbt_co_async result<void> _StopServicePhase(const ObjectId& id, bbt::co::Deadline deadline,
+                                                bool uninstall, bool retain,
+                                                bool record_pending_on_busy);
+    bbt_co_async result<void> _FinishServicePhase(const ObjectId& id, bbt::co::Deadline deadline,
+                                                  const char* operation, ObjectState incomplete_state,
+                                                  std::optional<Error> owned_failure = std::nullopt);
     bbt_co_async result<void> _CloseService(const ObjectId& id, bbt::co::Deadline deadline,
-                                            ServiceCloseOptions opts);
+                                            bool uninstall);
     result<ObjectHandle> _FindServiceImpl(std::string_view name, const std::type_info* type) const;
 
     template <class T, class Base>

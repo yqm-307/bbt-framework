@@ -22,7 +22,7 @@ struct StopSignal {
 
     std::atomic_bool requested{false};
     std::mutex mutex;
-    Registry::WaitList waiters;
+    WaitList waiters;
 };
 
 struct Registry::ManagedTask {

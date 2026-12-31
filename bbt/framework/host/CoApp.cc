@@ -261,9 +261,10 @@ public:
     std::optional<bbt::infra::Error> CloseReason() const noexcept override {
         return m_inner->CloseReason();
     }
-    void InstallRpcHandler(RpcDispatch handler) override {
-        m_inner->InstallRpcHandler(std::move(handler));
-    }
+
+    /**
+     * 测试缝由调用方预先在 seam.host 上安装入站回调，此处不得覆盖。
+     */
     bbt_co_async result<bbt::infra::rpc::Response> RpcCall(
         std::string_view target, const bbt::infra::rpc::Request& request,
         const bbt::infra::CallOptions& options) override {
@@ -272,7 +273,6 @@ public:
                 ErrorCode::RuntimeUnavailable, "CoApp: rpc_send egress not configured"));
         return bbt_co_await m_rpc_send(target, request, options);
     }
-    std::string BoundEndpoint() const override { return m_inner->BoundEndpoint(); }
     result<std::shared_ptr<bbt::infra::net::ISource>> BorrowNetworkSource(bool) override {
         if (!m_network_source)
             return result<std::shared_ptr<bbt::infra::net::ISource>>::err(MakeError(
@@ -1045,7 +1045,7 @@ bbt_co_async result<void> CoApp::CoStart(const LifecycleOptions& life) {
     const auto deadline = m_registry->ResolveDeadline(life);
     StartProgress startup;
 
-    if (m_net->host != nullptr && _NeedsNetwork()) {
+    if (!m_net->host || _NeedsNetwork()) {
         if (auto r = _ValidateNetworkConfig(); !r) {
             _RecordLifecycleFailure(m_self.Id(), 0, "start", "validate", r.error());
             bbt_co_await _RollbackStart(startup.started, deadline);
@@ -1151,7 +1151,7 @@ bbt_co_async result<void> CoApp::CoStopObject(const ObjectHandle& handle, const 
     }
     const auto deadline = m_registry->ResolveShutdownDeadline(life);
     if (kind == ObjectKind::Service)
-        return bbt_co_await _CloseService(handle.Id(), deadline, {false, true});
+        return bbt_co_await _CloseService(handle.Id(), deadline, false);
     if (kind == ObjectKind::Component)
         return bbt_co_await _DestroyComponent(handle.Id(), deadline, false, true);
     return result<void>::err(MakeError(ErrorCode::InvalidArgument, "StopObject: expected a service or component instance"));
@@ -1317,7 +1317,46 @@ public:
                 continue;
             auto r = bbt_co_await app._DestroyComponent(id, deadline, false, retain, cascade_owner_id, record_pending_on_busy);
             if (!r) {
-                KeepDependencies(id);
+                KeepSelfAndDependencies(id);
+                if (!first_error)
+                    first_error = std::move(r.error());
+            }
+        }
+        return first_error;
+    }
+
+    bbt_co_async std::optional<Error> RunScoped(CoApp& app, const std::vector<ObjectId>& order,
+                                                bbt::co::Deadline deadline,
+                                                const std::unordered_set<ObjectId>& settled_owners,
+                                                bool record_pending_on_busy = false) {
+        std::optional<Error> first_error;
+        for (const auto& id : order) {
+            if (m_kept.count(id))
+                continue;
+            ObjectId owner_id;
+            bool has_owner = false;
+            bool owner_settled = true;
+            {
+                std::lock_guard<std::mutex> lk(app.m_registry->Mutex());
+                const auto* e = app.m_registry->FindEntryLocked(id);
+                if (!e)
+                    continue;
+                if (e->scope == ComponentScope::Service && app.m_registry->FindEntryLocked(e->owner_id)) {
+                    owner_id = e->owner_id;
+                    has_owner = true;
+                    owner_settled = settled_owners.count(owner_id) != 0;
+                }
+            }
+            if (!owner_settled) {
+                KeepSelfAndDependencies(id);
+                if (!first_error)
+                    first_error = MakeError(ErrorCode::Overloaded, "component cleanup: service owner not settled");
+                continue;
+            }
+            auto r = bbt_co_await app._DestroyComponent(
+                id, deadline, false, false, has_owner ? &owner_id : nullptr, record_pending_on_busy);
+            if (!r) {
+                KeepSelfAndDependencies(id);
                 if (!first_error)
                     first_error = std::move(r.error());
             }
@@ -1348,6 +1387,55 @@ void ReleaseInterruptedClose(detail::Registry& registry, const ObjectId& id, Obj
 }
 
 }
+
+class CoApp::ServiceCloseBatch {
+public:
+    ServiceCloseBatch(detail::Registry& registry, ObjectState incomplete_state) noexcept
+        : m_registry(registry), m_incomplete(incomplete_state) {}
+
+    ServiceCloseBatch(const ServiceCloseBatch&) = delete;
+    ServiceCloseBatch& operator=(const ServiceCloseBatch&) = delete;
+
+    ~ServiceCloseBatch() noexcept {
+        for (std::size_t i = m_next; i < m_pending.size(); ++i)
+            ReleaseInterruptedClose(m_registry, m_pending[i], m_incomplete);
+    }
+
+    void Reserve(std::size_t count) {
+        m_pending.reserve(count);
+        m_ids.reserve(count);
+    }
+
+    void Add(ObjectId id) {
+        m_ids.insert(id);
+        m_pending.push_back(std::move(id));
+    }
+
+    const std::unordered_set<ObjectId>& Ids() const noexcept { return m_ids; }
+
+    void MarkNextDone() noexcept {
+        if (m_next < m_pending.size())
+            ++m_next;
+    }
+
+    bbt_co_async bool FinishAll(CoApp& app, bbt::co::Deadline deadline, const char* operation) {
+        bool all_ok = true;
+        while (m_next < m_pending.size()) {
+            const auto& id = m_pending[m_next];
+            if (!(bbt_co_await app._FinishServicePhase(id, deadline, operation, m_incomplete)))
+                all_ok = false;
+            ++m_next;
+        }
+        return all_ok;
+    }
+
+private:
+    detail::Registry& m_registry;
+    ObjectState m_incomplete;
+    std::vector<ObjectId> m_pending;
+    std::unordered_set<ObjectId> m_ids;
+    std::size_t m_next = 0;
+};
 
 /**
  * 与绑定发布共锁，在 Close 或业务 hook 运行前封住新绑定；异常路径不将未证实完成的回退标为 Stopped。
@@ -1394,27 +1482,18 @@ bbt_co_async void CoApp::_RollbackStart(const std::vector<ObjectId>& started,
         }
 
         bool incomplete = false;
-        ComponentClosePass pass(deps);
+        ServiceCloseBatch batch(*m_registry, ObjectState::StopIncomplete);
+        batch.Reserve(services.size());
         for (const auto& id : services) {
-            if (!(bbt_co_await _CloseService(id, deadline, {false, false, true, false, &pass, &started_ids})))
+            if (bbt_co_await _StopServicePhase(id, deadline, false, false, false))
+                batch.Add(id);
+            else
                 incomplete = true;
         }
-        std::vector<ObjectId> orphan_scoped;
-        {
-            std::lock_guard<std::mutex> lk(m_registry->Mutex());
-            for (const auto& comp_id : scoped) {
-                const auto* e = m_registry->FindEntryLocked(comp_id);
-                if (!e)
-                    continue;
-                if (m_registry->FindEntryLocked(e->owner_id)) {
-                    pass.KeepSelfAndDependencies(comp_id);
-                    incomplete = true;
-                } else {
-                    orphan_scoped.push_back(comp_id);
-                }
-            }
-        }
-        if (bbt_co_await pass.Run(*this, orphan_scoped, deadline, false))
+        ComponentClosePass pass(deps);
+        if (bbt_co_await pass.RunScoped(*this, scoped, deadline, batch.Ids(), false))
+            incomplete = true;
+        if (!(bbt_co_await batch.FinishAll(*this, deadline, "stop")))
             incomplete = true;
         if (bbt_co_await pass.Run(*this, app_scope, deadline, false))
             incomplete = true;
@@ -1442,23 +1521,15 @@ bbt_co_async void CoApp::_StopAll(bbt::co::Deadline deadline) {
         }
     }
 
-    ComponentClosePass pass(deps);
-    for (const auto& id : svcs)
-        (void)bbt_co_await _CloseService(id, deadline, {false, false, true, true, &pass, nullptr});
-    std::vector<ObjectId> orphan_scoped;
-    {
-        std::lock_guard<std::mutex> lk(m_registry->Mutex());
-        for (const auto& comp_id : scoped) {
-            const auto* e = m_registry->FindEntryLocked(comp_id);
-            if (!e)
-                continue;
-            if (m_registry->FindEntryLocked(e->owner_id))
-                pass.KeepSelfAndDependencies(comp_id);
-            else
-                orphan_scoped.push_back(comp_id);
-        }
+    ServiceCloseBatch batch(*m_registry, ObjectState::StopIncomplete);
+    batch.Reserve(svcs.size());
+    for (const auto& id : svcs) {
+        if (bbt_co_await _StopServicePhase(id, deadline, false, false, true))
+            batch.Add(id);
     }
-    (void)bbt_co_await pass.Run(*this, orphan_scoped, deadline, false, nullptr, true);
+    ComponentClosePass pass(deps);
+    (void)bbt_co_await pass.RunScoped(*this, scoped, deadline, batch.Ids(), true);
+    (void)bbt_co_await batch.FinishAll(*this, deadline, "stop");
     (void)bbt_co_await pass.Run(*this, app_scope, deadline, false, nullptr, true);
 }
 
@@ -2144,48 +2215,30 @@ bbt_co_async result<void> CoApp::CoUninstall(const ObjectHandle& handle, const L
     }
     const auto deadline = m_registry->ResolveDeadline(life);
     if (kind == ObjectKind::Service)
-        return bbt_co_await _CloseService(handle.Id(), deadline, {true, false});
+        return bbt_co_await _CloseService(handle.Id(), deadline, true);
     if (kind == ObjectKind::Component)
         return bbt_co_await _DestroyComponent(handle.Id(), deadline, true);
     return result<void>::err(MakeError(ErrorCode::InvalidArgument, "Uninstall: expected a service or component instance"));
 }
 
-bbt_co_async result<void> CoApp::_CloseService(const ObjectId& id, bbt::co::Deadline deadline,
-                                               ServiceCloseOptions opts) {
-    const char* operation = opts.uninstall ? "uninstall" : "stop";
-    const auto incomplete = opts.uninstall ? ObjectState::UninstallIncomplete : ObjectState::StopIncomplete;
+bbt_co_async result<void> CoApp::_StopServicePhase(const ObjectId& id, bbt::co::Deadline deadline,
+                                                   bool uninstall, bool retain,
+                                                   bool record_pending_on_busy) {
+    const char* operation = uninstall ? "uninstall" : "stop";
+    const auto incomplete = uninstall ? ObjectState::UninstallIncomplete : ObjectState::StopIncomplete;
     bool acquired = false;
     auto release = boost::scope::make_scope_fail([&] {
         if (acquired)
             ReleaseInterruptedClose(*m_registry, id, incomplete);
     });
-    const auto keep_owned_if_shared_pass = [&] {
-        if (!opts.shared_pass)
-            return;
-        std::lock_guard<std::mutex> lk(m_registry->Mutex());
-        for (const auto& comp_id : m_registry->ListIdsByKindLocked(ObjectKind::Component)) {
-            const auto* e = m_registry->FindEntryLocked(comp_id);
-            if (!e || e->scope != ComponentScope::Service || e->owner_id != id)
-                continue;
-            if (opts.allowed_components && !opts.allowed_components->count(comp_id))
-                continue;
-            opts.shared_pass->KeepSelfAndDependencies(comp_id);
-        }
-    };
-
-    /**
-     * 封门、摘分发表、排空在途任务/执行/观察者、解绑网络并执行 OnStop。
-     */
     {
         std::unique_lock<std::mutex> lk(m_registry->Mutex());
-        auto r = m_registry->BeginDestroyLocked(id, opts.retain);
+        auto r = m_registry->BeginDestroyLocked(id, retain);
         if (!r) {
-            if (!opts.uninstall && opts.record_pending_on_busy) {
+            if (!uninstall && record_pending_on_busy) {
                 if (auto* e = m_registry->FindEntryLocked(id); e && e->op_in_progress && e->destroy_phase.empty())
                     e->destroy_phase = operation;
             }
-            lk.unlock();
-            keep_owned_if_shared_pass();
             return result<void>::err(std::move(r.error()));
         }
         acquired = true;
@@ -2193,7 +2246,7 @@ bbt_co_async result<void> CoApp::_CloseService(const ObjectId& id, bbt::co::Dead
         const auto service_address = e->service_address;
         e->destroy_phase = operation;
         m_registry->RevokeObserversOfLocked(id);
-        auto ev = m_registry->SetStateLocked(*e, opts.uninstall ? ObjectState::Uninstalling : ObjectState::Stopping);
+        auto ev = m_registry->SetStateLocked(*e, uninstall ? ObjectState::Uninstalling : ObjectState::Stopping);
         m_net->runtime->RemoveDispatch(service_address);
         lk.unlock();
         bbt_co_await m_registry->CoDispatchEvents(std::move(ev), deadline);
@@ -2201,7 +2254,6 @@ bbt_co_async result<void> CoApp::_CloseService(const ObjectId& id, bbt::co::Dead
 
     if (auto r = bbt_co_await _DrainObject(id, deadline, operation, incomplete); !r) {
         acquired = false;
-        keep_owned_if_shared_pass();
         return r;
     }
     {
@@ -2211,50 +2263,14 @@ bbt_co_async result<void> CoApp::_CloseService(const ObjectId& id, bbt::co::Dead
     }
     if (auto r = bbt_co_await _EnsureHookSettled(id, &ObjectBase::OnStop, operation, deadline, incomplete); !r) {
         acquired = false;
-        keep_owned_if_shared_pass();
         return r;
     }
+    return result<void>::ok();
+}
 
-    /* 按逆依赖序收口本服务拥有的 scoped 组件。 */
-    std::optional<detail::Registry::ComponentDependencies> local_deps;
-    std::optional<ComponentClosePass> local_pass;
-    ComponentClosePass* pass = opts.shared_pass;
-    std::vector<ObjectId> owned;
-    {
-        std::lock_guard<std::mutex> lk(m_registry->Mutex());
-        if (!pass) {
-            local_deps.emplace(m_registry->ComponentDependenciesLocked());
-            local_pass.emplace(*local_deps);
-            pass = &*local_pass;
-        }
-        const auto order = m_registry->ComponentStartOrderLocked(pass->Dependencies());
-        for (auto it = order.rbegin(); it != order.rend(); ++it) {
-            const auto* e = m_registry->FindEntryLocked(*it);
-            if (!e || e->scope != ComponentScope::Service || e->owner_id != id)
-                continue;
-            if (!opts.close_all_scoped && !e->cascade_lifecycle)
-                continue;
-            if (opts.allowed_components && !opts.allowed_components->count(*it))
-                continue;
-            owned.push_back(*it);
-        }
-    }
-    auto scoped_failure = bbt_co_await pass->Run(*this, owned, deadline, opts.retain, &id, opts.record_pending_on_busy);
-
-    /**
-     * retain 分支停留在 Stopped；销毁分支核查级联组件、OnUninstall 并完成注销。
-     */
-    if (opts.retain) {
-        if (scoped_failure) {
-            bbt_co_await _AbortDestroy(id, operation, "owned_components", *scoped_failure, incomplete);
-            release.set_active(false);
-            return result<void>::err(std::move(*scoped_failure));
-        }
-        bbt_co_await _FinishStop(id, deadline);
-        release.set_active(false);
-        return result<void>::ok();
-    }
-
+bbt_co_async result<void> CoApp::_FinishServicePhase(const ObjectId& id, bbt::co::Deadline deadline,
+                                                     const char* operation, ObjectState incomplete_state,
+                                                     std::optional<Error> owned_failure) {
     bool cascade_remains = false;
     bool uninstall_hook_done = false;
     {
@@ -2269,12 +2285,11 @@ bbt_co_async result<void> CoApp::_CloseService(const ObjectId& id, bbt::co::Dead
         if (const auto* e = m_registry->FindEntryLocked(id))
             uninstall_hook_done = e->uninstall_hook_done;
     }
-    if ((!opts.close_all_scoped && scoped_failure) || cascade_remains) {
-        auto err = scoped_failure
-                       ? std::move(*scoped_failure)
+    if (owned_failure || cascade_remains) {
+        auto err = owned_failure
+                       ? std::move(*owned_failure)
                        : MakeError(ErrorCode::Overloaded, "service cleanup: owned components remain");
-        bbt_co_await _AbortDestroy(id, operation, "owned_components", err, incomplete);
-        release.set_active(false);
+        bbt_co_await _AbortDestroy(id, operation, "owned_components", err, incomplete_state);
         return result<void>::err(std::move(err));
     }
     if (!uninstall_hook_done) {
@@ -2287,13 +2302,45 @@ bbt_co_async result<void> CoApp::_CloseService(const ObjectId& id, bbt::co::Dead
         std::lock_guard lk(m_registry->Mutex());
         m_registry->RemoveSubjectBindingsLocked(id);
     }
-    auto finish = bbt_co_await _FinishObject(id, deadline, operation, incomplete);
-    release.set_active(false);
-    if (!finish)
-        return finish;
-    if (scoped_failure)
-        return result<void>::err(std::move(*scoped_failure));
-    return result<void>::ok();
+    return bbt_co_await _FinishObject(id, deadline, operation, incomplete_state);
+}
+
+bbt_co_async result<void> CoApp::_CloseService(const ObjectId& id, bbt::co::Deadline deadline, bool uninstall) {
+    const auto incomplete = uninstall ? ObjectState::UninstallIncomplete : ObjectState::StopIncomplete;
+    const char* operation = uninstall ? "uninstall" : "stop";
+    ServiceCloseBatch batch(*m_registry, incomplete);
+    batch.Reserve(1);
+    if (auto r = bbt_co_await _StopServicePhase(id, deadline, uninstall, !uninstall, false); !r)
+        return r;
+    batch.Add(id);
+
+    detail::Registry::ComponentDependencies deps;
+    std::vector<ObjectId> owned;
+    {
+        std::lock_guard<std::mutex> lk(m_registry->Mutex());
+        deps = m_registry->ComponentDependenciesLocked();
+        const auto order = m_registry->ComponentStartOrderLocked(deps);
+        for (auto it = order.rbegin(); it != order.rend(); ++it) {
+            const auto* e = m_registry->FindEntryLocked(*it);
+            if (e && e->scope == ComponentScope::Service && e->cascade_lifecycle && e->owner_id == id)
+                owned.push_back(*it);
+        }
+    }
+    ComponentClosePass pass(deps);
+    auto scoped_failure = bbt_co_await pass.Run(*this, owned, deadline, !uninstall, &id);
+    if (!uninstall) {
+        if (scoped_failure) {
+            bbt_co_await _AbortDestroy(id, operation, "owned_components", *scoped_failure, incomplete);
+            batch.MarkNextDone();
+            return result<void>::err(std::move(*scoped_failure));
+        }
+        bbt_co_await _FinishStop(id, deadline);
+        batch.MarkNextDone();
+        return result<void>::ok();
+    }
+    auto finish = bbt_co_await _FinishServicePhase(id, deadline, operation, incomplete, std::move(scoped_failure));
+    batch.MarkNextDone();
+    return finish;
 }
 
 result<std::shared_ptr<CoComponent>> CoApp::_GetComponentByNameImpl(

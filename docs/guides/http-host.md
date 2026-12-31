@@ -23,7 +23,7 @@
 
 1. **发布前退出**：若 `bbtco_main` 在发布 `Engine` 前因配置错误或业务判断直接退出，`HostHook` 收到 `OnMainTaskDone` 后不运行网络，立即返回 `0`，保留主任务原始退出码。
 2. **启动与运行**：`InfraHttpHost::Create()` 在受管协程内校验 `NetworkLimits` / `ClientOptions` / `ServerOptions`，在 `Idle` 期装配唯一共享 `Engine`、`TcpClient`、`TcpServer`（入站监听预先 `EnableAcceptHandoff`）。`InfraHttpHost::Start(deadline)` 将 `{engine, config}` 发布给 `HostGate`，原生主线程上的 `HostHook` 随即执行一次 `Engine::Run(config)`；主协程以有限期限 `bbt_co_await engine->CoWaitRunning({deadline})` 等待就绪并传播监听端口冲突等真实错误。
-3. **协议 owner 启动**：`Engine` 进入 `Running` 后，在受管协程中提交 RPC owner（创建 `CoRpcClient` 并向 `RpcEgressSlot` 发布非拥有 `RpcInvoker`；若开启入站，创建并启动 `CoRpcServer` 与接纳派发协程）。协议就绪后发布 `BoundEndpoint()`。
+3. **协议 owner 启动**：`Engine` 进入 `Running` 后，在受管协程中提交 RPC owner（创建 `CoRpcClient` 并向 `RpcEgressSlot` 发布非拥有 `RpcInvoker`；若开启入站，创建并启动 `CoRpcServer` 与接纳派发协程）。仅配置监听地址时在协议就绪后发布 `BoundEndpoint()`；纯出站宿主无实际监听端点。
 4. **提前退出通知**：若 `Engine::Run` 在主任务结束前因异常退出，`HostGate` 立即触发失败回调，唤醒 `CoApp::CoWaitShutdownRequest()` 并透出真实 `Engine` 错误，不挂死等待。
 
 入站仍直接走 `AdmissionHandler`：`AdmissionItem` 有界转移到框架队列，由受管 worker 协程执行 `InboundDispatcher::Dispatch(const rpc::Request&)`，经 `ReplyCompletion::Complete/Fail` 写终态并归还 `AdmissionLease`。`Request::Context()`（deadline local-min / peer_identity / peer_principal）是唯一入站字段来源；编入 `BBT_FRAMEWORK_ENABLE_DIAGNOSTICS` 后记录 `RelationKind::InboundHandoff` 并透传 `local_attempt_id`。
@@ -33,9 +33,9 @@ HTTP 侧不承载 RPC 协议。需要发 HTTP 请求的消费者在受管协程�
 ## 执行与关闭
 
 1. 外部线程调用 `CoApp::RequestShutdown()` 仅置位并唤醒受管等待者；受管主协程收到通知（或提前退出错误）后执行 `CoApp::CoStop()`。`StopAccepting()` 关闭业务门并唤醒协议 owner，迟到入站由 admission 同步拒绝，已过门请求继续记账。
-2. `WaitHandlersDone(deadline)` 在受管协程内通过 `CoWaiter` 等待排空：HTTP 分支通知 HTTP owner 按绝对期限切片执行 `Server::Shutdown()`；RPC 分支等宿主在途计数归零后，通知 RPC owner 在协程内执行 `CoRpcServer::Close()` 逻辑封口并等待封口确认。
+2. `WaitHandlersDone(deadline)` 在受管协程内通过 `CoWaiter` 等待排空：等宿主在途计数归零后，通知 RPC owner 在协程内执行 `CoRpcServer::Close()` 逻辑封口并等待封口确认。
 3. `INetworkHost::Close(bbt::infra::Error reason)` 统一要求显式原因，不提供丢弃原因的默认重载。调用仅锁存首因、关闭 `RpcEgressSlot` 并唤醒 RPC owner，不在协程内直接关闭共享 `Engine` 或阻塞等待。
-4. `CoWaitOwnersReleased(deadline)` 在受管协程内以 `CoWaiter` 等待 HTTP/RPC owner 释放协议对象且 `inflight == 0`，随后释放逻辑宿主对 `Engine`/`TcpServer`/`TcpClient` 的引用。超时则返回错误使 `CoApp` 进入 `StopIncomplete`，保留现场供新期限重试，绝不报告已停止。
+4. `CoWaitOwnersReleased(deadline)` 在受管协程内以 `CoWaiter` 等待 RPC owner 释放协议对象且 `inflight == 0`，随后释放逻辑宿主对 `Engine`/`TcpServer`/`TcpClient` 的引用。超时则返回错误使 `CoApp` 进入 `StopIncomplete`，保留现场供新期限重试，绝不报告已停止。
 5. 主任务结束后，`HostHook` 的 `OnMainTaskDone` 回调幂等调用 `engine->Close()`，主线程上的 `Engine::Run()` 完成物理回收并返回。若 `Run()` 返回后 `Engine::Phase()` 仍非 `Stopped`（例如物理回收未竟），`HostGate` 保留该代 `Engine` 责任（`HasPendingEngine() == true`）且 `HostHook` 返回非零；原生调用方可经 `FinalizePendingEngine()` 续收口直到确认 `Stopped`。
 
 - 业务对象与方法表保存在 `AppRuntimeState` 中，入站接纳与出站回调复制其 `shared_ptr`，不借用 `CoApp` 裸指针；关闭序列通过 `Release()` 收回引用，在途请求靠本地强引用完成收尾。

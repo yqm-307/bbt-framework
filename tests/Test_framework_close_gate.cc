@@ -81,7 +81,6 @@
 #include <bbt/framework/CoApp.hpp>
 #include <bbt/framework/Framework.hpp>
 #include <bbt/framework/internal/CoAppSeam.hpp>
-#include <bbt/framework/internal/InfraHttpHost.hpp>
 
 namespace fw = bbt::framework;
 namespace inf = bbt::infra;
