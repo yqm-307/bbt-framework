@@ -2,7 +2,7 @@
  * bbt-framework Service→Service 正式出站 caller 进程。
  *
  * 与 getvalue_server 同装配口径：框架宿主入口与公开 CoApp::Create（local_identity
- * 显式、V2 入站经 InstallRpcAdmission）+ 公开 CoService，不使用测试缝。宿主
+ * 显式、V2 入站经 INetworkHost::InstallRpcHandler）+ 公开 CoService，不使用测试缝。宿主
  * GetValueCallerService；其 handler 内经 CoServiceBase::call<Req,Resp> 向另一个
  * framework CoApp（callee 进程）发起真实 V2 Call 出站。监听 loopback 动态端口，
  * 写端口/元数据文件，阻塞等待 stdin EOF 后按序优雅关闭。

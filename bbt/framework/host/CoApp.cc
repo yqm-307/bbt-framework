@@ -29,7 +29,6 @@
 #include <bbt/framework/internal/CoAppSeam.hpp>
 #include <bbt/framework/internal/InboundDispatcher.hpp>
 #include <bbt/framework/internal/InfraHttpHost.hpp>
-#include <bbt/framework/internal/RpcBridge.hpp>
 #include <bbt/infra/net/TcpClient.hpp>
 
 namespace bbt::framework {
@@ -237,6 +236,85 @@ struct CoApp::ShutdownSignal {
     std::shared_ptr<bbt::co::sync::CoWaiter> waiter;
 };
 
+namespace {
+
+class SeamNetworkHost final : public INetworkHost {
+public:
+    SeamNetworkHost(std::shared_ptr<INetworkHost> inner, RpcSendAppFn rpc_send,
+                    std::shared_ptr<bbt::infra::net::ISource> network_source)
+        : m_inner(std::move(inner)),
+          m_rpc_send(std::move(rpc_send)),
+          m_network_source(std::move(network_source)) {}
+
+    result<void> Create() override { return m_inner->Create(); }
+    bbt_co_async result<void> Start(bbt::co::Deadline deadline) override {
+        return bbt_co_await m_inner->Start(deadline);
+    }
+    void StopAccepting() noexcept override { m_inner->StopAccepting(); }
+    bbt_co_async result<void> WaitHandlersDone(bbt::co::Deadline deadline) override {
+        return bbt_co_await m_inner->WaitHandlersDone(deadline);
+    }
+    void Close(bbt::infra::Error reason) noexcept override { m_inner->Close(std::move(reason)); }
+    bbt_co_async result<void> CoWaitOwnersReleased(bbt::co::Deadline deadline) override {
+        return bbt_co_await m_inner->CoWaitOwnersReleased(deadline);
+    }
+    std::optional<bbt::infra::Error> CloseReason() const noexcept override {
+        return m_inner->CloseReason();
+    }
+    void InstallRpcHandler(RpcDispatch handler) override {
+        m_inner->InstallRpcHandler(std::move(handler));
+    }
+    bbt_co_async result<bbt::infra::rpc::Response> RpcCall(
+        std::string_view target, const bbt::infra::rpc::Request& request,
+        const bbt::infra::CallOptions& options) override {
+        if (!m_rpc_send)
+            return result<bbt::infra::rpc::Response>::err(MakeError(
+                ErrorCode::RuntimeUnavailable, "CoApp: rpc_send egress not configured"));
+        return bbt_co_await m_rpc_send(target, request, options);
+    }
+    std::string BoundEndpoint() const override { return m_inner->BoundEndpoint(); }
+    result<std::shared_ptr<bbt::infra::net::ISource>> BorrowNetworkSource(bool) override {
+        if (!m_network_source)
+            return result<std::shared_ptr<bbt::infra::net::ISource>>::err(MakeError(
+                ErrorCode::RuntimeUnavailable, "no shared network source installed"));
+        if (auto closed = m_inner->CloseReason())
+            return result<std::shared_ptr<bbt::infra::net::ISource>>::err(std::move(*closed));
+        return result<std::shared_ptr<bbt::infra::net::ISource>>::ok(m_network_source);
+    }
+
+private:
+    std::shared_ptr<INetworkHost> m_inner;
+    RpcSendAppFn m_rpc_send;
+    std::shared_ptr<bbt::infra::net::ISource> m_network_source;
+};
+
+struct RpcAdmission final : public bbt::co::CoRuntimeOnly {
+    explicit RpcAdmission(std::shared_ptr<AppRuntimeState> runtime_state)
+        : state(std::move(runtime_state)) {}
+
+    std::shared_ptr<AppRuntimeState> state;
+
+    bbt_co_async result<bbt::infra::rpc::Response> operator()(
+        const bbt::infra::rpc::Request& request, const std::function<void()>& on_dispatched,
+        std::uint64_t local_attempt_id) const {
+        return bbt_co_await state->Dispatch(request, on_dispatched, local_attempt_id);
+    }
+};
+
+std::shared_ptr<AppRuntimeState> MakeRuntimeState(
+    const AppOptions& options, const std::shared_ptr<INetworkHost>& host) {
+    auto runtime = std::make_shared<AppRuntimeState>();
+    runtime->host = host;
+    runtime->rpc_policy = options.RpcPolicyPtr();
+    runtime->dynamic_routes = options.DynamicRoutes();
+    runtime->local_identity = options.LocalIdentity();
+    for (const auto& r : options.StaticRoutes())
+        runtime->routes.emplace(r.service_name, r.address);
+    return runtime;
+}
+
+}
+
 CoApp::CoApp(AppOptions options, std::string name, std::shared_ptr<detail::HostGate> gate)
     : m_options(std::move(options)),
       m_object_info(bbt::co::CreateObjectInfo("framework.CoApp", std::move(name))),
@@ -248,28 +326,16 @@ CoApp::CoApp(AppOptions options, std::string name, std::shared_ptr<detail::HostG
         throw std::runtime_error(registered.error().message);
 
     /**
-     * 默认装配：真实网络宿主 + 入站线桥 + 默认出站。构造期只装配不联网
-     * （Create/Start 在 CoStart 内）；InstallRpcHandler 只存
-     * 业务入口，此处安装是安全的；handler 闭包按值复制运行时状态的
+     * 默认装配：真实网络宿主 + 入站接纳。handler 闭包按值复制运行时状态的
      * shared_ptr，不借用宿主/CoApp 成员、不捕获 this（见
      * internal/AppRuntimeState.hpp 的寿命契约）。
      */
-    m_net->default_host = std::make_shared<InfraHttpHost>(
+    m_net->host = std::make_shared<InfraHttpHost>(
         m_options.NetworkLimits(), m_options.ListenAddr(),
         m_options.LocalIdentity(), [signal = m_shutdown](std::error_code error) noexcept { signal->Request(error); },
         nullptr, std::move(gate));
-    m_net->host = m_net->default_host;
-    m_net->runtime = std::make_shared<AppRuntimeState>();
-    InstallRpcAdmission(*m_net->default_host, m_net->runtime);
-    m_net->runtime->default_egress = std::make_shared<RpcEgress>(m_net->default_host);
-    m_net->runtime->rpc_policy = m_options.RpcPolicyPtr();
-    m_net->runtime->dynamic_routes = m_options.DynamicRoutes();
-    m_net->runtime->local_identity = m_options.LocalIdentity();
-    for (const auto& r : m_options.StaticRoutes())
-        /**
-         * 重复名保先见，CoStart 校验拒绝
-         */
-        m_net->runtime->routes.emplace(r.service_name, r.address);
+    m_net->runtime = MakeRuntimeState(m_options, m_net->host);
+    m_net->host->InstallRpcHandler(RpcAdmission{m_net->runtime});
 }
 
 CoApp::CoApp(AppOptions options, CoAppSeam seam)
@@ -283,18 +349,12 @@ CoApp::CoApp(AppOptions options, CoAppSeam seam)
         throw std::runtime_error(registered.error().message);
 
     /**
-     * 测试缝装配：显式注入宿主与出站发送；路由/策略仍来自 AppOptions。
+     * 测试缝装配：将外部宿主、出站回调与拨号源统一包装为 INetworkHost。
      */
-    m_net->host = std::move(seam.host);
-    m_net->seam_network_source = std::move(seam.network_source);
-    m_net->seam_host = true;
-    m_net->runtime = std::make_shared<AppRuntimeState>();
-    m_net->runtime->seam_send = std::move(seam.rpc_send);
-    m_net->runtime->rpc_policy = m_options.RpcPolicyPtr();
-    m_net->runtime->dynamic_routes = m_options.DynamicRoutes();
-    m_net->runtime->local_identity = m_options.LocalIdentity();
-    for (const auto& r : m_options.StaticRoutes())
-        m_net->runtime->routes.emplace(r.service_name, r.address);
+    if (seam.host)
+        m_net->host = std::make_shared<SeamNetworkHost>(
+            std::move(seam.host), std::move(seam.rpc_send), std::move(seam.network_source));
+    m_net->runtime = MakeRuntimeState(m_options, m_net->host);
 }
 
 bbt_co_domain_only std::shared_ptr<CoApp> MakeCoAppForTest(AppOptions options, CoAppSeam seam) {
@@ -775,35 +835,23 @@ CoApp::_BorrowNetworkSource(bbt::co::Deadline deadline) {
         return Source::err(MakeError(ErrorCode::Closed, "network owner is not starting or running"));
     if (std::chrono::steady_clock::now() >= deadline)
         return Source::err(MakeError(ErrorCode::TimedOut, "network source startup deadline expired"));
-    if (!m_net->default_host) {
-        if (!m_net->host || !m_net->seam_network_source)
-            return Source::err(MakeError(ErrorCode::RuntimeUnavailable, "no shared network source installed"));
-        if (auto closed = m_net->host->CloseReason())
-            return Source::err(std::move(*closed));
-        return Source::ok(m_net->seam_network_source);
-    }
-
+    if (!m_net->host)
+        return Source::err(MakeError(ErrorCode::RuntimeUnavailable, "no shared network source installed"));
     if (state == AppState::Starting) {
-        if (auto created = m_net->default_host->Create(); !created)
-            return Source::err(std::move(created.error()));
-        m_net->network_needed.store(true);
-        if (auto dialer = m_net->default_host->Dialer())
-            return Source::ok(std::move(dialer));
-        return Source::err(MakeError(ErrorCode::Closed, "shared dialer is closed"));
+        auto source = m_net->host->BorrowNetworkSource(true);
+        if (source && m_net->host->UsesDefaultProtocolGate())
+            m_net->network_needed.store(true);
+        return source;
     }
-
-    if (auto closed = m_net->default_host->CloseReason())
+    if (auto closed = m_net->host->CloseReason())
         return Source::err(std::move(*closed));
-    if (!m_net->network_published) {
+    if (m_net->host->UsesDefaultProtocolGate() && !m_net->network_published) {
         if (auto valid = _ValidateNetworkConfig(); !valid)
             return Source::err(std::move(valid.error()));
         if (auto started = bbt_co_await _StartNetworkPhase(deadline); !started)
             return Source::err(std::move(started.error()));
     }
-    auto engine = m_net->default_host->SharedEngine();
-    if (!engine || engine->Phase() != bbt::infra::net::EnginePhase::Running)
-        return Source::err(MakeError(ErrorCode::RuntimeUnavailable, "shared engine is not running"));
-    return Source::ok(m_net->default_host->Dialer());
+    return m_net->host->BorrowNetworkSource(false);
 }
 
 bbt_co_async result<void> CoApp::CoStartObject(const ObjectHandle& handle, const LifecycleOptions& life) {

@@ -12,7 +12,6 @@
 namespace bbt::framework {
 
 class INetworkHost;
-class InfraHttpHost;
 struct AppRuntimeState;
 
 /**
@@ -24,13 +23,6 @@ struct CoApp::NetworkState : public bbt::co::CoRuntimeOnly {
     std::vector<std::shared_ptr<const detail::RegisteredType>> types;
     std::mutex publication_mutex;
     std::shared_ptr<INetworkHost> host;
-
-    /* 仅默认装配路径持有具体宿主。 */
-    std::shared_ptr<InfraHttpHost> default_host;
-    std::shared_ptr<bbt::infra::net::ISource> seam_network_source;
-
-    /* 测试缝不要求显式配置监听。 */
-    bool seam_host{false};
     std::shared_ptr<AppRuntimeState> runtime;
 
     /* 各次发布共享累计值；旧分发仍可在摘表后记账。 */

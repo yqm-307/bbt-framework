@@ -23,6 +23,7 @@
 
 #include <bbt/framework/CoApp.hpp>
 #include <bbt/framework/DynamicRouteTable.hpp>
+#include "TestNetworkHostStub.hpp"
 #include <bbt/framework/internal/AppRuntimeState.hpp>
 
 namespace fw = bbt::framework;
@@ -346,15 +347,22 @@ CO_TEST_CASE(runtime_send_uses_live_dynamic_view_before_policy) {
     auto policy = std::make_shared<Policy>();
     state.rpc_policy = policy;
     std::vector<std::string> sent;
-    state.seam_send = [&](std::string_view target,
-                          const bbt::infra::rpc::Request& env,
-                          const bbt::infra::CallOptions&)
-        -> fw::result<bbt::infra::rpc::Response> {
-        BOOST_CHECK_EQUAL(policy->endpoint, std::string(target));
-        sent.push_back(std::string(target));
-        return fw::result<bbt::infra::rpc::Response>::ok(
-            bbt::infra::rpc::Response::FromRequest(env));
+    struct SendHost final : framework_test::NetworkHostStub {
+        std::shared_ptr<Policy> policy;
+        std::vector<std::string>* sent;
+        SendHost(std::shared_ptr<Policy> p, std::vector<std::string>* s)
+            : policy(std::move(p)), sent(s) {}
+        bbt_co_async fw::result<bbt::infra::rpc::Response> RpcCall(
+            std::string_view target, const bbt::infra::rpc::Request& env,
+            const bbt::infra::CallOptions&) override {
+            BOOST_CHECK_EQUAL(policy->endpoint, std::string(target));
+            sent->push_back(std::string(target));
+            return fw::result<bbt::infra::rpc::Response>::ok(
+                bbt::infra::rpc::Response::FromRequest(env));
+        }
     };
+    auto send_host = std::make_shared<SendHost>(policy, &sent);
+    state.host = send_host;
     bbt::infra::rpc::Request env;
     env.SetService("order")
         .SetReply(bbt::infra::rpc::ReplyMode::Required)

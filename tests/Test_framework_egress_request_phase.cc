@@ -54,7 +54,6 @@
 #include <bbt/infra/rpc/SessionCodec.hpp>
 
 #include <bbt/framework/Framework.hpp>
-#include <bbt/framework/internal/RpcBridge.hpp>
 
 namespace fw = bbt::framework;
 namespace inf = bbt::infra;
@@ -509,7 +508,6 @@ struct EgressCallState {
      * 迟到返回前 runtime 不释放
      */
     std::shared_ptr<fw::InfraHttpHost> host;
-    std::shared_ptr<fw::RpcEgress> egress;
     std::string target;
     inf::rpc::Request env;
     inf::CallOptions opt;
@@ -522,14 +520,13 @@ std::optional<fw::result<inf::rpc::Response>> CallEgress(
     inf::rpc::Request env, inf::CallOptions opt) {
     auto state = std::make_shared<EgressCallState>();
     state->host = std::move(host);
-    state->egress = std::make_shared<fw::RpcEgress>(state->host);
     state->target = "tcp://" + endpoint;
     state->env = std::move(env);
     state->opt = opt;
     bool succ = false;
     g_scheduler->RegistCoroutineTask([state] {
         state->out.emplace(bbt_co_await
-            state->egress->Call(state->target, state->env, state->opt));
+            state->host->RpcCall(state->target, state->env, state->opt));
         state->done.CountDown();
     },
                                      succ);

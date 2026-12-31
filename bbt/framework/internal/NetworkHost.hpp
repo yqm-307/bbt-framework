@@ -8,18 +8,38 @@
  */
 #pragma once
 
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <string>
+#include <string_view>
 
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
+#include <bbt/infra/common/NetworkTypes.hpp>
+#include <bbt/infra/rpc/Request.hpp>
+#include <bbt/infra/rpc/Response.hpp>
 
 #include <bbt/framework/Result.hpp>
+
+namespace bbt::infra::net {
+class ISource;
+}
 
 namespace bbt::framework {
 
 class INetworkHost {
 public:
+    /**
+     * @brief 业务入口必须在任何可挂起操作之前调用 on_dispatched（同步校验或入邮箱后）。
+     *
+     * local_attempt_id 只用于本地诊断关联；0 表示没有关联标识。
+     */
+    using RpcDispatch = std::function<result<bbt::infra::rpc::Response>(
+        const bbt::infra::rpc::Request& request, const std::function<void()>& on_dispatched,
+        std::uint64_t local_attempt_id)>;
+
     virtual ~INetworkHost() = default;
 
     /**
@@ -59,6 +79,43 @@ public:
      * 明确状态判断「排空被关闭打断」，不按具体 ErrorCode 猜测。
      */
     virtual std::optional<bbt::infra::Error> CloseReason() const noexcept = 0;
+
+    /**
+     * 安装入站 RPC 业务入口；仅默认宿主与需要入站测试的桩实现重写。
+     */
+    virtual void InstallRpcHandler(RpcDispatch handler) { (void)handler; }
+
+    /**
+     * 经宿主唯一会话 owner 发起出站 RPC 调用。
+     */
+    bbt_co_async virtual result<bbt::infra::rpc::Response> RpcCall(
+        std::string_view target, const bbt::infra::rpc::Request& request,
+        const bbt::infra::CallOptions& options) {
+        (void)target;
+        (void)request;
+        (void)options;
+        return result<bbt::infra::rpc::Response>::err(MakeError(
+            ErrorCode::RuntimeUnavailable, "CoApp: rpc_send egress not configured"));
+    }
+
+    /**
+     * 返回实际绑定的监听端点；未监听或测试桩返回空字符串。
+     */
+    virtual std::string BoundEndpoint() const { return {}; }
+
+    /**
+     * 借用共享出站拨号源；不授予网络关闭权。
+     */
+    virtual result<std::shared_ptr<bbt::infra::net::ISource>> BorrowNetworkSource(bool app_starting) {
+        (void)app_starting;
+        return result<std::shared_ptr<bbt::infra::net::ISource>>::err(MakeError(
+            ErrorCode::RuntimeUnavailable, "no shared network source installed"));
+    }
+
+    /**
+     * 默认宿主按监听/路由配置决定是否启用协议层；测试缝宿主恒为 false。
+     */
+    virtual bool UsesDefaultProtocolGate() const noexcept { return false; }
 };
 
 } // namespace bbt::framework

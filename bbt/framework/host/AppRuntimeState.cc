@@ -5,7 +5,7 @@
 
 #include <bbt/framework/internal/CallOptionsAdapter.hpp>
 #include <bbt/framework/internal/InboundDispatcher.hpp>
-#include <bbt/framework/internal/RpcBridge.hpp>
+#include <bbt/framework/internal/NetworkHost.hpp>
 
 namespace bbt::framework {
 
@@ -79,13 +79,12 @@ bbt_co_async result<bbt::infra::rpc::Response> AppRuntimeState::Send(
         bbt::infra::rpc::detail::RequestContextAccess::Set(*request, {opt.deadline, local_identity, {}});
         return bbt_co_await Dispatch(*request, {}, 0, true);
     }
-    if (default_egress)
-        return bbt_co_await default_egress->Call(target, env, opt);
-    if (!seam_send)
+    auto egress = host.lock();
+    if (!egress)
         return result<bbt::infra::rpc::Response>::err(MakeError(
             ErrorCode::RuntimeUnavailable,
-            "CoApp: rpc_send egress not configured"));
-    return bbt_co_await seam_send(target, env, opt);
+            "rpc egress: host client unavailable"));
+    return bbt_co_await egress->RpcCall(target, env, opt);
 }
 
 void AppRuntimeState::Publish(std::shared_ptr<InboundDispatcher> d) {

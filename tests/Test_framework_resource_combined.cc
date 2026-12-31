@@ -99,7 +99,6 @@
 #include <bbt/framework/RequestContext.hpp>
 #include <bbt/framework/internal/CoAppSeam.hpp>
 #include <bbt/framework/internal/InfraHttpHost.hpp>
-#include <bbt/framework/internal/RpcBridge.hpp>
 #include "TestEngineFixture.hpp"
 
 namespace fw = bbt::framework;
@@ -330,7 +329,7 @@ struct CombinedBox {
     std::shared_ptr<fw::CoApp> app;
     fw::ObjectHandle svc_handle;
     std::shared_ptr<fw::InfraHttpHost> client_rt;
-    std::shared_ptr<fw::RpcEgress> client;
+    std::shared_ptr<fw::InfraHttpHost> client;
     std::string endpoint;
 
     /* 控制面组件强引用（不阻塞 CoStop，用于显式 Connect、观测 IsClosed 与清理）。 */
@@ -463,7 +462,7 @@ CombinedBox StartCombined(std::chrono::milliseconds incoming_timeout,
     box.client_rt = box.client_engine->MakeHost(Limits(incoming_timeout), {}, "combined-client");
     BOOST_REQUIRE(framework_test::StartTestHost(*box.client_rt));
     BOOST_REQUIRE(box.client_rt->has_rpc_client());
-    box.client = std::make_shared<fw::RpcEgress>(box.client_rt);
+    box.client = box.client_rt;
     return box;
 }
 
@@ -486,12 +485,12 @@ inf::rpc::Request MakeEnv(const char* service, const char* method,
  * 唯一承载（同时是客户端等待上限与 wire remaining_budget_ms 来源）。
  */
 fw::result<inf::rpc::Response> SendRpc(
-    const std::shared_ptr<fw::RpcEgress>& egress,
+    const std::shared_ptr<fw::InfraHttpHost>& egress,
     const std::string& endpoint, const inf::rpc::Request& env,
     std::chrono::milliseconds budget) {
     inf::CallOptions o;
     o.deadline = Clock::now() + budget;
-    return bbt_co_await egress->Call("tcp://" + endpoint, env, o);
+    return bbt_co_await egress->RpcCall("tcp://" + endpoint, env, o);
 }
 
 /**

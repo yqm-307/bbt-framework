@@ -538,7 +538,7 @@ private:
     bbt_co_async bool _CloseNetwork(bbt::co::Deadline deadline, Error reason);
 
     /**
-     * 入站分发入口（机器面）：由入站线桥（InstallRpcAdmission）在
+     * 入站分发入口（机器面）：由宿主 RPC 接纳回调在
      * 受管协程内调用；未启动/已收束 → err(RuntimeUnavailable)。
      * 业务不直接调用本入口。
      */

@@ -18,7 +18,7 @@ result<void> CoApp::_ValidateNetworkConfig() const {
         return result<void>::err(MakeError(ErrorCode::InvalidArgument,
                                            "CoApp: listen host is empty"));
     const bool protocol_enabled =
-        m_net->default_host == nullptr || m_options.ListenUri().has_value() ||
+        !m_net->host->UsesDefaultProtocolGate() || m_options.ListenUri().has_value() ||
         !m_options.StaticRoutes().empty() || m_options.DynamicRoutes() != nullptr ||
         !m_options.LocalIdentity().empty();
     if (!protocol_enabled)
@@ -48,9 +48,10 @@ result<void> CoApp::_ValidateNetworkConfig() const {
 }
 
 bool CoApp::_NeedsNetwork() const noexcept {
-    return m_net->seam_host || m_options.ListenUri().has_value() ||
-           !m_options.StaticRoutes().empty() || m_options.DynamicRoutes() ||
-           !m_options.LocalIdentity().empty() || m_net->network_needed.load();
+    return (m_net->host != nullptr && !m_net->host->UsesDefaultProtocolGate()) ||
+           m_options.ListenUri().has_value() || !m_options.StaticRoutes().empty() ||
+           m_options.DynamicRoutes() || !m_options.LocalIdentity().empty() ||
+           m_net->network_needed.load();
 }
 
 result<void> CoApp::_PublishService(const ObjectId& id, InboundDispatcher& dispatcher) {
@@ -185,7 +186,7 @@ bbt_co_domain_only result<void> CoApp::grant_ordered_stream(OrderedGrant grant) 
 }
 
 std::string CoApp::BoundEndpoint() const {
-    return m_net->default_host ? m_net->default_host->bound_endpoint() : std::string{};
+    return m_net->host ? m_net->host->BoundEndpoint() : std::string{};
 }
 
 }

@@ -10,7 +10,7 @@
  * 拒绝（语义与 infra 旧实现逐字对齐，不静默放宽）。
  * - 落实边界：本模块在终态入缓存点（OrderedIngress::Complete）、
  * 入站分发出口（InboundDispatcher::Dispatch）、RPC 回复出站边界
- * （InfraHttpHost::_RunRpc）与 RPC 出站错误返回（RpcEgress::Call）校验。
+ * （InfraHttpHost::_RunRpc）与 RPC 出站错误返回（InfraHttpHost::RpcCall）校验。
  *
  * 规则为编译期直接校验，不引入动态注册或多余表结构。
  */

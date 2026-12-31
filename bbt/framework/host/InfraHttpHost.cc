@@ -493,6 +493,24 @@ std::string InfraHttpHost::bound_endpoint() const {
     const auto address = bound_address();
     return address ? address->host + ":" + std::to_string(address->port) : std::string{};
 }
+result<std::shared_ptr<bbt::infra::net::ISource>> InfraHttpHost::BorrowNetworkSource(bool app_starting) {
+    using Source = result<std::shared_ptr<bbt::infra::net::ISource>>;
+    if (app_starting) {
+        if (auto created = Create(); !created)
+            return Source::err(std::move(created.error()));
+        if (auto dialer = Dialer())
+            return Source::ok(std::move(dialer));
+        return Source::err(MakeError(ErrorCode::Closed, "shared dialer is closed"));
+    }
+    if (auto closed = CloseReason())
+        return Source::err(std::move(*closed));
+    auto engine = SharedEngine();
+    if (!engine || engine->Phase() != net::EnginePhase::Running)
+        return Source::err(MakeError(ErrorCode::RuntimeUnavailable, "shared engine is not running"));
+    if (auto dialer = Dialer())
+        return Source::ok(std::move(dialer));
+    return Source::err(MakeError(ErrorCode::Closed, "shared dialer is closed"));
+}
 std::shared_ptr<net::Engine> InfraHttpHost::SharedEngine() const {
     std::lock_guard<std::mutex> lock(m_state->mtx);
     return m_engine;

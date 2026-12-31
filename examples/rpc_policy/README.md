@@ -18,7 +18,7 @@ infra owner·限额·关联·Close 约束。
 `nullptr` = 默认 no-op，行为与今天逐字一致）。
 
 插入点：策略在静态路由门（`find_route`）**之后**、发送
-**之前**调用一次；V2 会话（`RpcEgress` → `rpc::CoRpcClient`）是唯一出站路径，没有
+**之前**调用一次；V2 会话（`INetworkHost::RpcCall` → `rpc::CoRpcClient`）是唯一出站路径，没有
 profile 或旧 envelope 分支。
 
 ## 本 fixture

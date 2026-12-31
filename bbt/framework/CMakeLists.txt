@@ -21,7 +21,6 @@ add_library(bbt_framework STATIC
     host/Registry.cc
     host/ObjectTasks.cc
     host/RequestScope.cc
-    host/RpcBridge.cc
     host/Service.cc)
 add_library(bbt::framework ALIAS bbt_framework)
 target_include_directories(bbt_framework PUBLIC
