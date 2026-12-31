@@ -1375,14 +1375,10 @@ namespace {
  * 只释放本次已取得的收口资格；回退异常不能让下一次 CoStop 永久 Busy。
  */
 void ReleaseInterruptedClose(detail::Registry& registry, const ObjectId& id, ObjectState state) noexcept {
-    try {
-        std::lock_guard<std::mutex> lk(registry.Mutex());
-        if (auto* e = registry.FindEntryLocked(id)) {
-            registry.EndOpLocked(*e);
-            e->state = state;
-        }
-    } catch (...) {
-        (void)0;
+    std::lock_guard<std::mutex> lk(registry.Mutex());
+    if (auto* e = registry.FindEntryByIdLocked(id)) {
+        registry.EndOpLocked(*e);
+        e->state = state;
     }
 }
 
@@ -1687,7 +1683,18 @@ bbt_co_async result<void> CoApp::_DestroyComponent(const ObjectId& id,
     if (retain) {
         bbt_co_await _FinishStop(id, deadline);
     } else {
-        _RunVoidHook(id, &ObjectBase::OnUninstall, "uninstall");
+        bool uninstall_hook_done = false;
+        {
+            std::lock_guard<std::mutex> lk(m_registry->Mutex());
+            if (const auto* e = m_registry->FindEntryByIdLocked(id))
+                uninstall_hook_done = e->uninstall_hook_done;
+        }
+        if (!uninstall_hook_done) {
+            _RunVoidHook(id, &ObjectBase::OnUninstall, "uninstall");
+            std::lock_guard<std::mutex> lk(m_registry->Mutex());
+            if (auto* e = m_registry->FindEntryByIdLocked(id))
+                e->uninstall_hook_done = true;
+        }
         {
             std::lock_guard lk(m_registry->Mutex());
             m_registry->RemoveSubjectBindingsLocked(id);

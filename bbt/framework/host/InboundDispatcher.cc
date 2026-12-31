@@ -133,7 +133,7 @@ static_assert(std::is_nothrow_move_assignable_v<std::function<void()>>);
 
 bool TryEmplaceInboundGuard(
     std::optional<detail::Registry::InboundExecutionGuard>& out,
-    const CoServiceBase& instance, Error& err) noexcept {
+    const CoServiceBase& instance, Error& err) {
     try {
         out.emplace(detail::Registry::FromObjectHandle(instance.Handle()));
         return true;
@@ -766,6 +766,7 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                     auto notify_guard = boost::scope::make_scope_exit([&]() noexcept {
                         notify();
                     });
+                    std::function<void()> release_fn = lease_release;
                     if (lease_acquire && !lease_acquire()) {
                         _CountRequest(*totals, service.get(), &RequestCounters::rejected_closed_total);
                         slot->r = result<std::vector<std::uint8_t>>::err(
@@ -773,7 +774,7 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                                       "serial handler refused: service closing"));
                         return;
                     }
-                    LeaseGuard lease_guard{lease_release};
+                    LeaseGuard lease_guard{std::move(release_fn)};
 
                     /* 自等待识别登记在实际执行的邮箱 drain 协程上。 */
                     std::optional<detail::Registry::InboundExecutionGuard> inbound_guard;
@@ -862,7 +863,7 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
             return finish_error(MakeError(ErrorCode::TimedOut, "inbound request budget expired before handler entry"));
 
         if (local) {
-            struct LocalSlot {
+            struct LocalSlot : public bbt::co::CoRuntimeOnly {
                 enum class EntryState : std::uint8_t {
                     Pending = 0,
                     Entered = 1,
@@ -873,6 +874,9 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                 bool done{false};
                 std::atomic<EntryState> entry_state{EntryState::Pending};
                 std::atomic_bool owns_resources{false};
+
+                /* service 须声明在 inflight 之前，确保任务被丢弃时先递减计数再释放服务记录。 */
+                std::shared_ptr<PerService> service;
                 LeaseGuard lease;
                 std::optional<InflightGuard> inflight;
                 result<std::vector<std::uint8_t>> r =
@@ -921,7 +925,7 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
                 }
             };
 
-            struct LocalTaskOwnership {
+            struct LocalTaskOwnership : public bbt::co::CoRuntimeOnly {
                 explicit LocalTaskOwnership(std::shared_ptr<LocalSlot> s) noexcept
                     : slot(std::move(s)) {}
                 LocalTaskOwnership(const LocalTaskOwnership&) = delete;
@@ -1039,6 +1043,7 @@ bbt_co_async result<bbt::infra::rpc::Response> InboundDispatcher::Dispatch(
             slot->diag.token = relation;
             complete_relation.set_active(false);
 #endif
+            slot->service = svc;
             slot->lease.release = std::move(lease_guard.release);
             lease_guard.Release();
             slot->inflight.emplace(std::move(guard));

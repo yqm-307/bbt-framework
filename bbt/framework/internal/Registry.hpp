@@ -300,6 +300,8 @@ public:
 
     RegistryEntry* FindEntryLocked(std::string_view id);
     const RegistryEntry* FindEntryLocked(std::string_view id) const;
+    RegistryEntry* FindEntryByIdLocked(const ObjectId& id) noexcept;
+    const RegistryEntry* FindEntryByIdLocked(const ObjectId& id) const noexcept;
 
     /**
      * 按 (scope, owner_id, type, name) 查找组件。

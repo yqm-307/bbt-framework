@@ -72,7 +72,9 @@ RequestScope::RequestScope(std::shared_ptr<const RequestContext> ctx, [[maybe_un
         g_ignored_invalid_total.fetch_add(1, std::memory_order_relaxed);
         return;
     }
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
     std::uint64_t parent_token = 0;
+#endif
     {
         auto& shard = ShardFor(co_id_);
         std::lock_guard<std::mutex> lk(shard.mtx);
@@ -87,8 +89,10 @@ RequestScope::RequestScope(std::shared_ptr<const RequestContext> ctx, [[maybe_un
         }
         if (inserted)
             g_active_coroutines.fetch_add(1, std::memory_order_relaxed);
+#ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
         if (it->second.size() > 1)
             parent_token = it->second[it->second.size() - 2].token;
+#endif
     }
     g_entered_total.fetch_add(1, std::memory_order_relaxed);
     const auto active = g_active_scopes.fetch_add(1, std::memory_order_relaxed) + 1;

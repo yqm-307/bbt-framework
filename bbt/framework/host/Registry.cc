@@ -233,6 +233,20 @@ const RegistryEntry* Registry::FindEntryLocked(std::string_view id) const {
     return &*it->second;
 }
 
+RegistryEntry* Registry::FindEntryByIdLocked(const ObjectId& id) noexcept {
+    auto it = m_index.find(id);
+    if (it == m_index.end())
+        return nullptr;
+    return &*it->second;
+}
+
+const RegistryEntry* Registry::FindEntryByIdLocked(const ObjectId& id) const noexcept {
+    auto it = m_index.find(id);
+    if (it == m_index.end())
+        return nullptr;
+    return &*it->second;
+}
+
 RegistryEntry* Registry::FindComponentLocked(
     ComponentScope scope, const ObjectId& owner_id,
     const std::type_info& type, std::string_view name) {
