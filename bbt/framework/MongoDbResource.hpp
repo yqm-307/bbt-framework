@@ -123,9 +123,6 @@ private:
     const Options m_options;
     std::shared_ptr<ReloadGate> m_reload_gate;
     std::shared_ptr<Handles> m_handles;
-
-    /* hook 不重入；封口时摘除发布快照，超时只保留原客户端供下次 OnStop 续等。 */
-    std::shared_ptr<bbt::infra::mongo::MongoClient> m_closing_client;
     std::atomic<Closure> m_closure{Closure::Open};
 
     friend class detail::Registry;
