@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-31",
+  "commit": "cb06bb22927049296edc6a0a4b54efcc6ddf6e8d",
+  "base": "32683a06fadc81e3ad0e3872ec052b878740a21e",
+  "result": "pass",
+  "reviewer": "acpx reviewer",
+  "summary": "分段只读独立审查覆盖 32683a0..cb06bb2（内容同 82c3af9，无损重新挂载到 main 之上）：第一档功能裁剪包含移除 OrderedIngress/OrderedSession/grant_ordered_stream/ErrorDomainRule（保留 SerialByKey/ActorMailbox）、移除 CoPause/CoResume/CoPauseObject/CoResumeObject/OnPause/OnResume/Pausing/Paused 与 AppState::Paused、移除运行期 PublishComponentMethod/PublishComponentProtoMethod/UnpublishMethod/UpdateServiceMethods/RpcMethodTable::Remove（保留静态 RoleMethod/RoleProtoMethod 与只读 PublishedMethods）。Reviewer A 判 PASS_WITH_NOTES（无 P0/P1）；Reviewer B 指出的 P1-1/P1-2/P2-1/P2-2 与 Reviewer A 的 P2-3/P2-4 均已修复，最终精简复核 6 项全部闭环，判 PASS_WITH_NOTES，无新增阻断问题。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "Reviewer A（core.diff）判 PASS_WITH_NOTES（无 P0/P1）；Reviewer B（tests-docs.diff）所报 P1-1（文档残留与 lifecycle_matrix state=4）、P1-2（恢复通用 ValidateErrorDetails 分发边界回归）、P2-1（编译期枚举与方法缺席断言）、P2-2（co_start_consumes_lifecycle_budget_not_shutdown 挂起 120ms 且 store 先于 Open）以及 Reviewer A 的 P2-3（shared_ptr<const ServiceDescription>）、P2-4（残留注释/字段/include 清理）均已修复，最终精简复核确认 6/6 闭环且无新增阻断问题。",
+      "evidence": {
+        "reviewer": "acpx reviewer",
+        "scope": "32683a0..cb06bb2 (core.diff, tests-docs.diff, review-final-inline.md)"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": [
+      {
+        "rule_id": "review-enum-values",
+        "priority": "P2",
+        "path": "bbt/framework/Object.hpp",
+        "line": 173,
+        "summary": "移除 AppState::Paused 后 Stopping/StopIncomplete/Stopped 枚举序变为 3/4/5；examples/lifecycle_matrix/lifecycle_run.py 与 README.md 已同步更新，当前无下游历史兼容需求。"
+      },
+      {
+        "rule_id": "review-preexisting-deadline",
+        "priority": "P2",
+        "path": "bbt/framework/host/InboundDispatcher.cc",
+        "line": 508,
+        "summary": "存量问题：串行请求排队期间过期后出队执行前未复查 ctx->deadline；非本次裁剪引入，留待后续独立处理。"
+      },
+      {
+        "rule_id": "review-preexisting-deadline",
+        "priority": "P2",
+        "path": "bbt/framework/host/CoApp.cc",
+        "line": 914,
+        "summary": "存量问题：OnStart 失败分支的 CoSetStateAndDispatch 未传入 deadline，使用默认 5ms 观察者等待窗口；非本次裁剪引入，留待后续独立处理。"
+      },
+      {
+        "rule_id": "review-test-orthogonality",
+        "priority": "P2",
+        "path": "tests/Test_framework_rpc_surface.cc",
+        "line": 920,
+        "summary": "P1-2 三个负例可进一步对齐正例的 domain_code，使 details 成为唯一变量；当前已覆盖真实分发边界拒绝路径。"
+      }
+    ]
+  }
+}
