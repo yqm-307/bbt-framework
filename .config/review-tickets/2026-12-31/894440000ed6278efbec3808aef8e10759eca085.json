@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-31",
+  "commit": "894440000ed6278efbec3808aef8e10759eca085",
+  "base": "d2d000e8fad311a144eab9b474e253ce4b22872b",
+  "result": "pass",
+  "reviewer": "acpx reviewer",
+  "summary": "分段只读独立审查覆盖 d2d000e..8944400（Stage 3.1 INetworkHost 数据面统一与删除 RpcBridge、Stage 3.2/3.3 Registry std::list/单锁/WaitHooksSettled/四阶段 ServiceCloseBatch、Stage 3.4 ResourceReloadGate 与 MongoDB 单退役链表、Stage 4 RequestScope 分片去锁嵌套/Diagnostics 精简/InboundDispatcher 公共辅助与 LocalSlot 简化，以及增量修复 26179f4、87b5087、8944400）：全部 P1/阻断性 P2 均已在 8944400 闭环并复审 PASS，最终无未决 P0/P1/阻断性 P2。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "Stage 3.1 core/rest、Stage 3.2 registry、Stage 3.3 coapp、Stage 3.4 reload、Stage 4 及增量修复 26179f4、87b5087、8944400 均经独立只读 acpx reviewer 分片核验，最终复审（s4_final_fixes.patch）判定 PASS，无未决 P0/P1。",
+      "evidence": {
+        "reviewer": "acpx reviewer",
+        "scope": "d2d000e..8944400 (edce347, f2a927c, e948571, 26179f4, 87b5087, 1d3e59e, 8944400)"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": [
+      {
+        "rule_id": "review-enum-values",
+        "priority": "P2",
+        "path": "bbt/framework/Diagnostics.hpp",
+        "line": 56,
+        "summary": "移除 EntityLifecycle/ComponentBinding 与 Retiring/Destroyed 后保留枚举值按顺序重排；当前无下游历史兼容需求，属预期精简。"
+      }
+    ]
+  }
+}
