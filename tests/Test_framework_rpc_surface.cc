@@ -171,12 +171,26 @@ class DeclaredUserInfoService final : public fw::CoService<UserInfoComp> {
 public:
     static constexpr std::string_view kServiceName = "declared-user-info";
     static constexpr auto kRpcMethods = fw::RpcMethods(
-        fw::RoleMethod<&UserInfoComp::QueryUserInfo>("user_info", "query-user-info"));
+        fw::RoleMethod<&UserInfoComp::QueryUserInfo>("user_info", "query-user-info"),
+        fw::RoleProtoMethod<&UserInfoComp::QueryProto, UserInfoMessage, UserInfoMessage>("user_info", "query-proto"));
 
     explicit DeclaredUserInfoService(fw::detail::ConstructKey key) : CoService(key) {}
 
 protected:
     ~DeclaredUserInfoService() noexcept override = default;
+    friend class fw::detail::Registry;
+};
+
+class ConflictingRoleService final : public fw::CoService<UserInfoComp, DummyComponent> {
+public:
+    static constexpr std::string_view kServiceName = "conflicting-role";
+    static constexpr auto kRpcMethods = fw::RpcMethods(
+        fw::RoleMethod<&UserInfoComp::QueryUserInfo>("user_info", "query-user-info"));
+
+    explicit ConflictingRoleService(fw::detail::ConstructKey key) : CoService(key) {}
+
+protected:
+    ~ConflictingRoleService() noexcept override = default;
     friend class fw::detail::Registry;
 };
 
@@ -478,62 +492,50 @@ CO_TEST_CASE(component_role_publication_and_inflight_dispatch) {
     reject(app->CoBindRole(declared.value(), "user_info", old.value()), Code::InvalidArgument);
     check_value(call("declared-user-info"), 29);
     reject(call("user.old"), Code::NotFound);
-    reject(app->PublishComponentMethod<&UserInfoComp::QueryUserInfo>(target.value(), "unknown", "unlisted"), Code::InvalidArgument);
-    reject(app->PublishComponentMethod<&DummyComponent::Query>(target.value(), "user_info", "wrong-type"), Code::InvalidArgument);
-    reject(app->PublishComponentMethod<&UserInfoComp::QueryUserInfo>(source.value(), "user_info", "not-allowed"), Code::InvalidArgument);
-    reject(app->PublishComponentMethod<&UserInfoComp::QueryUserInfo>(zero.value(), "user_info", "no-inflight"), Code::InvalidArgument);
 
-    const auto publish = [&] {
-        return app->PublishComponentMethod<&UserInfoComp::QueryUserInfo>(target.value(), "user_info", "query-user-info");
-    };
-    BOOST_REQUIRE(publish());
-    const auto published = app->PublishedMethods(target.value());
-    BOOST_REQUIRE(published && published.value().size() == 1);
-    BOOST_CHECK_EQUAL(published.value().front().role, "user_info");
-    BOOST_CHECK_EQUAL(published.value().front().method_name, "query-user-info");
-    reject(app->PublishComponentMethod<&UserInfoComp::Other>(target.value(), "user_info", "query-user-info"), Code::InvalidArgument);
-    check_value(call("user-info"), 17);
-    BOOST_REQUIRE((app->PublishComponentProtoMethod<&UserInfoComp::QueryProto, UserInfoMessage, UserInfoMessage>(target.value(), "user_info", "query-proto")));
+    const auto published = app->PublishedMethods(declared.value());
+    BOOST_REQUIRE(published && published.value().size() == 2);
+    BOOST_CHECK_EQUAL(published.value()[0].role, "user_info");
+    BOOST_CHECK_EQUAL(published.value()[0].method_name, "query-user-info");
+    BOOST_CHECK_EQUAL(published.value()[1].role, "user_info");
+    BOOST_CHECK_EQUAL(published.value()[1].method_name, "query-proto");
     fw::CallOptions proto_options;
     proto_options.target = fw::CallTarget::Local();
     proto_options.deadline = Clock::now() + std::chrono::seconds(2);
-    const auto proto = bbt_co_await (caller.Call<UserInfoMessage, UserInfoMessage>("user-info", "query-proto", UserInfoMessage{3}, {}, proto_options));
+    const auto proto = bbt_co_await (caller.Call<UserInfoMessage, UserInfoMessage>("declared-user-info", "query-proto", UserInfoMessage{3}, {}, proto_options));
     BOOST_REQUIRE(proto);
-    BOOST_CHECK_EQUAL(static_cast<int>(proto.value().marker), 20);
-    BOOST_REQUIRE(app->UnpublishMethod(target.value(), "query-proto"));
+    BOOST_CHECK_EQUAL(static_cast<int>(proto.value().marker), 32);
 
     struct HeldCall {
         std::optional<fw::result<fw::CoRpcResp>> reply;
         std::atomic<bool> done{false};
     };
     auto held = std::make_shared<HeldCall>();
-    old_gate->release.store(false);
-    old_gate->entered.store(false);
+    next_gate->release.store(false);
+    next_gate->entered.store(false);
     bool submitted = false;
     g_scheduler->RegistCoroutineTask([held, call] {
-        held->reply = call("user-info", true);
+        held->reply = call("declared-user-info", true);
         held->done.store(true);
     },
                                      submitted);
     BOOST_REQUIRE(submitted);
     const auto until = Clock::now() + std::chrono::seconds(1);
-    while (!old_gate->entered.load() && !held->done.load() && Clock::now() < until)
+    while (!next_gate->entered.load() && !held->done.load() && Clock::now() < until)
         bbtco_sleep(1);
-    BOOST_REQUIRE(old_gate->entered.load());
+    BOOST_REQUIRE(next_gate->entered.load());
     BOOST_CHECK(!held->done.load());
 
-    reject(bbt_co_await app->CoStopObject(old.value()), Code::Overloaded);
-    reject(bbt_co_await app->CoUninstall(old.value()), Code::Overloaded);
-    BOOST_CHECK(!old_gate->destroyed.load());
+    reject(bbt_co_await app->CoStopObject(next.value()), Code::Overloaded);
+    reject(bbt_co_await app->CoUninstall(next.value()), Code::Overloaded);
+    BOOST_CHECK(!next_gate->destroyed.load());
 
-    BOOST_REQUIRE(app->UnpublishMethod(target.value(), "query-user-info"));
-    reject(call("user-info"), Code::NotFound);
-    old_gate->release.store(true);
+    next_gate->release.store(true);
     const auto done_by = Clock::now() + std::chrono::seconds(1);
     while (!held->done.load() && Clock::now() < done_by)
         bbtco_sleep(1);
     BOOST_REQUIRE(held->done.load());
-    check_value(*held->reply, 17);
+    check_value(*held->reply, 29);
     BOOST_REQUIRE(bbt_co_await app->CoStop());
 }
 
@@ -546,18 +548,23 @@ CO_TEST_CASE(unregistered_service_rejects_role_type_conflicts) {
     BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoService>(opts));
 
     /**
-     * 不注册服务类型，两种组件都由 CoService 的类型参数许可。
+     * 不注册服务类型，静态 RoleMethod 仍校验角色与已绑定组件类型。
      */
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<UserInfoService>(opts));
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService<ConflictingRoleService>(opts));
 
     BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<UserInfoComp>(
         "user.a", UserInfoComp::Options{17, std::make_shared<UserInfoComp::Gate>()}));
-    const auto service = app->FindService(UserInfoService::kServiceName);
+    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<DummyComponent>(
+        "dummy.b", DummyComponent::Options{}));
+    const auto service = app->FindService(ConflictingRoleService::kServiceName);
     const auto a = app->FindComponent("user.a");
-    BOOST_REQUIRE(service && a);
+    const auto b = app->FindComponent("dummy.b");
+    BOOST_REQUIRE(service && a && b);
+    const auto bad_bind = app->CoBindRole(service.value(), role, b.value());
+    BOOST_REQUIRE(!bad_bind);
+    BOOST_CHECK(bad_bind.error().code == Code::InvalidArgument);
     BOOST_REQUIRE(app->CoBindRole(service.value(), role, a.value()));
     BOOST_REQUIRE(bbt_co_await app->CoStart());
-    BOOST_REQUIRE(app->PublishComponentMethod<&UserInfoComp::QueryUserInfo>(service.value(), role, method));
 
     const auto before = app->InspectObject(service.value().Id());
     BOOST_REQUIRE(before && before.value().bindings.size() == 1);
@@ -577,19 +584,13 @@ CO_TEST_CASE(unregistered_service_rejects_role_type_conflicts) {
     BOOST_CHECK(unbind.error().code == Code::InvalidArgument);
     check_preserved();
 
-    /* 反向校验：角色已绑定 A 时，也不得发布 B 的方法。 */
-    const auto publish = app->PublishComponentMethod<&DummyComponent::Query>(service.value(), role, "query-b");
-    BOOST_REQUIRE(!publish);
-    BOOST_CHECK(publish.error().code == Code::InvalidArgument);
-    check_preserved();
-
     std::shared_ptr<void> owner;
     const auto* source = ManagedService<EchoService>(*app, owner);
     BOOST_REQUIRE(source);
     fw::CallOptions call_options;
     call_options.target = fw::CallTarget::Local();
     call_options.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    const auto reply = bbt_co_await source->Caller().Call(UserInfoService::kServiceName, method, Request(false), {}, call_options);
+    const auto reply = bbt_co_await source->Caller().Call(ConflictingRoleService::kServiceName, method, Request(false), {}, call_options);
     BOOST_REQUIRE(reply);
     const auto value = fw::CoRpcReq(reply.value().payload()).Parse<int>();
     BOOST_REQUIRE(value);
@@ -783,7 +784,6 @@ BOOST_AUTO_TEST_CASE(native_thread_call_await_throws_logic_error) {
 BOOST_AUTO_TEST_CASE(call_options_defaults) {
     fw::CallOptions options;
     BOOST_TEST(!options.deadline.has_value());
-    BOOST_TEST(!options.ordered.has_value());
 }
 
 BOOST_AUTO_TEST_CASE(positional_roundtrip_all_scalar_types) {
@@ -901,6 +901,81 @@ CO_TEST_CASE(named_component_registration_and_lookup) {
     BOOST_TEST(p1.value()->Value() == 11);
     BOOST_TEST(p2.value()->Value() == 22);
     BOOST_CHECK(p1.value().get() != p2.value().get());
+}
+
+class ErrorDetailsBoundaryService final : public fw::CoService<> {
+public:
+    static constexpr std::string_view kServiceName = "error-details-boundary";
+    explicit ErrorDetailsBoundaryService(fw::detail::ConstructKey key) : CoService(key) {}
+
+    fw::CoRpcResp Check(fw::CoRpcReq req) {
+        auto tag = req.Parse<std::string>();
+        if (!tag)
+            return fw::CoRpcResp::Error(tag.error());
+        fw::Error err = fw::MakeError(fw::ErrorCode::RemoteError, "boundary");
+        if (tag.value() == "valid") {
+            err.domain = "app.billing";
+            err.domain_code = "InvoiceDenied";
+            err.details = {{"invoice_id", "INV-1"}, {"attempt", "2"}};
+        } else if (tag.value() == "dup-key") {
+            err.domain = "app.billing";
+            err.details = {{"a", "1"}, {"a", "2"}};
+        } else if (tag.value() == "bad-utf8") {
+            err.domain = "app.billing";
+            err.details = {{"k", "\xff\xfe"}};
+        } else if (tag.value() == "long-key") {
+            err.domain = "app.billing";
+            err.details = {{std::string(65, 'k'), "v"}};
+        }
+        return fw::CoRpcResp::Error(std::move(err));
+    }
+
+    static constexpr auto kRpcMethods = fw::RpcMethods(
+        fw::Method<&ErrorDetailsBoundaryService::Check>("check"));
+
+protected:
+    ~ErrorDetailsBoundaryService() noexcept override = default;
+    friend class fw::detail::Registry;
+};
+
+CO_TEST_CASE(inbound_dispatch_validates_error_details_boundary) {
+    auto app = MakeLocalApp();
+    const auto opts = fw::ServiceOptions{}.SetMaxInflight(4);
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoService>(opts));
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService<ErrorDetailsBoundaryService>(opts));
+    BOOST_REQUIRE(bbt_co_await app->CoStart());
+
+    std::shared_ptr<void> owner;
+    const auto* source = ManagedService<EchoService>(*app, owner);
+    BOOST_REQUIRE(source);
+    const auto call_case = [&](const std::string& tag) {
+        fw::CallOptions call_options;
+        call_options.target = fw::CallTarget::Local();
+        call_options.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        return bbt_co_await source->Caller().Call(
+            ErrorDetailsBoundaryService::kServiceName, "check",
+            fw::CoRpcReq::From(tag).value(), {}, call_options);
+    };
+
+    const auto valid = call_case("valid");
+    BOOST_REQUIRE(!valid);
+    BOOST_CHECK(valid.error().code == fw::ErrorCode::RemoteError);
+    BOOST_CHECK_EQUAL(valid.error().domain, "app.billing");
+    BOOST_CHECK_EQUAL(valid.error().domain_code, "InvoiceDenied");
+    BOOST_REQUIRE_EQUAL(valid.error().details.size(), 2u);
+    BOOST_CHECK_EQUAL(valid.error().details[0].first, "invoice_id");
+    BOOST_CHECK_EQUAL(valid.error().details[0].second, "INV-1");
+    BOOST_CHECK_EQUAL(valid.error().details[1].first, "attempt");
+    BOOST_CHECK_EQUAL(valid.error().details[1].second, "2");
+
+    for (const char* bad_tag : {"dup-key", "bad-utf8", "long-key"}) {
+        const auto rejected = call_case(bad_tag);
+        BOOST_REQUIRE(!rejected);
+        BOOST_CHECK_MESSAGE(rejected.error().code == fw::ErrorCode::ProtocolError,
+                            std::string(bad_tag) + ": " + rejected.error().message);
+    }
+
+    BOOST_REQUIRE(bbt_co_await app->CoStop());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

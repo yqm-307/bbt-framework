@@ -15,7 +15,7 @@ struct AppRuntimeState;
 
 /**
  * @brief CoApp 拥有网络装配与发布簿；入站与出站回调独立持有 runtime，不借用 CoApp。
- * types、service_descriptions 与 pending_ordered_grants 统一由 Registry::Mutex() 保护，
+ * types 与 service_descriptions 统一由 Registry::Mutex() 保护，
  * 避免独立发布锁；不持锁跨协程等待。
  */
 struct CoApp::NetworkState : public bbt::co::CoRuntimeOnly {
@@ -27,14 +27,8 @@ struct CoApp::NetworkState : public bbt::co::CoRuntimeOnly {
     /* 各次发布共享累计值；旧分发仍可在摘表后记账。 */
     const std::shared_ptr<InboundDispatcher::Totals> dispatcher_totals{std::make_shared<InboundDispatcher::Totals>()};
 
-    struct PendingOrderedGrants {
-        std::uint64_t generation = 0;
-        std::vector<OrderedGrant> grants;
-    };
-
-    /* 按实例保存描述与待发布有序授权直到卸载，有序入口只在首次发布时创建。 */
-    std::map<ObjectId, std::shared_ptr<InboundDispatcher::ServiceDescription>> service_descriptions;
-    std::map<ObjectId, PendingOrderedGrants> pending_ordered_grants;
+    /* 按实例保存描述直到卸载；表在安装完成后只读。 */
+    std::map<ObjectId, std::shared_ptr<const InboundDispatcher::ServiceDescription>> service_descriptions;
 
     /* 宿主启动与回滚阶段读写。 */
     bool network_published{false};

@@ -44,6 +44,15 @@
 #if __has_include(FRAMEWORK_HEADER(Actor)) || __has_include(FRAMEWORK_HEADER(__TActor))
 #error Removed object model headers must not be includable
 #endif
+#if __has_include(FRAMEWORK_HEADER(OrderedTypes)) || __has_include(FRAMEWORK_HEADER(OrderedSession))
+#error Removed ordered headers must not be includable
+#endif
+#if __has_include(<bbt/framework/internal/OrderedIngress.hpp>)
+#error Removed OrderedIngress header must not be includable
+#endif
+#if __has_include(<bbt/framework/internal/ErrorDomainRule.hpp>)
+#error Removed ErrorDomainRule header must not be includable
+#endif
 #undef FRAMEWORK_HEADER
 
 namespace fw = bbt::framework;
@@ -76,7 +85,24 @@ CHECK_REMOVED_MEMBER(fw::CoApp, EntityRegister, &T::template REMOVED_NAME(CoRegi
 CHECK_REMOVED_MEMBER(fw::CoApp, EntityUninstall, &T::template REMOVED_NAME(CoUninstall, Actor) < int >);
 CHECK_REMOVED_MEMBER(fw::CoApp, LegacyRegistry, std::declval<const T&>().RegistryForTest());
 CHECK_REMOVED_MEMBER(fw::CoApp, MutableLegacyRegistry, std::declval<T&>().RegistryForTest());
-CHECK_REMOVED_MEMBER(fw::OrderedSession, LegacyOpen, T::OpenForTest(std::declval<const fw::OrderedGrant&>(), std::uint64_t{}));
+CHECK_REMOVED_MEMBER(fw::CoApp, RemovedCoPause, &T::CoPause);
+CHECK_REMOVED_MEMBER(fw::CoApp, RemovedCoResume, &T::CoResume);
+CHECK_REMOVED_MEMBER(fw::CoApp, RemovedCoPauseObject, &T::CoPauseObject);
+CHECK_REMOVED_MEMBER(fw::CoApp, RemovedCoResumeObject, &T::CoResumeObject);
+CHECK_REMOVED_MEMBER(fw::CoApp, RemovedPublishComponentMethod, &T::template PublishComponentMethod<nullptr>);
+template <class T, class = void>
+struct HasRemovedPublishComponentProtoMethod : std::false_type {};
+template <class T>
+struct HasRemovedPublishComponentProtoMethod<
+    T, std::void_t<decltype(&T::template PublishComponentProtoMethod<nullptr, int, int>)>>
+    : std::true_type {};
+static_assert(!HasRemovedPublishComponentProtoMethod<fw::CoApp>::value);
+CHECK_REMOVED_MEMBER(fw::CoApp, RemovedUnpublishMethod, &T::UnpublishMethod);
+CHECK_REMOVED_MEMBER(fw::CoApp, RemovedGrantOrderedStream, &T::grant_ordered_stream);
+CHECK_REMOVED_MEMBER(fw::RpcMethodTable, RemovedMethodTableRemove, &T::Remove);
+CHECK_REMOVED_MEMBER(fw::ObjectState, RemovedObjectStatePausing, T::Pausing);
+CHECK_REMOVED_MEMBER(fw::ObjectState, RemovedObjectStatePaused, T::Paused);
+CHECK_REMOVED_MEMBER(fw::AppState, RemovedAppStatePaused, T::Paused);
 CHECK_REMOVED_MEMBER(fw::InboundDispatcher, LegacyServiceEntry, typename T::ServiceEntry{});
 CHECK_REMOVED_MEMBER(fw::InboundDispatcher, LegacyDispatch, T(std::declval<std::map<std::string, typename T::ServiceEntry>>()));
 CHECK_REMOVED_MEMBER(fw::ExecutionPolicy, LegacySerialPolicy, T::REMOVED_NAME(Actor, Serial));
@@ -93,13 +119,12 @@ static_assert(std::string_view(BBT_FRAMEWORK_NATIVE_WAIT_HEADERS).empty(),
 template <class... T>
 constexpr bool AllCoOnly = ((!bbt::co::IsCrossDomainSafe_v<T>) && ...);
 
-static_assert(AllCoOnly<fw::ObserverToken, fw::OrderedSession, fw::OrderedTicket, fw::OrderedStamp,
-                        fw::ServiceCaller, fw::CallOptions>);
+static_assert(AllCoOnly<fw::ObserverToken, fw::ServiceCaller, fw::CallOptions>);
 static_assert(bbt::co::IsCrossDomainSafe_v<fw::ObjectHandle, fw::ObjectInfo, fw::ObjectEventKind, fw::ObjectStateEvent,
                                            fw::TypeId, fw::TypeInfo,
                                            fw::PublishedMethodInfo, fw::CleanupInfo, fw::LifecycleFailure,
                                            fw::RegistryStats, fw::DispatcherStats, fw::RequestScopeStats,
-                                           fw::DynamicRouteSnapshot, fw::OrderedGrant, fw::BindingSnapshot,
+                                           fw::DynamicRouteSnapshot, fw::BindingSnapshot,
                                            fw::ObjectRuntimeSnapshot, fw::AppSnapshot, fw::CallTarget>);
 static_assert(std::is_constructible_v<fw::InboundDispatcher, std::map<std::string, fw::InboundDispatcher::ServiceBinding>>);
 
@@ -179,6 +204,28 @@ constexpr const char* kRemovedHostSymbols[] = {
     "borrows_rejected_total",
     "pending_borrows",
     "component_borrows",
+    "OrderedIngress",
+    "OrderedSession",
+    "OrderedGrant",
+    "OrderedStamp",
+    "OrderedTicket",
+    "OrderedTypes.hpp",
+    "ErrorDomainRule.hpp",
+    "grant_ordered_stream",
+    "CoPause",
+    "CoResume",
+    "CoPauseObject",
+    "CoResumeObject",
+    "OnPause",
+    "OnResume",
+    "PublishComponentMethod",
+    "PublishComponentProtoMethod",
+    "UnpublishMethod",
+    "UpdateServiceMethods",
+    "ObjectState::Pausing",
+    "ObjectState::Paused",
+    "AppState::Paused",
+    "ordered_replayed_total",
 };
 
 struct Forbidden {
@@ -330,6 +377,12 @@ BOOST_AUTO_TEST_CASE(legacy_bridge_headers_are_gone) {
     BOOST_CHECK(!fs::exists(root / "bbt/framework/host/HttpProtocolOwner.cc"));
     BOOST_CHECK(!fs::exists(root / "bbt/framework/internal/RpcBridge.hpp"));
     BOOST_CHECK(!fs::exists(root / "bbt/framework/host/RpcBridge.cc"));
+    BOOST_CHECK(!fs::exists(root / "bbt/framework/OrderedTypes.hpp"));
+    BOOST_CHECK(!fs::exists(root / "bbt/framework/OrderedSession.hpp"));
+    BOOST_CHECK(!fs::exists(root / "bbt/framework/internal/OrderedIngress.hpp"));
+    BOOST_CHECK(!fs::exists(root / "bbt/framework/internal/ErrorDomainRule.hpp"));
+    BOOST_CHECK(!fs::exists(root / "bbt/framework/actor/OrderedIngress.cc"));
+    BOOST_CHECK(!fs::exists(root / "bbt/framework/actor/OrderedSession.cc"));
 
     /**
      * 唯一聚合头与新接线在场。

@@ -1010,12 +1010,6 @@ BOOST_AUTO_TEST_CASE(explicit_local_and_remote_share_public_call_boundary) {
                                   before_cancel.rejected_overloaded_total + 1);
                 check_value(bbt_co_await owner->Send("Fast", target, 2s));
             }
-
-            auto destination = app->FindService(name);
-            BOOST_REQUIRE(destination);
-            BOOST_REQUIRE(bbt_co_await app->CoPauseObject(destination.value()));
-            reject(bbt_co_await owner->Send("Fast", target, 2s), Code::Closed);
-            BOOST_REQUIRE(bbt_co_await app->CoResumeObject(destination.value()));
         }
 
         const auto same_name_hits = local_app->GetDispatcherStats().started_total;

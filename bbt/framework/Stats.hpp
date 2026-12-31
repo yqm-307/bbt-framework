@@ -46,7 +46,7 @@ struct KindInventory {
     /* StopIncomplete 与 UninstallIncomplete。 */
     std::size_t incomplete{0};
 
-    /* Created、Installing、Installed、Starting、Paused、Stopping、Uninstalling。 */
+    /* Created、Installing、Installed、Starting、Stopping、Uninstalling。 */
     std::size_t transitional{0};
 };
 
@@ -104,11 +104,11 @@ struct MailboxStats {
  * 每个已接纳请求最终只计入
  * completed_total（成功结果）或 error_total（错误结果或异常）之一；
  * cancelled_total 与 timed_out_total 是 error_total 的互斥子集。
- * 有序重放同样按结果计入成功或错误。拒绝计数按框架拒绝点统计：接纳前拒绝
+ * 拒绝计数按框架拒绝点统计：接纳前拒绝
  * 不计终态，接纳后拒绝仍计入 error_total。邮箱任务终态独立于请求终态。
  *
  * executing 仅统计已进入 method.invoke 且未退出的请求，peak_executing
- * 为其峰值，started_total 累计实际进入次数；排队、拒绝执行和有序重放
+ * 为其峰值，started_total 累计实际进入次数；排队和拒绝执行
  * 不计入。等待者超时或取消后，仍在运行的 handler 继续计入 executing。
  */
 struct ServiceDispatchStats {
@@ -129,7 +129,6 @@ struct ServiceDispatchStats {
     std::uint64_t rejected_overloaded_total{0};
     std::uint64_t rejected_closed_total{0};
     std::uint64_t rejected_invalid_total{0};
-    std::uint64_t ordered_replayed_total{0};
     std::uint64_t mailbox_enqueued_total{0};
     std::uint64_t mailbox_completed_total{0};
     std::uint64_t mailbox_failed_total{0};
@@ -164,7 +163,6 @@ struct DispatcherStats {
     std::uint64_t rejected_overloaded_total{0};
     std::uint64_t rejected_closed_total{0};
     std::uint64_t rejected_invalid_total{0};
-    std::uint64_t ordered_replayed_total{0};
     std::vector<ServiceDispatchStats> services;
 };
 

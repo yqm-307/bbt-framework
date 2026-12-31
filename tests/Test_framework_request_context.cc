@@ -1,12 +1,11 @@
 /**
  * RequestContext/RequestScope 受管上下文与出站期限语义测试。
  * 期限算术（缺省继承、显式取最小、无有限预算拒绝、已过期拒绝）经纯函数
- * ResolveCallDeadline 以注入时钟值确定性断言；序号绑定、I/O 发起与错误
+ * ResolveCallDeadline 以注入时钟值确定性断言；I/O 发起与错误
  * 先后经真实 Service 出站入口（CoServiceBase::call → _CallSend）在 CoApp
- * 测试缝上断言：缝发送计数与票据观测点（IsTicketSent / 下一次有效绑定
- * 可否成功）证明绑定水位。缺发送入口按层区分：宿主传输空（缝 rpc_send
- * 为空）失败在票据绑定之后；服务级发送入口未接线（Running App 热安装的
- * OnInstall 窗口，早于出站接线）失败在票据绑定之前。业务取消
+ * 测试缝上断言：缝发送计数与下行期限证明预算传播与短路。缺发送入口按层区分：
+ * 宿主传输空（缝 rpc_send 为空）与服务级发送入口未接线（Running App 热安装的
+ * OnInstall 窗口，早于出站接线）均返回 RuntimeUnavailable。业务取消
  * 由流程按 CoXxx 返回值决定，框架不提供
  * 单操作业务取消；协程等待结果按 coroutine 契约处理。
  * 全部确定性可测：不用 sleep 凑时序、无空断言。
@@ -32,7 +31,6 @@
 #include <bbt/framework/CoApp.hpp>
 #include <bbt/framework/CoRpc.hpp>
 #include <bbt/framework/CoService.hpp>
-#include <bbt/framework/OrderedSession.hpp>
 #include <bbt/framework/RequestContext.hpp>
 #include <bbt/framework/internal/CallOptionsAdapter.hpp>
 #include <bbt/framework/internal/CoAppSeam.hpp>
@@ -104,15 +102,13 @@ bbt::infra::rpc::Response ReplyFor(const bbt::infra::rpc::Request& env) {
 }
 
 /**
- * 缝发送记录仪：发送次数、下行期限与 fw.sequence 元数据，是旧注入点
- * io/seq 断言在真实出站入口上的等价观察点。记录与读取都沿同一受管协程
+ * 缝发送记录仪：发送次数与下行期限。记录与读取都沿同一受管协程
  * 顺序发生（bbt_co_await 沿当前协程同步执行），无需加锁。
  */
 struct SendProbe {
     int sends = 0;
     bool reply_ok = true;
     co::Deadline last_deadline{};
-    std::string last_sequence;
 
     fw::RpcSendAppFn Fn() {
         return [this](std::string_view,
@@ -121,9 +117,6 @@ struct SendProbe {
                    -> fw::result<bbt::infra::rpc::Response> {
             ++sends;
             last_deadline = o.deadline;
-            for (const auto& [k, v] : env.Metadata())
-                if (k == "fw.sequence")
-                    last_sequence = v;
             if (!reply_ok)
                 return fw::result<bbt::infra::rpc::Response>::err(fw::MakeError(
                     fw::ErrorCode::TransportError, "probe seam send failed"));
@@ -135,20 +128,17 @@ struct SendProbe {
 constexpr std::string_view kEchoTarget = "svc.echo";
 
 /**
- * 热安装探针在 OnInstall（出站接线前）发送一次带有序票据的调用；
+ * 热安装探针在 OnInstall（出站接线前）发送一次调用；
  * OnStart 只记录是否执行，供调用方区分安装与显式激活。
  */
 struct InstallObservation {
     SendProbe* seam = nullptr;
-    fw::OrderedSession* session = nullptr;
-    std::optional<fw::OrderedStamp> stamp;
     fw::CoRpcReq request;
 
     bool install_observed = false;
     bool start_observed = false;
     bool call_ok = false;
     fw::ErrorCode error_code{};
-    bool ticket_sent = false;
     int sends = 0;
 };
 
@@ -188,7 +178,6 @@ protected:
         if (!obs_)
             return fw::result<void>::ok();
         fw::CallOptions opt;
-        opt.ordered = obs_->stamp;
         auto out = [&] {
             fw::RequestScope scope(MakeCtx("prewire-oninstall",
                                            Clock::now() + std::chrono::seconds{30}));
@@ -198,7 +187,6 @@ protected:
         obs_->call_ok = static_cast<bool>(out);
         if (!out)
             obs_->error_code = out.error().code;
-        obs_->ticket_sent = obs_->session->IsTicketSent(*obs_->stamp);
         obs_->sends = obs_->seam->sends;
         return fw::result<void>::ok();
     }
@@ -334,17 +322,6 @@ bool RunInManagedCoroutine(F&& fn,
     }                                                      \
     static void name##_body()
 
-fw::OrderedGrant MakeGrant(const std::string& tag) {
-    fw::OrderedGrant g;
-    g.service = "svc." + tag;
-    g.actor_key = "actor." + tag;
-    g.producer_id = "producer." + tag;
-    g.producer_epoch = "pepoch." + tag;
-    g.receiver_epoch = "repoch." + tag;
-    g.peer_principal = "peer." + tag;
-    return g;
-}
-
 }
 
 BOOST_TEST_GLOBAL_FIXTURE(SchedulerFixture);
@@ -431,23 +408,14 @@ CO_TEST_CASE(top_level_requires_finite_deadline) {
     BOOST_REQUIRE(!r2);
     BOOST_CHECK(r2.error().code == fw::ErrorCode::InvalidArgument);
 
-    /**
-     * 真实入口：上下文无有限预算 → InvalidArgument；有序票据先于期限
-     * 校验就位，错误后票据仍未绑定、发送未发生。
-     */
+    /* 真实入口：上下文无有限预算 → InvalidArgument；发送未发生。 */
     auto probe = std::make_shared<SendProbe>();
     auto pa = InstallProbeApp(probe->Fn());
     BOOST_REQUIRE(pa.svc != nullptr);
-    auto session_r = fw::OrderedSession::Open(MakeGrant("f1a3"));
-    BOOST_REQUIRE(session_r);
-    auto session = session_r.value();
-    auto stamp_r = session->prepare();
-    BOOST_REQUIRE(stamp_r);
 
     auto req_r = fw::CoRpcReq::From(std::string{"probe"});
     BOOST_REQUIRE(req_r);
     fw::CallOptions opt;
-    opt.ordered = stamp_r.value();
     auto out = [&] {
         fw::RequestScope scope(MakeCtx("r-unbudgeted", co::Deadline::max()));
         return pa.svc->CallTo(kEchoTarget, req_r.value(), opt);
@@ -455,12 +423,10 @@ CO_TEST_CASE(top_level_requires_finite_deadline) {
     BOOST_REQUIRE(!out);
     BOOST_CHECK(out.error().code == fw::ErrorCode::InvalidArgument);
     BOOST_CHECK(probe->sends == 0);
-    BOOST_CHECK(!session->IsTicketSent(stamp_r.value()));
 }
 
 /**
- * 用例 4：已过期 → TimedOut，先于票据绑定与任何 I/O；水位不动（同一
- * 序号的下一次有效绑定可成功）。
+ * 用例 4：已过期 → TimedOut，先于任何 I/O。
  */
 CO_TEST_CASE(expired_returns_timedout_before_any_io) {
     const auto now = Clock::now();
@@ -477,23 +443,14 @@ CO_TEST_CASE(expired_returns_timedout_before_any_io) {
     BOOST_REQUIRE(!r2);
     BOOST_CHECK(r2.error().code == fw::ErrorCode::TimedOut);
 
-    /**
-     * 真实入口：过期 → TimedOut，缝发送零次、票据未绑定；随后同一票据
-     * 的有效调用成功——证明水位未因过期调用推进。
-     */
+    /* 真实入口：过期 → TimedOut，缝发送零次；随后有效调用成功。 */
     auto probe = std::make_shared<SendProbe>();
     auto pa = InstallProbeApp(probe->Fn());
     BOOST_REQUIRE(pa.svc != nullptr);
-    auto session_r = fw::OrderedSession::Open(MakeGrant("f1a4"));
-    BOOST_REQUIRE(session_r);
-    auto session = session_r.value();
-    auto stamp_r = session->prepare();
-    BOOST_REQUIRE(stamp_r);
 
     auto req_r = fw::CoRpcReq::From(std::string{"probe"});
     BOOST_REQUIRE(req_r);
     fw::CallOptions opt;
-    opt.ordered = stamp_r.value();
 
     auto expired_out = [&] {
         fw::RequestScope scope(
@@ -503,11 +460,7 @@ CO_TEST_CASE(expired_returns_timedout_before_any_io) {
     BOOST_REQUIRE(!expired_out);
     BOOST_CHECK(expired_out.error().code == fw::ErrorCode::TimedOut);
     BOOST_CHECK(probe->sends == 0);
-    BOOST_CHECK(!session->IsTicketSent(stamp_r.value()));
 
-    /**
-     * 下一次有效绑定：同一序号按序绑定并发送成功（水位未动）。
-     */
     auto ok_out = [&] {
         fw::RequestScope scope(
             MakeCtx("r-fresh", Clock::now() + std::chrono::seconds{30}));
@@ -515,7 +468,6 @@ CO_TEST_CASE(expired_returns_timedout_before_any_io) {
     }();
     BOOST_REQUIRE(ok_out);
     BOOST_CHECK(probe->sends == 1);
-    BOOST_CHECK(session->IsTicketSent(stamp_r.value()));
 }
 
 /**
@@ -625,106 +577,57 @@ BOOST_AUTO_TEST_CASE(layered_types_not_interchangeable) {
 }
 
 /**
- * 补充正路径：成功有序发送经真实出站入口完成——票据先绑定（fw.sequence
- * 元数据随 envelope 下行、票据标记已发送），期限继承值随发送下行；下一
- * 序号票据随后按水位依序绑定发送（正常有序发送，水位恰推进一格）。
+ * 补充正路径：成功发送经真实出站入口完成，期限继承值随发送下行。
  */
-CO_TEST_CASE(success_path_consumes_sequence_and_initiates_io) {
+CO_TEST_CASE(success_path_propagates_deadline_and_initiates_io) {
     auto probe = std::make_shared<SendProbe>();
     auto pa = InstallProbeApp(probe->Fn());
     BOOST_REQUIRE(pa.svc != nullptr);
 
-    auto session_r = fw::OrderedSession::Open(MakeGrant("f1a9"));
-    BOOST_REQUIRE(session_r);
-    auto session = session_r.value();
-    auto stamp1_r = session->prepare();
-    BOOST_REQUIRE(stamp1_r);
-    auto stamp2_r = session->prepare();
-    BOOST_REQUIRE(stamp2_r);
-
     const auto parent_d = Clock::now() + std::chrono::seconds{30};
     auto req_r = fw::CoRpcReq::From(std::string{"probe"});
     BOOST_REQUIRE(req_r);
 
-    fw::CallOptions opt1;
-    opt1.ordered = stamp1_r.value();
     auto out1 = [&] {
         fw::RequestScope scope(MakeCtx("p", parent_d));
-        return pa.svc->CallTo(kEchoTarget, req_r.value(), opt1);
+        return pa.svc->CallTo(kEchoTarget, req_r.value(), fw::CallOptions{});
     }();
     BOOST_REQUIRE(out1);
     BOOST_CHECK(probe->sends == 1);
-    BOOST_CHECK(session->IsTicketSent(stamp1_r.value()));
     BOOST_CHECK(probe->last_deadline == parent_d);
-    BOOST_CHECK(probe->last_sequence == "1");
 
-    /**
-     * 下一序号：按水位依序绑定并发送成功。
-     */
-    fw::CallOptions opt2;
-    opt2.ordered = stamp2_r.value();
     auto out2 = [&] {
         fw::RequestScope scope(MakeCtx("p", parent_d));
-        return pa.svc->CallTo(kEchoTarget, req_r.value(), opt2);
+        return pa.svc->CallTo(kEchoTarget, req_r.value(), fw::CallOptions{});
     }();
     BOOST_REQUIRE(out2);
     BOOST_CHECK(probe->sends == 2);
-    BOOST_CHECK(session->IsTicketSent(stamp2_r.value()));
-    BOOST_CHECK(probe->last_sequence == "2");
 }
 
 /**
- * 无发送入口（缝 rpc_send 为空）→ RuntimeUnavailable；票据绑定先于发送
- * 入口完成：失败后票据已标记已发送，且下一序号的有效绑定仍成功——水位
- * 已因绑定推进，而非因发送成功。
+ * 无发送入口（缝 rpc_send 为空）→ RuntimeUnavailable。
  */
-CO_TEST_CASE(missing_egress_entry_fails_after_ticket_binding) {
+CO_TEST_CASE(missing_egress_entry_returns_runtime_unavailable) {
     auto pa = InstallProbeApp(fw::RpcSendAppFn{});
     BOOST_REQUIRE(pa.svc != nullptr);
-
-    auto session_r = fw::OrderedSession::Open(MakeGrant("f1a-missing"));
-    BOOST_REQUIRE(session_r);
-    auto session = session_r.value();
-    auto stamp1_r = session->prepare();
-    BOOST_REQUIRE(stamp1_r);
-    auto stamp2_r = session->prepare();
-    BOOST_REQUIRE(stamp2_r);
 
     const auto parent_d = Clock::now() + std::chrono::seconds{30};
     auto req_r = fw::CoRpcReq::From(std::string{"probe"});
     BOOST_REQUIRE(req_r);
 
-    fw::CallOptions opt1;
-    opt1.ordered = stamp1_r.value();
-    auto out1 = [&] {
+    auto out = [&] {
         fw::RequestScope scope(MakeCtx("p", parent_d));
-        return pa.svc->CallTo(kEchoTarget, req_r.value(), opt1);
+        return pa.svc->CallTo(kEchoTarget, req_r.value(), fw::CallOptions{});
     }();
-    BOOST_REQUIRE(!out1);
-    BOOST_CHECK(out1.error().code == fw::ErrorCode::RuntimeUnavailable);
-    BOOST_CHECK(session->IsTicketSent(stamp1_r.value()));
-
-    /**
-     * 水位已推进的可再证观察：下一序号绑定成功（票据标记已发送）。
-     */
-    fw::CallOptions opt2;
-    opt2.ordered = stamp2_r.value();
-    auto out2 = [&] {
-        fw::RequestScope scope(MakeCtx("p", parent_d));
-        return pa.svc->CallTo(kEchoTarget, req_r.value(), opt2);
-    }();
-    BOOST_REQUIRE(!out2);
-    BOOST_CHECK(out2.error().code == fw::ErrorCode::RuntimeUnavailable);
-    BOOST_CHECK(session->IsTicketSent(stamp2_r.value()));
+    BOOST_REQUIRE(!out);
+    BOOST_CHECK(out.error().code == fw::ErrorCode::RuntimeUnavailable);
 }
 
 /**
- * 热装时只有 OnInstall 在服务级出站接线前执行；此时发送失败且不消耗票据。
- * 安装完成、显式启动后用同一张票据发送成功，证明接线前失败未推进水位。与
- * missing_egress_entry_fails_after_ticket_binding（宿主传输空、绑定后
- * 失败）构成相反对照。
+ * 热装时只有 OnInstall 在服务级出站接线前执行；此时发送失败（RuntimeUnavailable，sends==0）。
+ * 安装完成、显式启动后发送成功。
  */
-CO_TEST_CASE(unwired_service_sender_fails_before_ticket_binding) {
+CO_TEST_CASE(unwired_service_sender_fails_in_on_install) {
     auto probe = std::make_shared<SendProbe>();
     fw::AppOptions opts;
     opts.SetAppLimits({64, 64, 64, 64})
@@ -746,23 +649,15 @@ CO_TEST_CASE(unwired_service_sender_fails_before_ticket_binding) {
     BOOST_REQUIRE(started);
     BOOST_REQUIRE(app->State() == fw::AppState::Running);
 
-    auto session_r = fw::OrderedSession::Open(MakeGrant("f1a-prewire"));
-    BOOST_REQUIRE(session_r);
-    auto session = session_r.value();
-    auto stamp_r = session->prepare();
-    BOOST_REQUIRE(stamp_r);
-
     auto req_r = fw::CoRpcReq::From(std::string{"probe"});
     BOOST_REQUIRE(req_r);
 
     InstallObservation obs;
     obs.seam = probe.get();
-    obs.session = session.get();
-    obs.stamp = stamp_r.value();
     obs.request = req_r.value();
 
     /**
-     * 接线前（OnInstall 窗口）：RuntimeUnavailable、票据未绑定、发送计数 0。
+     * 接线前（OnInstall 窗口）：RuntimeUnavailable、发送计数 0。
      */
     EgressProbeSvc::ArmInstallObservation(&obs);
     auto installed = bbt_co_await app->CoInstallService<EgressProbeSvc>(
@@ -776,30 +671,23 @@ CO_TEST_CASE(unwired_service_sender_fails_before_ticket_binding) {
     BOOST_REQUIRE(obs.install_observed);
     BOOST_CHECK(!obs.call_ok);
     BOOST_CHECK(obs.error_code == fw::ErrorCode::RuntimeUnavailable);
-    BOOST_CHECK(!obs.ticket_sent);
     BOOST_CHECK(obs.sends == 0);
 
     BOOST_REQUIRE(bbt_co_await app->CoStartObject(installed_handle.value()));
     BOOST_CHECK(obs.start_observed);
     BOOST_CHECK(installed_handle.value().Info().value().state == fw::ObjectState::Running);
 
-    /**
-     * 接线后：同一票据（同序号）按序绑定并发送成功。
-     */
+    /* 接线后：调用发送成功。 */
     std::shared_ptr<void> owner;
     auto* svc = ManagedService<EgressProbeSvc>(*app, owner);
     BOOST_REQUIRE(svc != nullptr);
-    fw::CallOptions opt;
-    opt.ordered = stamp_r.value();
     auto retry = [&] {
         fw::RequestScope scope(
             MakeCtx("p", Clock::now() + std::chrono::seconds{30}));
-        return svc->CallTo(kEchoTarget, req_r.value(), opt);
+        return svc->CallTo(kEchoTarget, req_r.value(), fw::CallOptions{});
     }();
     BOOST_REQUIRE(retry);
     BOOST_CHECK(probe->sends == 1);
-    BOOST_CHECK(session->IsTicketSent(stamp_r.value()));
-    BOOST_CHECK(probe->last_sequence == "1");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

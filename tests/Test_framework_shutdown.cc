@@ -46,7 +46,7 @@
  * - run 返回码映射为受管任务 rc 约定：kExitOk/kExitStartFailed/kExitStopIncomplete。
  * - 入站接线：生产 InstallRpcAdmission 需 app.m_runtime（候选公开面无访问口），
  *   测试侧 admission 复刻器转发 DispatchInboundForTest（同纪律：同步派发门
- *   在可挂起动作前释放 + ValidateErrorAtBoundary 边界校验）。
+ *   在可挂起动作前释放 + ValidateErrorDetails 边界校验）。
  *
  * 与仓内既有单测一致：Boost.Test 经 included/unit_test.hpp 静态内嵌。
  */
@@ -89,7 +89,6 @@
  * 机器面（真实宿主/测试缝构造/有序类型/边界校验）显式走 internal 头。
  */
 #include <bbt/framework/internal/CoAppSeam.hpp>
-#include <bbt/framework/internal/ErrorDomainRule.hpp>
 #include "TestNetworkHostStub.hpp"
 #include "TestEngineFixture.hpp"
 
@@ -395,7 +394,7 @@ void InstallBudgetProbeHandler(const std::shared_ptr<fw::InfraHttpHost>& host,
                     fw::ErrorCode::RuntimeUnavailable, "test app unavailable"));
             auto reply = fw::DispatchInboundForTest(**app_slot, request);
             if (!reply) {
-                if (auto valid = fw::ValidateErrorAtBoundary(reply.error()); !valid)
+                if (auto valid = inf::ValidateErrorDetails(reply.error()); !valid)
                     reply = fw::result<inf::rpc::Response>::err(std::move(valid.error()));
                 g_inbound_error_code.store(
                     static_cast<int>(reply.error().code),
@@ -633,7 +632,7 @@ fw::AppOptions AppOpts(inf::NetworkLimits limits,
 
 /**
  * 测试侧入站接线复刻器：与生产 InstallRpcAdmission 同一纪律——同步派发门
- * 在任何可挂起动作之前释放，回复经 ValidateErrorAtBoundary 边界校验。
+ * 在任何可挂起动作之前释放，回复经 ValidateErrorDetails 边界校验。
  * 生产入口需要 app.m_runtime（候选公开面无访问口，见交接「公共缺口」），
  * 测试侧经 app 槽位转发 DispatchInboundForTest。
  */
@@ -654,7 +653,7 @@ void InstallAdmissionForTest(
                     fw::ErrorCode::RuntimeUnavailable, "test app unavailable"));
             auto reply = fw::DispatchInboundForTest(**app_slot, request);
             if (!reply) {
-                if (auto valid = fw::ValidateErrorAtBoundary(reply.error()); !valid)
+                if (auto valid = inf::ValidateErrorDetails(reply.error()); !valid)
                     return fw::result<inf::rpc::Response>::err(
                         std::move(valid.error()));
             }

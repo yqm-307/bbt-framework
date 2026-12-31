@@ -133,8 +133,6 @@ const char* AppStateName(fw::AppState s) {
         return "Starting";
     case fw::AppState::Running:
         return "Running";
-    case fw::AppState::Paused:
-        return "Paused";
     case fw::AppState::Stopping:
         return "Stopping";
     case fw::AppState::StopIncomplete:

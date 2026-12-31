@@ -66,7 +66,7 @@ struct RpcMethod : public bbt::co::CoRuntimeOnly {
 };
 
 /**
- * 单个服务实例的方法快照。发布后只读，变更时复制。
+ * 单个服务实例的方法快照；安装完成后只读。
  */
 class RpcMethodTable : public bbt::co::CoRuntimeOnly {
 public:
@@ -79,7 +79,6 @@ public:
      * 构建期追加：空名/重名 → std::invalid_argument（启动期暴露）。
      */
     void Add(RpcMethod m);
-    bool Remove(std::string_view name);
 
 private:
     std::vector<RpcMethod> m_methods;

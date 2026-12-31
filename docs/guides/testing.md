@@ -21,7 +21,7 @@
 注册面以 `tests/CMakeLists.txt` 与 `examples/*/CMakeLists.txt` 为准（不在本文复制计数，避免与源码漂移）：
 
 - `smoke` 包含快速单元和集成用例。`framework.core_assembly`、`framework.public_surface_clean` 标为 `smoke;unit`，`framework.inbound_http`、`framework.host_runtime` 标为 `smoke;integration`。
-- `framework.host_runtime` 用独立子进程执行公开宿主入口，在同一 TCP 会话验证双服务 RPC、单服务暂停／恢复／停止／卸载，以及热装服务显式激活和局部启动失败后的请求；同时核对退出码与物理回收。父进程分配并持有冲突端口；故障注入仅链接到探测目标，不使用外部服务。
+- `framework.host_runtime` 用独立子进程执行公开宿主入口，在同一 TCP 会话验证双服务 RPC、单服务停止／卸载，以及热装服务显式激活和局部启动失败后的请求；同时核对退出码与物理回收。父进程分配并持有冲突端口；故障注入仅链接到探测目标，不使用外部服务。
 - `framework.managed_tasks` 为 focused 单元测试：不配置监听、RPC 或观察队列，检查服务和组件的任务额度、异常归属、停止信号和未完成关闭的续等。`examples.component_services` 用同一示例程序与两份装配输入验证不同目标及共享／私有组件寿命。
 - `Test_framework_domain_and_observability` 注册 `framework.domain_*` 与 `framework.observability_*` 聚焦测试。各用例独立启动运行时；域边界、排空和基础观测用一名工作线程，竞争用一名及四名分别运行。不安装监控服务；基础观测在 `BBT_FRAMEWORK_ENABLE_DIAGNOSTICS=OFF` 和 `ON` 两种配置下运行。构建该目标后用 `--profile focused --regex '^framework\.(domain_|observability_)'` 运行。
 - `framework.component_resource` 保留不依赖后端的 Redis 组件寿命与热重载用例。若 `/usr/bin/redis-server` 可执行，同一入口还会启动独占的本地 Redis，验证两服务共享同一客户端实例，以及卸载 Redis 后同一 App 仍能接纳新的 V2 RPC 连接。缺少该二进制时，日志明确标记真实 Redis 部分未执行；组件寿命用例通过不代表 AC4 通过。
@@ -88,7 +88,7 @@ live 这类主动 SKIP 在选集阶段（`-LE live`）就排除，不靠事后�
 公共 API 面（`framework.rpc_surface`/`rpc_codec`）、生命周期与关闭门
 （`framework.coapp_lifecycle`/`close_gate`）、按键串行的并发、容量与关闭
 （`framework.actor_mailbox`）、真实 loopback 接线（`framework.inbound_http`/
-`ordered_ingress_rpc`/`rpc_xlang`/`rpc_matrix`）、资源装配与关闭收束
+`rpc_xlang`/`rpc_matrix`）、资源装配与关闭收束
 （`framework.resource_lifecycle`）。`framework.shutdown` 的长时排空语义
 属 integration 层，由 full profile/发布入口承担，不由 smoke 承担。
 

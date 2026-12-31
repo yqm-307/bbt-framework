@@ -18,7 +18,6 @@ from contextlib import closing
 import rpc_wire as wire
 
 NOT_FOUND = 11  # RPC_ERROR_CODE_NOT_FOUND in the pinned session_frame.proto.
-CLOSED = 4  # RPC_ERROR_CODE_CLOSED in the pinned session_frame.proto.
 
 
 class HostRuntimeTests(unittest.TestCase):
@@ -160,15 +159,12 @@ class HostRuntimeTests(unittest.TestCase):
         def check_ping(client, service, request_id, value):
             check_value(call(client, service, request_id), value)
 
-        def ordered_count(client, seq):
+        def serial_count(client, seq):
             schema = "bbt.rpc.positional/v1"
             return client.call(
-                "probe.ordered", "count", payload=struct.pack("<IBIi", 1, 2, 4, 7),
+                "probe.serial", "count", payload=struct.pack("<IBIi", 1, 2, 4, 7),
                 request_id=f"existing-{seq}", request_schema=schema, response_schema=schema,
-                budget_ms=1500, metadata=[("fw.producer_id", "existing-producer"),
-                                          ("fw.producer_epoch", "existing-origin"),
-                                          ("fw.receiver_epoch", "existing-destination"),
-                                          ("fw.sequence", str(seq))],
+                budget_ms=1500,
             )
 
         def check_rejected(client, service, request_id, code):
@@ -185,16 +181,10 @@ class HostRuntimeTests(unittest.TestCase):
                 self.assertNotEqual(client.handshake(expected_peer="host-runtime-probe"), 0)
                 check_ping(client, "probe.first", "first-before", 17)
                 check_ping(client, "probe.second", "second-before", 29)
-                check_value(ordered_count(client, 1), 1)
-                proc.stdin.write(b"p")
-                expect_line(b"first-paused")
-                check_rejected(client, "probe.first", "first-paused", CLOSED)
-                check_ping(client, "probe.second", "second-during-pause", 29)
-                proc.stdin.write(b"r")
-                expect_line(b"first-resumed")
-                check_ping(client, "probe.first", "first-resumed", 17)
+                check_value(serial_count(client, 1), 1)
                 proc.stdin.write(b"t")
                 expect_line(b"first-stopped")
+                check_rejected(client, "probe.first", "first-stopped", NOT_FOUND)
                 check_ping(client, "probe.second", "second-after-stop", 29)
                 proc.stdin.write(b"u")
                 expect_line(b"first-uninstalled")
@@ -213,11 +203,8 @@ class HostRuntimeTests(unittest.TestCase):
                     check_ping(client, "probe.second", "second-after-install", 29)
                     self.assertEqual(peer_calls, [], "Installed service sent a request to the peer")
                     proc.stdin.write(b"a")
-                    ticket = expect_line(b"ordered-ticket-sent=").split(b"=", 1)[1].decode()
                     expect_line(b"hot-started failed-phase=start")
                     self.assertEqual(len(peer_calls), 1)
-                    self.assertEqual(peer_calls[0]["request_id"], ticket)
-                    self.assertEqual(dict(peer_calls[0]["metadata"])["fw.sequence"], "1")
                     check_rejected(client, "probe.failed", "bad-failed", NOT_FOUND)
                     check_ping(client, "probe.hot", "hot-started", 41)
                     check_value(call(client, "probe.hot", "hot-outbound", "forward"), 29)
@@ -232,8 +219,8 @@ class HostRuntimeTests(unittest.TestCase):
                     expect_line(b"hot-uninstalled")
                     check_value(held.result(timeout=5), 29)
                     check_rejected(client, "probe.hot", "hot-after-uninstall", NOT_FOUND)
-                    check_value(ordered_count(client, 1), 1)
-                    check_value(ordered_count(client, 2), 2)
+                    check_value(serial_count(client, 2), 2)
+                    check_value(serial_count(client, 3), 3)
                     check_ping(client, "probe.second", "second-after-cleanup", 29)
             proc.stdin.write(b"s")
             tail, _ = proc.communicate(timeout=5)

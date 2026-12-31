@@ -45,8 +45,8 @@ driver ──V2 会话──▶ fixture(自有进程, 动态 loopback)
 ## 状态与退出码（本示例口径）
 
 - journal 的 `state=<int>` = `bbt::framework::AppState` 枚举序：
-  `4=Stopping`、`5=StopIncomplete`（收口未竟、保留 owner 可再推进）、
-  `6=Stopped`（收口完成）。
+  `3=Stopping`、`4=StopIncomplete`（收口未竟、保留 owner 可再推进）、
+  `5=Stopped`（收口完成）。
 - 退出码：`0`=按期优雅收口（`State()==Stopped` 且无 pending）；`2`=安装/启动
   失败；`3`=StopIncomplete 后在途 handler 迟到完成且逐对象收口完成；
   `4`=收口未竟；`5`=绑定不符/绑定超时；`6`=journal 打开失败；`90`=用法错误。
@@ -77,9 +77,9 @@ ctest --test-dir <build> -R '^examples\.lifecycle_matrix$' --output-on-failure
 | `r4-overloaded` | 容量满（2 项在途）时新请求 `Fast` | V2 错误 `error.code=7`（Overloaded）；该请求**未进 handler**（`Fast` 的 `handler_entered` journal 无 `r3-probe`）——耗尽即拒、不无界排队 |
 | `r4-recovered` | 放行后新探测请求 | `success=true`（容量恢复接纳，非原调用 retry） |
 | `r4-byte-limit` | 发送帧 body（8128B）> `NetworkLimits.max_body_bytes`（4096） | 解码边界拒绝：`SESSION_ERROR(ProtocolError)` 或 link 退役后的 EOF/reset（均算真实拒绝，读超时判失败）；随后正常请求仍成功（服务器健康） |
-| `r5-graceful` | 一次正常请求后 stdin `shutdown` | 退出码 0；journal `rc=0 state=6(Stopped) owner_closed=1 pending=0`；`resource_close` 恰一次且发生在最后一次 handler 事件**之后**（handler 排空后组件 OnStop 同步收口） |
-| `r5-shutdown-incomplete` | 在途 `Hold` 被闩扣住时 `shutdown`（CoStop 期限=300ms） | 进入 `AppState::StopIncomplete`（journal `state=5`）时 `pending≥1`、fixture 仍存活、CloseJournal 未被 OnStop（owner 保留）、新请求被拒（`served` 之外的任一拒绝形态）；退出码 3（迟到收尾）；放行后 `handler_resumed` 在 `resource_close` **之前**、终局 `pending=0 owner_closed=1`（迟到完成无 UAF） |
-| `r5-hard-kill` | 在途 `Hold` 被扣住时 supervisor `SIGKILL` | 进程 `rc=-9`；journal 含 `handler_entered`（未完成证据），**无** `event=shutdown`/`resource_close`/`state=6`——只标未完成/未知，**不称优雅完成** |
+| `r5-graceful` | 一次正常请求后 stdin `shutdown` | 退出码 0；journal `rc=0 state=5(Stopped) owner_closed=1 pending=0`；`resource_close` 恰一次且发生在最后一次 handler 事件**之后**（handler 排空后组件 OnStop 同步收口） |
+| `r5-shutdown-incomplete` | 在途 `Hold` 被闩扣住时 `shutdown`（CoStop 期限=300ms） | 进入 `AppState::StopIncomplete`（journal `state=4`）时 `pending≥1`、fixture 仍存活、CloseJournal 未被 OnStop（owner 保留）、新请求被拒（`served` 之外的任一拒绝形态）；退出码 3（迟到收尾）；放行后 `handler_resumed` 在 `resource_close` **之前**、终局 `pending=0 owner_closed=1`（迟到完成无 UAF） |
+| `r5-hard-kill` | 在途 `Hold` 被扣住时 supervisor `SIGKILL` | 进程 `rc=-9`；journal 含 `handler_entered`（未完成证据），**无** `event=shutdown`/`resource_close`/`state=5`——只标未完成/未知，**不称优雅完成** |
 
 journal 每行均带 `auth_state=unauthenticated_loopback`；`peer_principal` 来自真实
 transport（loopback 无认证 → 空串），不被 metadata 升级。
@@ -95,7 +95,7 @@ transport（loopback 无认证 → 空串），不被 metadata 升级。
   对象收口（`docs/architecture/framework-contract.md` §12.3，rpc_matrix
   `r8_shutdown_incomplete_late_completion` 实测可推进至 Stopped）。本 fixture
   的迟到路径另有编排：不再次 `CoStop`，经逐对象 `CoUninstall*` 完成收口，故
-  App 状态停留在 `StopIncomplete`（journal `state=5`），`pending=0` 与组件
+  App 状态停留在 `StopIncomplete`（journal `state=4`），`pending=0` 与组件
   OnStop 是收口完成的判定依据。
 - **SerialByKey / mailbox 容量维度未覆盖**：本示例只用 Concurrent，故
   `mailbox_capacity` 耗尽路径不在此切片（服务容量维度以 Concurrent 的

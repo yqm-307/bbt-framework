@@ -2,20 +2,6 @@
 
 namespace bbt::framework {
 
-template <auto MemberPtr>
-bbt_co_domain_only result<void> CoApp::PublishComponentMethod(const ObjectHandle& service, std::string_view role, std::string method_name) {
-    if (auto ctx = _CheckCoContext(); !ctx)
-        return ctx;
-    return _PublishComponentMethod(service, detail::MakeRoleMethod<MemberPtr>(role, std::move(method_name)));
-}
-
-template <auto MemberPtr, class Req, class Resp>
-bbt_co_domain_only result<void> CoApp::PublishComponentProtoMethod(const ObjectHandle& service, std::string_view role, std::string method_name) {
-    if (auto ctx = _CheckCoContext(); !ctx)
-        return ctx;
-    return _PublishComponentMethod(service, detail::MakeRoleMethod<MemberPtr, Req, Resp>(role, std::move(method_name)));
-}
-
 namespace detail {
 
 template <class T, class = void>

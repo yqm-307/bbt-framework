@@ -4,7 +4,6 @@
 
 #include <boost/scope/scope_exit.hpp>
 #include <bbt/coroutine/coroutine.hpp>
-#include <bbt/framework/internal/ErrorDomainRule.hpp>
 #include <bbt/infra/net/TcpClient.hpp>
 #include <bbt/infra/net/TcpServer.hpp>
 #include <bbt/infra/rpc/Client.hpp>
@@ -274,7 +273,7 @@ bbt_co_async result<rpc::Response> InfraHttpHost::RpcCall(
     auto release = boost::scope::make_scope_exit([&] { slot->Release(); });
     auto reply = bbt_co_await invoker->Call(target, request, options);
     if (!reply) {
-        if (auto valid = ValidateErrorAtBoundary(reply.error()); !valid)
+        if (auto valid = bbt::infra::ValidateErrorDetails(reply.error()); !valid)
             return result<rpc::Response>::err(std::move(valid.error()));
     }
     return reply;

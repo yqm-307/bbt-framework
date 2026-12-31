@@ -156,24 +156,6 @@ public:
     bbt_co_async result<void> CoUninstall(const ObjectHandle& handle, const LifecycleOptions& life = {});
 
     /**
-     * @brief 发布当前服务角色的位置编解码方法；重名不覆盖，请求接纳时锁定绑定代。
-     * 须在受管协程内使用；组件不因此获得独立地址。
-     */
-    template <auto MemberPtr>
-    bbt_co_domain_only result<void> PublishComponentMethod(const ObjectHandle& service, std::string_view role, std::string method_name);
-
-    /**
-     * @brief 发布当前服务角色的方法，schema 由 Req 和 Resp 的 protobuf descriptor 推导。
-     */
-    template <auto MemberPtr, class Req, class Resp>
-    bbt_co_domain_only result<void> PublishComponentProtoMethod(const ObjectHandle& service, std::string_view role, std::string method_name);
-
-    /**
-     * @brief 撤销当前实例的方法；新调用不再找到它，在途调用继续使用其快照。
-     */
-    bbt_co_domain_only result<void> UnpublishMethod(const ObjectHandle& service, std::string_view method_name);
-
-    /**
      * @brief 返回该实例的方法值快照，不持有服务、组件或活动方法表。
      */
     result<std::vector<PublishedMethodInfo>> PublishedMethods(const ObjectHandle& service) const;
@@ -185,22 +167,6 @@ public:
      * @return 启动失败保留该实例与诊断，不回退其他实例。
      */
     bbt_co_async result<void> CoStartObject(const ObjectHandle& handle, const LifecycleOptions& life = {});
-
-    /**
-     * @brief 封闭单实例新接纳并等待 OnPause 确认安全点；失败或超时不进入 Paused。
-     * @param handle Running 的服务或组件。
-     * @param life 暂停的绝对期限。
-     * @return 安全点确认成功或本次等待的实际错误。
-     */
-    bbt_co_async result<void> CoPauseObject(const ObjectHandle& handle, const LifecycleOptions& life = {});
-
-    /**
-     * @brief 恢复 Paused 实例；OnResume 成功后才重开接纳。
-     * @param handle Paused 的服务或组件。
-     * @param life 恢复的绝对期限。
-     * @return 恢复结果；失败不重开接纳。
-     */
-    bbt_co_async result<void> CoResumeObject(const ObjectHandle& handle, const LifecycleOptions& life = {});
 
     /**
      * @brief 通知单实例受管任务退出并排空任务、入站和回调，再停止实例及其联动子组件。
@@ -296,15 +262,6 @@ public:
         const bbt::co::WaitOptions& wait = {});
 
     /**
-     * @brief 安装接收端有序流授权。
-     *
-     * 仅允许在 CoStart 前调用；已启动后返回 Closed。service 必须已安装
-     * 且 ServiceOptions 启用有序入口，授权字段由调用方提供，不自动创建
-     * 未知服务或隐式放宽其他匹配条件。
-     */
-    bbt_co_domain_only result<void> grant_ordered_stream(OrderedGrant grant);
-
-    /**
      * @brief 默认宿主的实际绑定接入点（"host:port"）。
      *
      * 仅默认装配路径有值；未监听/测试缝 → 空串。
@@ -321,16 +278,6 @@ public:
      *         后续经 CoStartObject 恢复时将补齐尚未启动的网络相位）。
      */
     bbt_co_async result<void> CoStart(const LifecycleOptions& life = {});
-
-    /**
-     * @brief 受管协程暂停入口：对 Running 实例按逆拓扑执行 OnPause；非 Running 返回 InvalidArgument。
-     */
-    bbt_co_async result<void> CoPause(const LifecycleOptions& life = {});
-
-    /**
-     * @brief 受管协程恢复入口：对 Paused 实例按依赖拓扑执行 OnResume；非 Paused 返回 InvalidArgument。
-     */
-    bbt_co_async result<void> CoResume(const LifecycleOptions& life = {});
 
     /**
      * @brief 停止接收请求并等待在途请求结束，再依次清理服务、局部组件和应用级组件。
@@ -492,29 +439,18 @@ private:
         const std::type_info* ctype, std::string_view name,
         const ComponentOptions& placement) const;
 
-    enum class ObjectTransition {
-        Start,
-        Pause,
-        Resume
-    };
     struct StartProgress {
         std::vector<ObjectId> started;
         std::optional<Error> dependency_error;
     };
-    bbt_co_async result<void> _TransitionOne(const ObjectHandle& handle, const LifecycleOptions& life, ObjectTransition transition);
-    bbt_co_async result<void> _TransitionObject(const ObjectHandle& handle, bbt::co::Deadline deadline,
-                                                ObjectTransition transition, bool* dependency_rejected = nullptr,
-                                                bool allow_paused_users = false);
-    bbt_co_async result<ObjectKind> _BeginObjectTransition(const ObjectHandle& handle, ObjectTransition transition,
-                                                           const char* phase, bbt::co::Deadline deadline,
-                                                           bool& acquired, bool* dependency_rejected,
-                                                           bool allow_paused_users = false);
-    bbt_co_async result<void> _FinishObjectTransition(const ObjectHandle& handle, ObjectTransition transition,
-                                                      const char* phase, bbt::co::Deadline deadline,
-                                                      ObjectKind kind, result<void> outcome);
-    std::vector<ObjectHandle> _SnapshotTransitionBatch(ObjectTransition transition);
-    bbt_co_async result<void> _TransitionBatch(bbt::co::Deadline deadline, ObjectTransition transition,
-                                               StartProgress* startup = nullptr);
+    bbt_co_async result<void> _StartObject(const ObjectHandle& handle, bbt::co::Deadline deadline,
+                                           bool* dependency_rejected = nullptr);
+    bbt_co_async result<ObjectKind> _BeginObjectStart(const ObjectHandle& handle, bbt::co::Deadline deadline,
+                                                      bool& acquired, bool* dependency_rejected);
+    bbt_co_async result<void> _FinishObjectStart(const ObjectHandle& handle, bbt::co::Deadline deadline,
+                                                 ObjectKind kind, result<void> outcome);
+    std::vector<ObjectHandle> _SnapshotStartBatch();
+    bbt_co_async result<void> _StartBatch(bbt::co::Deadline deadline, StartProgress& startup);
     void _RecordLifecycleFailure(const ObjectId& id, std::uint64_t generation,
                                  const char* operation, const char* phase, const Error& error);
 
@@ -525,8 +461,6 @@ private:
      */
     bbt_co_async void _RollbackStart(const std::vector<ObjectId>& started,
                                      bbt::co::Deadline deadline) noexcept;
-    bbt_co_async result<void> _PauseImpl(const LifecycleOptions& life);
-    bbt_co_async result<void> _ResumeImpl(const LifecycleOptions& life);
     bbt_co_async result<void> _StopImpl(const LifecycleOptions& life);
 
     /**
@@ -542,11 +476,8 @@ private:
     result<void> _PublishDispatch();
     bbt_co_async result<void> _StartNetworkPhase(bbt::co::Deadline deadline);
     result<void> _PublishServiceLocked(const ObjectId& id, InboundDispatcher& dispatcher);
-    bbt_co_domain_only result<void> _PublishComponentMethod(const ObjectHandle& service, RpcMethod method);
-    result<detail::RegistryEntry*> _ResolvePublicationServiceLocked(const ObjectHandle& service) const;
     result<void> _ValidateRoleTypeLocked(const CoServiceBase& service, const TypeInfo* type_info,
                                          std::string_view role, const std::type_info& type) const;
-    void _ReplaceServiceMethodsLocked(const detail::RegistryEntry& service, std::shared_ptr<const RpcMethodTable> table);
     bbt_co_async bool _CloseNetwork(bbt::co::Deadline deadline, Error reason);
 
     /**

@@ -14,8 +14,6 @@
 #include <bbt/framework/HostRuntime.hpp>
 #include <bbt/framework/Route.hpp>
 #include <bbt/framework/CallOptions.hpp>
-#include <bbt/framework/OrderedTypes.hpp>
-#include <bbt/framework/OrderedSession.hpp>
 #include <bbt/framework/RequestContext.hpp>
 #include <bbt/framework/ExecutionPolicy.hpp>
 #include <bbt/framework/RpcMethods.hpp>

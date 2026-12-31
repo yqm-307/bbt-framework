@@ -7,7 +7,6 @@
 #include <vector>
 #include <boost/scope/scope_exit.hpp>
 #include <bbt/coroutine/coroutine.hpp>
-#include <bbt/framework/internal/ErrorDomainRule.hpp>
 #include <bbt/infra/net/TcpClient.hpp>
 #include <bbt/infra/net/TcpServer.hpp>
 
@@ -226,7 +225,7 @@ bbt_co_async void InfraHttpHost::_RunRpc(const std::shared_ptr<HandlerState>& st
                                                       "inbound rpc: handler failed"));
 
     /**
-     * 同步取队列、校验与 Actor 入队共用一把门，不能颠倒有序流。
+     * 同步取队列、校验与同键邮箱入队共用一把门，保持入站提交顺序。
      * 业务分发必须先调用 dispatched 解锁，再执行或等待方法。
      */
     {
@@ -286,7 +285,7 @@ bbt_co_async void InfraHttpHost::_RunRpc(const std::shared_ptr<HandlerState>& st
         return;
     if (!reply) {
         auto error = std::move(reply.error());
-        if (auto valid = ValidateErrorAtBoundary(error); !valid)
+        if (auto valid = bbt::infra::ValidateErrorDetails(error); !valid)
             error = std::move(valid.error());
         auto written = bbt_co_await item.reply->Fail(std::move(error));
 

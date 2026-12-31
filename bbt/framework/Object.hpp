@@ -108,27 +108,22 @@ enum class ObjectState {
     Running,
 
     /**
-     * 已拒新，等待暂停安全点确认。
-     */
-    Pausing,
-    /**
-     * OnPause 成功，拒新。
-     */
-    Paused,
-    /**
      * 收口进行中。
      */
     Stopping,
+
     /**
      * 收口完成。
      */
     Stopped,
+
     /**
      * OnInstall 或声明绑定失败；仍可 Find/卸载。
      */
     InstallFailed,
+
     /**
-     * OnStart/Pause/Resume 等运行期 hook 失败。
+     * OnStart 等运行期 hook 失败。
      */
     Failed,
 
@@ -183,10 +178,7 @@ enum class AppState {
      * 已启动，接纳安装/绑定操作。
      */
     Running,
-    /**
-     * Pause 成功，拒新。
-     */
-    Paused,
+
     /**
      * Stop 收口进行中。
      */
@@ -638,34 +630,11 @@ private:
 };
 
 /**
- * @brief 接收端有序流授权的服务级上限（OrderedIngress 的装配来源）。
- *
- * enabled=false 时三项上限必须为 0；enabled=true 时三项必须为有限正值，
- * 且只允许 SerialByKey 服务（执行策略见 ServiceOptions::SetExecution）。
- */
-struct OrderedIngressOptions {
-    bool enabled = false;
-    /**
-     * 最大授权流数。
-     */
-    std::size_t max_ordered_streams = 0;
-    /**
-     * 终态缓存条目上限。
-     */
-    std::size_t max_cached_results = 0;
-    /**
-     * 终态缓存字节上限。
-     */
-    std::size_t max_cached_result_bytes = 0;
-};
-
-/**
  * @brief Service 安装选项。
  *
  * 有 RPC 方法才要求 max_inflight > 0；Concurrent 不创建串行队列，
  * SerialByKey 要求 MaxSerialKeys > 0 且
- * SerialQueueCapacity > 0；有序入口只允许 SerialByKey，启用时三项上限
- * 均为有限正值，禁用时均为 0。
+ * SerialQueueCapacity > 0。
  */
 class ServiceOptions {
 public:
@@ -729,14 +698,6 @@ public:
     }
 
     /**
-     * @brief 接收端有序流授权上限（只允许 SerialByKey）。
-     */
-    ServiceOptions& SetOrderedIngress(OrderedIngressOptions o) {
-        m_ordered_ingress = o;
-        return *this;
-    }
-
-    /**
      * @brief 生命周期选项。
      */
     const LifecycleOptions& Life() const noexcept { return m_life; }
@@ -758,12 +719,6 @@ public:
     std::size_t SerialQueueCapacity() const noexcept {
         return m_serial_queue_capacity;
     }
-    /**
-     * @brief 有序入口授权上限。
-     */
-    const OrderedIngressOptions& OrderedIngress() const noexcept {
-        return m_ordered_ingress;
-    }
 
     /**
      * @brief 校验选项（执行策略矩阵，见类注释）。
@@ -781,7 +736,6 @@ private:
     std::size_t m_max_inflight = 0;
     std::size_t m_max_serial_keys = 0;
     std::size_t m_serial_queue_capacity = 0;
-    OrderedIngressOptions m_ordered_ingress;
 };
 
 /**

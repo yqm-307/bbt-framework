@@ -8,15 +8,15 @@
 - 强类型装配使用 `CoInstallService<S>` / `CoInstallComponent<C>`；动态装配使用 `RegisterServiceType` / `RegisterComponentType` 与 `CoCreateService` / `CoCreateComponent`。两路共用同一身份、容量及生命周期规则，不凭配置字符串推断 C++ 类型。`AppLimits` 的 `max_objects`、`max_bindings`、`max_observers`、`max_tasks` 分别限制登记、绑定、观察及任务。
 - **类型**定义可构造的对象与依赖，**实例名**用于本 App 查找，**实例 ID 与 generation**用于验证句柄。`FindService`、`FindComponent`、`FindObject` 查既有实例，不创建或激活实例。卸载后名称可复用，旧句柄不会指向新实例。
 - `ComponentScope::App` 组件可以显式共享，不指定 owner；`ComponentScope::Service` 必须指定本 App 中匹配代次的服务 owner，仅对该服务和符合范围的组件依赖可见。组件名查找受类型、作用域和 owner 约束；没有匹配项不自动跨作用域查找。可见性不是 C++ 所有权，受管实例最终仍由 Registry 管理。
-- 组件挂载与服务发布相互独立。`CoBindRole`、`CoUnbindRole` 在绑定发起方进入激活态之前把已登记组件接到使用者声明的角色；绑定验证角色、类型、作用域、额度和依赖环。对象进入 `Starting` / `Running` / `Pausing` / `Paused` 后绑定关系冻结，不支持运行期热换绑。未声明的能力不能仅靠安装组件变成外部调用入口。
+- 组件挂载与服务发布相互独立。`CoBindRole`、`CoUnbindRole` 在绑定发起方进入激活态之前把已登记组件接到使用者声明的角色；绑定验证角色、类型、作用域、额度和依赖环。对象进入 `Starting` / `Running` 后绑定关系冻结，不支持运行期热换绑。未声明的能力不能仅靠安装组件变成外部调用入口。
 
 ## 2. 协程生命周期与按实例热装
 
-- 装配、启动、暂停、恢复、停止和卸载在受管协程中执行。生命周期回调与观察者通知不在持 Registry 锁时调用。框架捕获 hook 的错误和异常并关联到实例、阶段和错误码。安装失败不发布服务；已登记的失败实例可查询及卸载。
-- 组件按依赖拓扑启动，关闭按依赖逆序。运行中安装的对象停在 `Installed`，先满足依赖再用 `CoStartObject` 激活。启动成功时仅向当前分发表加入该服务实例，并在状态提交为 `Running` 后开放接纳；启动失败保留该实例的诊断，不替换其他服务的分发记录、串行队列或有序状态。整 App 首启组合相同的实例转换，不将 App 状态当作每个实例就绪的证明。
-- 未启动、仍在启动、失败或已关门的源服务不能通过 `ServiceCaller` 发出新请求。源实例的状态和出站接线在同一 Registry 临界区核对，失败在绑定有序票据之前返回；就绪后的远程调用仍需要实际可用的网络出站通道。单实例暂停或关闭限制自己的接纳，卸载仅撤除该实例的发布。
+- 装配、启动、停止和卸载在受管协程中执行。生命周期回调与观察者通知不在持 Registry 锁时调用。框架捕获 hook 的错误和异常并关联到实例、阶段和错误码。安装失败不发布服务；已登记的失败实例可查询及卸载。
+- 组件按依赖拓扑启动，关闭按依赖逆序。运行中安装的对象停在 `Installed`，先满足依赖再用 `CoStartObject` 激活。启动成功时仅向当前分发表加入该服务实例，并在状态提交为 `Running` 后开放接纳；启动失败保留该实例的诊断，不替换其他服务的分发记录或串行队列。整 App 首启组合相同的实例转换，不将 App 状态当作每个实例就绪的证明。
+- 未启动、仍在启动、失败或已关门的源服务不能通过 `ServiceCaller` 发出新请求。源实例的状态和出站接线在同一 Registry 临界区核对，未激活前拒绝发送；就绪后的远程调用仍需要实际可用的网络出站通道。单实例关闭限制自己的接纳，卸载仅撤除该实例的发布。
 - 服务和组件可以在自己的 `OnStart` 中调用 `SpawnTask`，无需 RPC 或外部触发。提交即占配额，任务只在本次启动进入 `Running` 后执行；启动失败则撤销，旧 hook 或任务未退出时重试返回 `Overloaded`。不要在 `OnStart` 中等待这些任务。运行期间也可继续提交。
-- 整 App 启动回滚与正常停止都先关闭任务接纳、通知任务退出，再等待网络收口。`ObjectStopToken` 表示协作退出请求，不等于任务结束。暂停关新业务接纳并等待安全点；停止须等入站执行、任务和回调真实归还，再执行关闭 hook。未竟的停止或卸载保留 owner、待清理项及错误，后续以新期限续等，不伪报完成。
+- 整 App 启动回滚与正常停止都先关闭任务接纳、通知任务退出，再等待网络收口。`ObjectStopToken` 表示协作退出请求，不等于任务结束。停止须等入站执行、任务和回调真实归还，再执行关闭 hook。未竟的停止或卸载保留 owner、待清理项及错误，后续以新期限续等，不伪报完成。
 - `RequestShutdown()` 从任意线程仅发送幂等通知，不执行业务 hook、不等待。受管端用 `CoWaitShutdownRequest` 接收通知，再显式调用 `CoStop` 并检查 `State()`；`StopIncomplete` 不等于 `Stopped`。不能从会等待自身退出的本 App 入站处理或生命周期 hook 内执行 App 停机。`LifecycleOptions` 提供本轮绝对截止期限；同一轮各步骤共享预算。
 
 ## 3. 身份、观察与资源使用
@@ -27,9 +27,9 @@
 
 ### 3.1 必须实现的实际寿命规则
 
-1. 组件绑定关系在绑定发起方进入激活态（`Starting` / `Running` / `Pausing` / `Paused`）或存在在途 hook/任务时冻结，并通过 COW 不可变快照同步发布。服务/组件在受管协程内调用 `GetComponent<C>(role)` 在成功命中路径上不获取 Registry 全局锁、零堆分配返回 `result<C*>`（`CoService<Components...>` 在编译期校验 `C` 属于声明列表，运行期未绑定返回 `NotFound`，原生线程返回 `InvalidContext`）；返回的非拥有指针仅在受保护的生命周期 hook、RPC 或受管任务执行期间有效。
+1. 组件绑定关系在绑定发起方进入激活态（`Starting` / `Running`）或存在在途 hook/任务时冻结，并通过 COW 不可变快照同步发布。服务/组件在受管协程内调用 `GetComponent<C>(role)` 在成功命中路径上不获取 Registry 全局锁、零堆分配返回 `result<C*>`（`CoService<Components...>` 在编译期校验 `C` 属于声明列表，运行期未绑定返回 `NotFound`，原生线程返回 `InvalidContext`）；返回的非拥有指针仅在受保护的生命周期 hook、RPC 或受管任务执行期间有效。
 2. 控制面需要直接触发组件 `CoReload` 或观测终态时，通过 `CoApp::GetComponent<C>` 取得 `result<std::shared_ptr<C>>`；持有该强引用不阻塞 `CoStop`，对象关闭后调用其资源方法诚实返回 `Closed`。
-3. 只要存在处于激活态（`Starting` / `Running` / `Pausing` / `Paused`）的绑定使用者，拒绝单独 `CoPauseObject` 或 `CoStopObject` 目标组件（返回 `Overloaded`）；只要仍有未摘除的绑定边（除随宿主联动收口且宿主已完成 `stop_hook_done` 的私有组件外），拒绝 `CoUninstall`（返回 `Overloaded`）。
+3. 只要存在处于激活态（`Starting` / `Running`）的绑定使用者，拒绝单独 `CoStopObject` 目标组件（返回 `Overloaded`）；只要仍有未摘除的绑定边（除随宿主联动收口且宿主已完成 `stop_hook_done` 的私有组件外），拒绝 `CoUninstall`（返回 `Overloaded`）。
 4. 停服与服务联动卸载按逆拓扑保证组件寿命：先关闭新入站并等待在途 RPC 与受管任务退出、执行服务 `OnStop()`，再停止和销毁所绑定的组件。
 5. 配置或连接切换通过目标组件自身的强类型 `CoReload(...)` 完成；重载提交后组件经受保护的 `CoCommitReload(...)` 在 `Running` 状态下递增 `revision` 并向 `CoObserve` 派发 `ObjectEventKind::Reloaded` 事件（锁外执行，失败不派发）。
 
@@ -51,12 +51,12 @@
 
 ## 5. 服务方法与组件能力发布
 
-### 5.1 显式发布与撤销
+### 5.1 静态方法发布
 
 - 服务在 `kRpcMethods` 用 `RpcMethods(Method<...>, ...)` 或 `ProtoMethod` 显式列出自己的线上方法。组件可以仅通过绑定供内部使用；没有独立 RPC 地址。
-- 服务可在方法表用 `RoleMethod` / `RoleProtoMethod` 显式选取组件成员，或在受管协程中以服务句柄调用 `PublishComponentMethod` / `PublishComponentProtoMethod` 增量发布。描述包含**方法名、签名/schema、绑定角色与组件类型**。空名、角色/类型不符、执行额度不足及方法名冲突会拒绝；冲突不覆盖已有方法。同一角色发布的方法必须要求相同的组件类型；绑定时也受此约束，不依赖类型目录注册。`PublishedMethods` 返回值快照，不提供对象或表的所有权。
-- `UnpublishMethod` 仅撤除该实例的方法。撤销后新的方法查找返回 `NotFound`；已取得的方法快照不被就地改写，已持有的执行租约继续保护在途处理，撤销不等待或强杀旧请求。本地与远端请求在冻结绑定表上直接解析目标组件并校验运行态与封门状态；服务停服先排空全部执行租约再停止组件，因此不依赖按次组件借用租约。
-- 服务可以按请求键串行处理；键用于本地执行，不构成地址，也不创建额外受管实例。同键 handler 挂起时不让位；队列和在途处理有上限。不用同键后继处理来解除当前 handler 的等待。`OrderedSession` 的授权票据和接收端的有序校验属于可选 RPC 协议能力；不承诺跨进程重启的恰好一次。
+- 服务在方法表用 `RoleMethod` / `RoleProtoMethod` 显式选取组件成员，安装完成后方法表只读，不再支持运行期动态发布或撤销方法。描述包含**方法名、签名/schema、绑定角色与组件类型**。空名、角色/类型不符、执行额度不足及方法名冲突会在安装期拒绝；同一角色发布的方法必须要求相同的组件类型；绑定时也受此约束，不依赖类型目录注册。`PublishedMethods` 返回只读值快照，不提供对象或表的所有权。
+- 本地与远端请求在冻结绑定表上直接解析目标组件并校验运行态与封门状态；服务停服先排空全部执行租约再停止组件，因此不依赖按次组件借用租约。
+- 服务可以按请求键串行处理（`SerialByKey`）；键用于本地执行，不构成地址，也不创建额外受管实例。同键 handler 挂起时不让位；队列和在途处理有上限。不用同键后继处理来解除当前 handler 的等待。
 
 ### 5.2 内置资源的直接快照与热重载
 
@@ -73,7 +73,7 @@
 |---|---|
 | `GetEntityLifecycleStats(ObjectKind)` | 进程级 App、Service、Component 的累计构造、实际析构、存量和峰值。成功登记才计构造；停用或摘除不等于实际析构。 |
 | `CoApp::GetRegistryStats()` | 每 App 的互斥状态存量、活动绑定、执行租约、回调、观察者及累计失败。`hooks_in_flight` 已含 `active_exec_leases`，不能相加。 |
-| `CoApp::GetDispatcherStats()` | 每 App 的累计接纳与终态、每个当前发布服务的在途、执行及队列状态。排队、拒绝执行以及有序重放不计为进入 handler；调用方结束等待不代表 handler 已退出。撤下的服务晚到统计不会计到同名新实例。 |
+| `CoApp::GetDispatcherStats()` | 每 App 的累计接纳与终态、每个当前发布服务的在途、执行及队列状态。排队和拒绝执行不计为进入 handler；调用方结束等待不代表 handler 已退出。撤下的服务晚到统计不会计到同名新实例。 |
 | `GetRequestScopeStats()` | 请求上下文的活动协程、作用域、峰值与进入、退出计数。`CurrentRequestContext()` 读取当前受管请求，不在原生线程回落，也不替子协程隐式继承上下文。 |
 
 `PendingCleanup()` 与 `LifecycleFailures()` 提供有界诊断快照。可选 `BBT_FRAMEWORK_ENABLE_DIAGNOSTICS` 编译更细的短窗口关系采集，关闭时不编入采集点；非采样层不能推断缺失事实。`bbt::framework_diag_ext` 可对三层公开值快照做受限相关分析；核心不反向依赖它。只有确有来源的进程内 attempt 与代次才建立关联，不拿 wire 请求 ID、敏感正文或凭据补全观测。
