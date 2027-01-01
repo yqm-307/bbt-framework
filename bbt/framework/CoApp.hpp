@@ -332,7 +332,8 @@ private:
     bbt_co_async result<void> _EnsureHookSettled(
         const ObjectId& id, result<void> (ObjectBase::*hook)(bbt::co::Deadline),
         const char* op_name, bbt::co::Deadline deadline,
-        ObjectState incomplete_state);
+        ObjectState incomplete_state,
+        detail::ObserverEvents* deferred_events = nullptr);
 
     /**
      * 对象收口尾部：确认观察者已排空，再移除登记、派发事件并归还 owner。
@@ -383,14 +384,19 @@ private:
         const ObjectId& service_id,
         const std::vector<ObjectId>& started_components,
         const ObjectId& failing_id,
+        bool failing_entered_start,
         const Error& start_err,
-        bbt::co::Deadline deadline);
+        bbt::co::Deadline deadline,
+        detail::ObserverEvents deferred_events = {});
     bbt_co_async result<void> _StartObject(const ObjectHandle& handle, bbt::co::Deadline deadline,
-                                           bool* dependency_rejected = nullptr);
+                                           bool* dependency_rejected = nullptr,
+                                           bool* entered_start = nullptr,
+                                           detail::ObserverEvents* deferred_failure_events = nullptr);
     bbt_co_async result<ObjectKind> _BeginObjectStart(const ObjectHandle& handle, bbt::co::Deadline deadline,
                                                       bool& acquired, bool* dependency_rejected);
     bbt_co_async result<void> _FinishObjectStart(const ObjectHandle& handle, bbt::co::Deadline deadline,
-                                                 ObjectKind kind, result<void> outcome);
+                                                 ObjectKind kind, result<void> outcome,
+                                                 detail::ObserverEvents* deferred_failure_events = nullptr);
     std::vector<ObjectHandle> _SnapshotStartBatch();
     bbt_co_async result<void> _StartBatch(bbt::co::Deadline deadline, StartProgress& startup);
     void _RecordLifecycleFailure(const ObjectId& id, std::uint64_t generation,
@@ -446,9 +452,11 @@ private:
     bbt_co_async result<void> _DestroyComponent(const ObjectId& id,
                                                 bbt::co::Deadline deadline, bool uninstall = false, bool retain = false,
                                                 const ObjectId* cascade_owner_id = nullptr,
-                                                bool record_pending_on_busy = false);
+                                                bool record_pending_on_busy = false,
+                                                detail::ObserverEvents* deferred_events = nullptr);
     bbt_co_async result<void> _DrainObject(const ObjectId& id, bbt::co::Deadline deadline,
-                                           const char* operation, ObjectState incomplete);
+                                           const char* operation, ObjectState incomplete,
+                                           detail::ObserverEvents* deferred_events = nullptr);
     bbt_co_async void _FinishStop(const ObjectId& id, bbt::co::Deadline deadline);
 
     /**
@@ -456,7 +464,8 @@ private:
      */
     bbt_co_async void _AbortDestroy(const ObjectId& id, const char* operation,
                                     const char* phase, const Error& err,
-                                    ObjectState incomplete_state) noexcept;
+                                    ObjectState incomplete_state,
+                                    detail::ObserverEvents* deferred_events = nullptr) noexcept;
 
     result<void> _RegisterAppObject();
     void _SetAppStateLocked(AppState state) noexcept;

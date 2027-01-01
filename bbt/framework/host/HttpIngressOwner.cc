@@ -98,6 +98,11 @@ bbt_co_async result<void> InfraHttpHost::_ServeHttp(const std::shared_ptr<Handle
                     reason = *state->close_reason;
                     break;
                 }
+                if (state->http_owner_fault_for_test) {
+                    reason = std::move(*state->http_owner_fault_for_test);
+                    state->http_owner_fault_for_test.reset();
+                    break;
+                }
                 if (state->http_stop_accepting_requested && !state->http_server_sealed) {
                     stop_accepting = true;
                     state->http_server_sealed = true;
@@ -133,6 +138,7 @@ bbt_co_async result<void> InfraHttpHost::_ServeHttp(const std::shared_ptr<Handle
                     {
                         std::lock_guard<std::mutex> lock(state->mtx);
                         ready = state->close_reason.has_value() ||
+                                state->http_owner_fault_for_test.has_value() ||
                                 (state->http_stop_accepting_requested && !state->http_server_sealed) ||
                                 (state->http_drain_requested && !state->http_drained);
                     }
@@ -155,8 +161,10 @@ bbt_co_async result<void> InfraHttpHost::_ServeHttp(const std::shared_ptr<Handle
             reason = state->close_reason;
         else if (state->http_start)
             state->close_reason = reason;
+        if (state->close_reason)
+            _CloseRpcEgressSlot(state->rpc_egress);
     }
-    state->drain_waiter.Notify();
+    _NotifyAllOwners(state);
 
     if (server) {
         (void)server->Close(*reason);

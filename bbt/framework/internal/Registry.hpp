@@ -549,6 +549,12 @@ public:
     void SetObserverSubmitterForTest(ObserverSubmitter submitter);
 
     /**
+     * 原子推进状态并摘除/唤醒未完成的 start_gate，返回待派发观察事件快照。
+     */
+    ObserverEvents SetStateAndAbortStartGate(const ObjectId& id, ObjectState s,
+                                             std::optional<ObjectError> err = std::nullopt);
+
+    /**
      * 派发事件快照（按 id 查条目并 SetStateLocked → 锁外有界派发）。
      */
     bbt_co_async void CoSetStateAndDispatch(const ObjectId& id, ObjectState s,

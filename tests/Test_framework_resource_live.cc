@@ -1114,7 +1114,7 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
     }));
 
     /**
-     * 关闭收尾：CoApp::GetComponent 返回的强引用不阻塞 CoStop；CoStop 推进至
+     * 关闭收尾：CoApp::GetServiceComponent 返回的强引用不阻塞 CoStop；CoStop 推进至
      * Stopped 后同 owner 兄弟句柄命令如实失败（Closed）。
      */
     std::thread req([&app] { app->RequestShutdown(); });

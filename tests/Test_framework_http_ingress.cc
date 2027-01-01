@@ -46,6 +46,7 @@
 #include <bbt/framework/Framework.hpp>
 #include <bbt/framework/HostRuntime.hpp>
 #include <bbt/framework/internal/CoAppSeam.hpp>
+#include <bbt/framework/internal/InfraHttpHost.hpp>
 
 #include "TestEngineFixture.hpp"
 
@@ -274,6 +275,97 @@ protected:
     void OnConfigureHttp(http::Router& router) override {
         router.Get("/ping").Handle([this](http::Request&) -> http::Reply {
             return http::Text(200, m_opts.body);
+        });
+    }
+
+private:
+    Options m_opts;
+    friend class fw::detail::Registry;
+};
+
+class CountedStartStopComponent final : public fw::CoComponent {
+public:
+    struct Options {
+        std::shared_ptr<std::atomic<int>> start_calls;
+        std::shared_ptr<std::atomic<int>> stop_calls;
+    };
+    explicit CountedStartStopComponent(fw::detail::ConstructKey k, Options o)
+        : fw::CoComponent(k), m_opts(std::move(o)) {}
+
+protected:
+    ~CountedStartStopComponent() noexcept override = default;
+    bbt_co_async result<void> OnStart() override {
+        if (m_opts.start_calls)
+            m_opts.start_calls->fetch_add(1, std::memory_order_acq_rel);
+        return result<void>::ok();
+    }
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
+        if (m_opts.stop_calls)
+            m_opts.stop_calls->fetch_add(1, std::memory_order_acq_rel);
+        return result<void>::ok();
+    }
+
+private:
+    Options m_opts;
+    friend class fw::detail::Registry;
+};
+
+struct ReentrantThrowProbe {
+    std::weak_ptr<fw::CoApp> app;
+    std::shared_ptr<std::atomic<bool>> throw_on_copy;
+    std::shared_ptr<std::atomic<bool>> reentrant_find_ok;
+
+    ReentrantThrowProbe(std::weak_ptr<fw::CoApp> a,
+                        std::shared_ptr<std::atomic<bool>> toc,
+                        std::shared_ptr<std::atomic<bool>> rfo)
+        : app(std::move(a)), throw_on_copy(std::move(toc)), reentrant_find_ok(std::move(rfo)) {}
+
+    ReentrantThrowProbe(const ReentrantThrowProbe& other)
+        : app(other.app), throw_on_copy(other.throw_on_copy), reentrant_find_ok(other.reentrant_find_ok) {
+        if (auto locked = app.lock()) {
+            if (locked->FindService("throw_copy_svc"))
+                reentrant_find_ok->store(true, std::memory_order_release);
+        }
+        if (throw_on_copy && throw_on_copy->load(std::memory_order_acquire))
+            throw std::runtime_error("simulated router copy throw");
+    }
+
+    ReentrantThrowProbe(ReentrantThrowProbe&&) noexcept = default;
+};
+
+class ThrowingCopyHttpService final : public fw::CoService<CountedStartStopComponent> {
+public:
+    static constexpr std::string_view kServiceName = "throw_copy_svc";
+    struct Options {
+        std::weak_ptr<fw::CoApp> app;
+        std::shared_ptr<std::atomic<bool>> arm_throw_in_onstart;
+        std::shared_ptr<std::atomic<bool>> throw_on_copy;
+        std::shared_ptr<std::atomic<bool>> reentrant_find_ok;
+        std::shared_ptr<std::atomic<int>> start_calls;
+        std::shared_ptr<std::atomic<int>> stop_calls;
+    };
+    explicit ThrowingCopyHttpService(fw::detail::ConstructKey k, Options o)
+        : fw::CoService<CountedStartStopComponent>(k), m_opts(std::move(o)) {}
+
+protected:
+    ~ThrowingCopyHttpService() noexcept override = default;
+    bbt_co_async result<void> OnStart() override {
+        if (m_opts.start_calls)
+            m_opts.start_calls->fetch_add(1, std::memory_order_acq_rel);
+        if (m_opts.arm_throw_in_onstart && m_opts.arm_throw_in_onstart->load(std::memory_order_acquire))
+            m_opts.throw_on_copy->store(true, std::memory_order_release);
+        return result<void>::ok();
+    }
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
+        if (m_opts.stop_calls)
+            m_opts.stop_calls->fetch_add(1, std::memory_order_acq_rel);
+        return result<void>::ok();
+    }
+    void OnConfigureHttp(http::Router& router) override {
+        ReentrantThrowProbe probe(m_opts.app, m_opts.throw_on_copy, m_opts.reentrant_find_ok);
+        router.Get("/ping").Handle([probe](http::Request&) -> http::Reply {
+            (void)probe;
+            return http::Text(200, "recovered");
         });
     }
 
@@ -891,6 +983,7 @@ BOOST_AUTO_TEST_CASE(ac2_5_concurrent_uninstall_vs_hot_start_preserves_live_rout
     auto armed = std::make_shared<std::atomic<bool>>(true);
     auto uninstall_paused = std::make_shared<CoGate>();
     auto release_uninstall = std::make_shared<CoGate>();
+    auto wait_ok = std::make_shared<std::atomic<bool>>(false);
     auto guard = boost::scope::make_scope_exit([release_uninstall]() noexcept {
         release_uninstall->Open();
     });
@@ -911,10 +1004,10 @@ BOOST_AUTO_TEST_CASE(ac2_5_concurrent_uninstall_vs_hot_start_preserves_live_rout
         h_b = ExpectOk(bbt_co_await app->CoInstallService(std::move(b)), "install b");
         endpoint = app->BoundEndpoint();
 
-        fw::SetHttpPublishBuildHookForTest(*app, [armed, uninstall_paused, release_uninstall] {
+        fw::SetHttpPublishBuildHookForTest(*app, [armed, uninstall_paused, release_uninstall, wait_ok] {
             if (armed->exchange(false, std::memory_order_acq_rel)) {
                 uninstall_paused->Open();
-                (void)release_uninstall->Wait(5000ms);
+                wait_ok->store(release_uninstall->Wait(5000ms), std::memory_order_release);
             }
         });
     });
@@ -935,6 +1028,7 @@ BOOST_AUTO_TEST_CASE(ac2_5_concurrent_uninstall_vs_hot_start_preserves_live_rout
 
     release_uninstall->Open();
     uninstall_fut.get();
+    BOOST_CHECK(wait_ok->load(std::memory_order_acquire));
 
     const auto after_b = client.Request(endpoint, "GET", "/b/ping");
     BOOST_CHECK_EQUAL(after_b.status_code, 200);
@@ -988,6 +1082,159 @@ BOOST_AUTO_TEST_CASE(ac2_5_stale_http_snapshot_rejected_across_reinstall) {
 
         ExpectOkVoid(bbt_co_await app->CoStop(), "stop stale_snap");
     });
+}
+
+BOOST_AUTO_TEST_CASE(ac2_4_redundant_start_with_inflight_request_keeps_running) {
+    framework_test::TestEngineFixture fix;
+    HttpClientBox client;
+    std::shared_ptr<fw::CoApp> app;
+    std::string endpoint;
+    fw::ObjectHandle svc_h;
+    auto entered = std::make_shared<std::atomic<bool>>(false);
+    auto gate = std::make_shared<CoGate>();
+    auto guard = boost::scope::make_scope_exit([gate]() noexcept { gate->Open(); });
+
+    framework_test::RunNetworkCo([&] {
+        app = fw::MakeCoAppWithHostGateForTest(
+            BaseOptions().ListenHttp("127.0.0.1:0"), "redundant_start_inflight", fix.Gate());
+        fw::ServiceSpec<TaggedHttpService> svc("live_svc");
+        svc.SetOptions(fw::ServiceOptions{}
+                           .SetHttpPrefix("/live")
+                           .SetConfig(TaggedHttpService::Options{"ok", nullptr, entered, gate}));
+        svc_h = ExpectOk(bbt_co_await app->CoInstallService(std::move(svc)), "install live_svc");
+        ExpectOkVoid(bbt_co_await app->CoStart(), "start app");
+        endpoint = app->BoundEndpoint();
+    });
+
+    auto req_fut = std::async(std::launch::async, [&] {
+        return client.Request(endpoint, "GET", "/live/ping", 5000ms);
+    });
+    const auto wait_end = Clock::now() + 2000ms;
+    while (!entered->load(std::memory_order_acquire) && Clock::now() < wait_end)
+        std::this_thread::sleep_for(5ms);
+    BOOST_REQUIRE(entered->load(std::memory_order_acquire));
+
+    framework_test::RunNetworkCo([&] {
+        auto r = bbt_co_await app->CoStartObject(svc_h);
+        BOOST_CHECK(!r && r.error().code == ErrorCode::Closed);
+        BOOST_CHECK(ExpectOk(svc_h.Info(), "svc info").state == fw::ObjectState::Running);
+    });
+
+    gate->Open();
+    BOOST_CHECK_EQUAL(req_fut.get().status_code, 200);
+    BOOST_CHECK_EQUAL(client.Request(endpoint, "GET", "/live/ping").status_code, 200);
+
+    framework_test::RunNetworkCo([&] {
+        ExpectOkVoid(bbt_co_await app->CoStop(), "stop redundant_start_inflight");
+    });
+}
+
+BOOST_AUTO_TEST_CASE(ac2_4_router_copy_reentrancy_and_exception_compensation) {
+    framework_test::TestEngineFixture fix;
+    HttpClientBox client;
+    std::shared_ptr<fw::CoApp> app;
+    std::string endpoint;
+    fw::ObjectHandle svc_h;
+    auto arm_throw_in_onstart = std::make_shared<std::atomic<bool>>(true);
+    auto throw_on_copy = std::make_shared<std::atomic<bool>>(false);
+    auto reentrant_find_ok = std::make_shared<std::atomic<bool>>(false);
+    auto comp_starts = std::make_shared<std::atomic<int>>(0);
+    auto comp_stops = std::make_shared<std::atomic<int>>(0);
+    auto svc_starts = std::make_shared<std::atomic<int>>(0);
+    auto svc_stops = std::make_shared<std::atomic<int>>(0);
+
+    framework_test::RunNetworkCo([&] {
+        app = fw::MakeCoAppWithHostGateForTest(
+            BaseOptions().ListenHttp("127.0.0.1:0"), "router_copy_exc", fix.Gate());
+        ExpectOkVoid(bbt_co_await app->CoStart(), "start app");
+        endpoint = app->BoundEndpoint();
+
+        fw::ServiceSpec<ThrowingCopyHttpService> spec("throw_copy_svc");
+        spec.SetOptions(fw::ServiceOptions{}
+                            .SetHttpPrefix("/throw")
+                            .SetConfig(ThrowingCopyHttpService::Options{
+                                app, arm_throw_in_onstart, throw_on_copy, reentrant_find_ok,
+                                svc_starts, svc_stops}))
+            .AddComponent<CountedStartStopComponent>(
+                "c", CountedStartStopComponent::Options{comp_starts, comp_stops});
+        svc_h = ExpectOk(bbt_co_await app->CoInstallService(std::move(spec)), "install throw_copy_svc");
+
+        auto first = bbt_co_await app->CoStartObject(svc_h);
+        BOOST_CHECK(!first && first.error().code == ErrorCode::InternalError);
+        BOOST_CHECK(reentrant_find_ok->load(std::memory_order_acquire));
+        BOOST_CHECK_EQUAL(comp_starts->load(), 1);
+        BOOST_CHECK_EQUAL(svc_starts->load(), 1);
+        BOOST_CHECK_EQUAL(svc_stops->load(), 1);
+        BOOST_CHECK_EQUAL(comp_stops->load(), 1);
+
+        arm_throw_in_onstart->store(false, std::memory_order_release);
+        throw_on_copy->store(false, std::memory_order_release);
+        ExpectOkVoid(bbt_co_await app->CoStartObject(svc_h), "retry throw_copy_svc");
+        BOOST_CHECK_EQUAL(comp_starts->load(), 2);
+        BOOST_CHECK_EQUAL(svc_starts->load(), 2);
+    });
+
+    const auto resp = client.Request(endpoint, "GET", "/throw/ping");
+    BOOST_CHECK_EQUAL(resp.status_code, 200);
+    BOOST_CHECK_EQUAL(resp.body, "recovered");
+
+    framework_test::RunNetworkCo([&] {
+        ExpectOkVoid(bbt_co_await app->CoStop(), "stop router_copy_exc");
+    });
+}
+
+BOOST_AUTO_TEST_CASE(ac2_3_gateway_single_owner_fault_wakes_sibling_and_stops) {
+    for (const bool fault_http : {true, false}) {
+        framework_test::TestEngineFixture fix;
+        std::shared_ptr<fw::InfraHttpHost> host;
+        std::shared_ptr<fw::CoApp> app;
+        const std::string msg = fault_http ? "http-owner-fault" : "rpc-owner-fault";
+
+        framework_test::RunNetworkCo([&] {
+            auto opts = BaseOptions()
+                            .ListenHttp("127.0.0.1:0")
+                            .SetLocalIdentity("gw-fault");
+            host = std::make_shared<fw::InfraHttpHost>(
+                opts.NetworkLimits(),
+                bbt::infra::ListenAddress{},
+                opts.LocalIdentity(),
+                fw::detail::HostGate::OnRunFailure{},
+                nullptr,
+                fix.Gate(),
+                opts.ListenHttpAddr(),
+                true);
+            host->InstallHttpHandler([](bbt::infra::IncomingCallContext, bbt::infra::http::IncomingRequest) {
+                bbt::infra::http::Response r;
+                r.status_code = 200;
+                return bbt::infra::result<bbt::infra::http::Response>::ok(std::move(r));
+            });
+            app = fw::MakeCoAppForTest(opts, fw::CoAppSeam{host, {}, {}});
+            ExpectOkVoid(bbt_co_await app->CoStart(), "start gateway host");
+            BOOST_REQUIRE(host->has_http_server() && host->has_rpc_client());
+            BOOST_CHECK(!host->http_owner_released() && !host->rpc_owner_released());
+
+            auto err = fw::MakeError(ErrorCode::RuntimeUnavailable, msg);
+            if (fault_http)
+                host->InjectHttpOwnerFaultForTest(std::move(err));
+            else
+                host->InjectRpcOwnerFaultForTest(std::move(err));
+
+            const auto wait_end = Clock::now() + 2000ms;
+            while ((!host->http_owner_released() || !host->rpc_owner_released()) && Clock::now() < wait_end)
+                bbtco_sleep(5);
+            BOOST_CHECK(host->http_owner_released());
+            BOOST_CHECK(host->rpc_owner_released());
+            const auto close_reason = host->CloseReason();
+            BOOST_REQUIRE(close_reason.has_value());
+            BOOST_CHECK_EQUAL(close_reason->message, msg);
+
+            ExpectOkVoid(bbt_co_await app->CoStop(), "stop gateway after single-owner fault");
+            BOOST_CHECK(app->State() == fw::AppState::Stopped);
+            const auto retained = host->CloseReason();
+            BOOST_REQUIRE(retained.has_value());
+            BOOST_CHECK_EQUAL(retained->message, msg);
+        });
+    }
 }
 
 BOOST_AUTO_TEST_CASE(ac2_6_dual_listen_rejected_before_host_start) {

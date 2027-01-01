@@ -197,9 +197,15 @@ result<void> CoApp::_PublishHttp(const std::optional<ObjectId>& publish_service_
     if (!m_options.ListenHttpUri().has_value())
         return result<void>::ok();
 
+    struct HttpRouteSnapshot : public bbt::co::CoRuntimeOnly {
+        ObjectId id;
+        std::uint64_t generation = 0;
+        std::uint64_t dispatch_epoch = 0;
+        std::shared_ptr<const InboundDispatcher::ServiceDescription> desc;
+    };
+
     for (;;) {
-        bbt::infra::http::Router app_router;
-        bool has_any_route = false;
+        std::vector<HttpRouteSnapshot> snapshots;
         std::uint64_t snapshot_version = 0;
         std::function<void()> build_hook;
         {
@@ -225,23 +231,35 @@ result<void> CoApp::_PublishHttp(const std::optional<ObjectId>& publish_service_
                 auto desc_it = m_net->service_descriptions.find(id);
                 if (desc_it == m_net->service_descriptions.end() || !desc_it->second->has_http_routes)
                     continue;
-                const auto& desc = *desc_it->second;
-                bbt::infra::http::Router wrapped;
-                wrapped.Use(MakeServiceHttpGate(
-                    m_registry, id, e->generation, e->dispatch_epoch,
-                    desc.http_inflight, desc.options.MaxInflight()));
-                wrapped.Include("", desc.http_router);
-                app_router.Include(desc.options.HttpPrefix(), wrapped);
-                has_any_route = true;
+                snapshots.push_back({{}, id, e->generation, e->dispatch_epoch, desc_it->second});
             }
         }
 
+        /* 路由 Include 与 Build 涉及业务 std::function 拷贝，必须在 Registry 锁外执行并捕获异常。 */
         std::shared_ptr<const bbt::infra::http::ServerHandler> handler;
-        if (has_any_route) {
-            auto built = app_router.Build();
-            if (!built)
-                return result<void>::err(std::move(built.error()));
-            handler = std::make_shared<const bbt::infra::http::ServerHandler>(std::move(built.value()));
+        if (!snapshots.empty()) {
+            try {
+                bbt::infra::http::Router app_router;
+                for (const auto& snap : snapshots) {
+                    const auto& desc = *snap.desc;
+                    bbt::infra::http::Router wrapped;
+                    wrapped.Use(MakeServiceHttpGate(
+                        m_registry, snap.id, snap.generation, snap.dispatch_epoch,
+                        desc.http_inflight, desc.options.MaxInflight()));
+                    wrapped.Include("", desc.http_router);
+                    app_router.Include(desc.options.HttpPrefix(), wrapped);
+                }
+                auto built = app_router.Build();
+                if (!built)
+                    return result<void>::err(std::move(built.error()));
+                handler = std::make_shared<const bbt::infra::http::ServerHandler>(std::move(built.value()));
+            } catch (const std::exception& ex) {
+                return result<void>::err(MakeError(
+                    ErrorCode::InternalError, std::string("publish_http: route build failed: ") + ex.what()));
+            } catch (...) {
+                return result<void>::err(MakeError(
+                    ErrorCode::InternalError, "publish_http: route build threw non-standard exception"));
+            }
         }
         if (build_hook)
             build_hook();

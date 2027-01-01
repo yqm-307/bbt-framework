@@ -624,16 +624,15 @@ bbt_co_async void Registry::CoDispatchEvents(ObserverEvents events,
     }
 }
 
-bbt_co_async void Registry::CoSetStateAndDispatch(const ObjectId& id, ObjectState s,
-                                                  std::optional<ObjectError> err,
-                                                  std::optional<bbt::co::Deadline> deadline) {
+ObserverEvents Registry::SetStateAndAbortStartGate(const ObjectId& id, ObjectState s,
+                                                   std::optional<ObjectError> err) {
     ObserverEvents events;
     std::shared_ptr<RegistryEntry::StartGate> startup;
     {
         std::lock_guard<std::mutex> lk(m_mtx);
         auto* e = FindEntryLocked(id);
         if (!e)
-            return;
+            return {};
         const bool starting = e->state == ObjectState::Starting;
         events = SetStateLocked(*e, s, std::move(err));
         if (starting) {
@@ -645,6 +644,13 @@ bbt_co_async void Registry::CoSetStateAndDispatch(const ObjectId& id, ObjectStat
         startup->committed.store(s == ObjectState::Running, std::memory_order_release);
         startup->ready.Notify();
     }
+    return events;
+}
+
+bbt_co_async void Registry::CoSetStateAndDispatch(const ObjectId& id, ObjectState s,
+                                                  std::optional<ObjectError> err,
+                                                  std::optional<bbt::co::Deadline> deadline) {
+    auto events = SetStateAndAbortStartGate(id, s, std::move(err));
     bbt_co_await CoDispatchEvents(std::move(events), deadline);
 }
 

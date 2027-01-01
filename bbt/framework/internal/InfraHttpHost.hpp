@@ -54,6 +54,8 @@ public:
     bool rpc_server_closed() const;
     bool rpc_owner_released() const;
     bool http_owner_released() const;
+    void InjectHttpOwnerFaultForTest(bbt::infra::Error error);
+    void InjectRpcOwnerFaultForTest(bbt::infra::Error error);
 
     /**
      * 只在协程内经非拥有句柄转发；关闭时 owner 等待已接纳的调用退出。
@@ -144,7 +146,10 @@ private:
         bool http_drained{false};
         bool http_server_ready{false};
         bool http_server_sealed{false};
+        std::optional<bbt::infra::Error> http_owner_fault_for_test;
+        std::optional<bbt::infra::Error> rpc_owner_fault_for_test;
     };
+    static void _NotifyAllOwners(const std::shared_ptr<HandlerState>& state) noexcept;
     bbt_co_async result<void> _Start(bbt::co::Deadline deadline);
     bbt_co_async result<void> _WaitFor(bbt::co::Deadline deadline, const std::function<bool()>& ready,
                                        const char* timeout_message);

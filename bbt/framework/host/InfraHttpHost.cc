@@ -558,6 +558,29 @@ bbt_co_async result<void> InfraHttpHost::WaitHandlersDone(bbt::co::Deadline dead
     return m_state->rpc_done ? *m_state->rpc_done : result<void>::ok();
 }
 
+void InfraHttpHost::_NotifyAllOwners(const std::shared_ptr<HandlerState>& state) noexcept {
+    state->drain_waiter.Notify();
+    state->rpc_work.Notify();
+    state->rpc_stop.Notify();
+    state->http_stop.Notify();
+}
+
+void InfraHttpHost::InjectHttpOwnerFaultForTest(bbt::infra::Error error) {
+    {
+        std::lock_guard<std::mutex> lock(m_state->mtx);
+        m_state->http_owner_fault_for_test = std::move(error);
+    }
+    m_state->http_stop.Notify();
+}
+
+void InfraHttpHost::InjectRpcOwnerFaultForTest(bbt::infra::Error error) {
+    {
+        std::lock_guard<std::mutex> lock(m_state->mtx);
+        m_state->rpc_owner_fault_for_test = std::move(error);
+    }
+    m_state->rpc_stop.Notify();
+}
+
 void InfraHttpHost::Close(bbt::infra::Error reason) noexcept {
     {
         std::lock_guard<std::mutex> lock(m_state->mtx);
@@ -571,10 +594,7 @@ void InfraHttpHost::Close(bbt::infra::Error reason) noexcept {
 #endif
         _CloseRpcEgressSlot(m_state->rpc_egress);
     }
-    m_state->drain_waiter.Notify();
-    m_state->rpc_work.Notify();
-    m_state->rpc_stop.Notify();
-    m_state->http_stop.Notify();
+    _NotifyAllOwners(m_state);
 }
 
 bbt_co_async result<void> InfraHttpHost::CoWaitOwnersReleased(bbt::co::Deadline deadline) {

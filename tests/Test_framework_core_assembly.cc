@@ -3741,6 +3741,28 @@ CO_TEST_CASE(ac1_3_start_failure_rollback_vs_timeout_stop_incomplete) {
         auto b_h = AssemblyValue(app->FindServiceComponent<RollbackSealedComponent>(svc, "b"));
         auto a_owner = AssemblyValue(app->GetServiceComponent<RollbackSealedComponent>(svc, "a"));
 
+        auto obs_fired = std::make_shared<std::atomic<bool>>(false);
+        auto obs_a_sealed = std::make_shared<std::atomic<bool>>(false);
+        auto obs_spawn_closed = std::make_shared<std::atomic<bool>>(false);
+        auto obs_reload_closed = std::make_shared<std::atomic<bool>>(false);
+        auto tok = AssemblyValue(app->CoObserve(
+            app->Handle(), svc,
+            [a_h, a_owner, obs_fired, obs_a_sealed, obs_spawn_closed, obs_reload_closed](
+                const fw::ObjectStateEvent& ev) {
+                if (ev.state != fw::ObjectState::Failed && ev.state != fw::ObjectState::StopIncomplete)
+                    return;
+                obs_fired->store(true, std::memory_order_release);
+                auto ai = a_h.Info();
+                if (ai && ai.value().state == fw::ObjectState::StopIncomplete)
+                    obs_a_sealed->store(true, std::memory_order_release);
+                auto sp = a_owner->TrySpawn();
+                if (!sp && sp.error().code == ErrorCode::Closed)
+                    obs_spawn_closed->store(true, std::memory_order_release);
+                auto rl = bbt_co_await a_owner->TryReload();
+                if (!rl && rl.error().code == ErrorCode::Closed)
+                    obs_reload_closed->store(true, std::memory_order_release);
+            }));
+
         auto st = bbt_co_await app->CoStartObject(svc);
         BOOST_REQUIRE(!st);
         BOOST_CHECK_EQUAL(a_stops->load(), 0);
@@ -3748,6 +3770,11 @@ CO_TEST_CASE(ac1_3_start_failure_rollback_vs_timeout_stop_incomplete) {
         BOOST_CHECK(AssemblyValue(svc.Info()).state == fw::ObjectState::StopIncomplete);
         BOOST_CHECK(AssemblyValue(a_h.Info()).state == fw::ObjectState::StopIncomplete);
         BOOST_CHECK(AssemblyValue(b_h.Info()).state == fw::ObjectState::StopIncomplete);
+        BOOST_CHECK(obs_fired->load(std::memory_order_acquire));
+        BOOST_CHECK(obs_a_sealed->load(std::memory_order_acquire));
+        BOOST_CHECK(obs_spawn_closed->load(std::memory_order_acquire));
+        BOOST_CHECK(obs_reload_closed->load(std::memory_order_acquire));
+        BOOST_REQUIRE(bbt_co_await tok.CoRevoke());
 
         const auto wait_end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         while (!a_task_stopped->load(std::memory_order_acquire) && std::chrono::steady_clock::now() < wait_end)
@@ -3781,6 +3808,65 @@ CO_TEST_CASE(ac1_3_start_failure_rollback_vs_timeout_stop_incomplete) {
         BOOST_CHECK(app->PendingCleanup().empty());
         BOOST_CHECK_EQUAL(a_stops->load(), 1);
         BOOST_CHECK_EQUAL(b_stops->load(), 2);
+    }
+
+    /**
+     * (d) 热停后的服务重启时组件 B.OnStart 超时：所属服务虽仍为 Stopped，
+     *     也必须被同步提升为 StopIncomplete，防止 CoStopObject 误判已完成。
+     */
+    {
+        auto app = fw::CoApp::Create(MakeAppOptions());
+        BOOST_REQUIRE(bbt_co_await app->CoStart());
+        auto a_stops = std::make_shared<std::atomic<int>>(0);
+        auto b_gate = std::make_shared<CoGate>();
+        auto b_entered = std::make_shared<std::atomic<bool>>(false);
+        auto b_hang = std::make_shared<std::atomic<bool>>(false);
+        auto release_guard = boost::scope::make_scope_exit([b_gate]() noexcept {
+            b_gate->Open();
+        });
+
+        fw::ServiceSpec<PlainService> spec("restart_timeout_svc");
+        spec.AddSupportComponent<StartMatrixComponent>(
+                "a", StartMatrixComponent::Options{"a", nullptr, nullptr, nullptr, a_stops, nullptr})
+            .AddSupportComponent<StartMatrixComponent>(
+                "b", StartMatrixComponent::Options{"b", nullptr, b_gate, b_entered, nullptr, nullptr})
+            .BindComponent("b", "a", "a");
+        auto svc = AssemblyValue(bbt_co_await app->CoInstallService(std::move(spec)));
+        auto a_h = AssemblyValue(app->FindServiceComponent<StartMatrixComponent>(svc, "a"));
+        auto b_h = AssemblyValue(app->FindServiceComponent<StartMatrixComponent>(svc, "b"));
+
+        b_gate->Open();
+        BOOST_REQUIRE(bbt_co_await app->CoStartObject(svc));
+        BOOST_REQUIRE(bbt_co_await app->CoStopObject(svc));
+        BOOST_CHECK(AssemblyValue(svc.Info()).state == fw::ObjectState::Stopped);
+        const int stops_after_hot_stop = a_stops->load();
+
+        b_gate->open.store(false, std::memory_order_release);
+        b_entered->store(false, std::memory_order_release);
+        (void)b_hang;
+
+        auto short_life = fw::LifecycleOptions{}.SetDeadline(
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(80));
+        auto st = bbt_co_await app->CoStartObject(svc, short_life);
+        BOOST_REQUIRE(!st && st.error().code == ErrorCode::TimedOut);
+        BOOST_CHECK(b_entered->load(std::memory_order_acquire));
+        BOOST_CHECK(AssemblyValue(svc.Info()).state == fw::ObjectState::StopIncomplete);
+        BOOST_CHECK(AssemblyValue(a_h.Info()).state == fw::ObjectState::StopIncomplete);
+        BOOST_CHECK(AssemblyValue(b_h.Info()).state == fw::ObjectState::StopIncomplete);
+        BOOST_CHECK_EQUAL(a_stops->load(), stops_after_hot_stop);
+
+        b_gate->Open();
+        BOOST_REQUIRE(bbt_co_await app->CoStopObject(
+            svc, fw::LifecycleOptions{}.SetDeadline(
+                     std::chrono::steady_clock::now() + std::chrono::seconds(3))));
+        BOOST_CHECK(AssemblyValue(svc.Info()).state == fw::ObjectState::Stopped);
+        BOOST_CHECK(AssemblyValue(a_h.Info()).state == fw::ObjectState::Stopped);
+        BOOST_CHECK(AssemblyValue(b_h.Info()).state == fw::ObjectState::Stopped);
+        BOOST_CHECK(app->PendingCleanup().empty());
+        BOOST_CHECK_EQUAL(a_stops->load(), stops_after_hot_stop + 1);
+
+        BOOST_REQUIRE(bbt_co_await app->CoStop());
+        BOOST_CHECK(app->State() == fw::AppState::Stopped);
     }
 }
 
