@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "date": "2027-01-01",
+  "commit": "63a52f52947d34b5d4210c0f617d9a185e1d5c89",
+  "base": "76c5e4c8c002d3529718541ba600a05a079d3fb7",
+  "result": "pass",
+  "reviewer": "acpx reviewer",
+  "summary": "独立只读审查覆盖 76c5e4c..63a52f5（bbt/framework/ 下 9 个 __T*.hpp 补齐对应父头文件 #include，以及 CoApp.hpp、CoService.hpp、Component.hpp 补齐 <any>/<optional>/<utility> 直接依赖）。审查结论 PASS_WITH_NOTES：9 组双向包含均有 #pragma once 保护、声明顺序正确、符合 R-203，无新增内部头泄漏或无关改动；无 P0/P1/P2，仅记录 4 条存量 P3 直接依赖缺漏。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "acpx reviewer 核验 76c5e4c..63a52f5 完整 diff（12 个头文件，+22 行），判定 PASS_WITH_NOTES，无 P0/P1/P2，记录 4 条存量 R-302 P3 建议。",
+      "evidence": {
+        "reviewer": "acpx reviewer",
+        "scope": "76c5e4c..63a52f5 (12 headers in bbt/framework/)"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": [
+      {
+        "rule_id": "R-302",
+        "priority": "P3",
+        "path": "bbt/framework/Component.hpp",
+        "line": 90,
+        "summary": "使用 std::shared_ptr，建议补充 <memory>（存量直接依赖缺漏，非本次引入）。"
+      },
+      {
+        "rule_id": "R-302",
+        "priority": "P3",
+        "path": "bbt/framework/internal/Registry.hpp",
+        "line": 61,
+        "summary": "使用 std::any，建议补充 <any>（存量直接依赖缺漏，非本次引入）。"
+      },
+      {
+        "rule_id": "R-302",
+        "priority": "P3",
+        "path": "bbt/framework/internal/Registry.hpp",
+        "line": 147,
+        "summary": "使用 std::size_t，建议补充 <cstddef>（存量直接依赖缺漏，非本次引入）。"
+      },
+      {
+        "rule_id": "R-302",
+        "priority": "P3",
+        "path": "bbt/framework/internal/MethodTable.hpp",
+        "line": 76,
+        "summary": "使用 std::size_t，建议补充 <cstddef>（存量直接依赖缺漏，非本次引入）。"
+      }
+    ]
+  }
+}
