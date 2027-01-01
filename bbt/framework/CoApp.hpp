@@ -229,7 +229,7 @@ public:
     bbt_co_async result<void> CoStart(const LifecycleOptions& life = {});
 
     /**
-     * @brief 停止接收请求并等待在途请求结束，再依次清理服务、局部组件和应用级组件。
+     * @brief 停止接收请求并等待在途请求结束，再依次清理服务及其私有组件。
      * 服务按逆序停止，组件按依赖的逆序停止。
      *
      * @return 不在受管协程中返回 InvalidContext；已有生命周期操作在进行则返回 Overloaded。
@@ -416,8 +416,7 @@ private:
     _BorrowNetworkSource(bbt::co::Deadline deadline);
     bool _NeedsNetwork() const noexcept;
     result<void> _PublishDispatch();
-    result<void> _PublishHttp(const std::optional<ObjectId>& include_service_id = std::nullopt,
-                              const std::optional<ObjectId>& exclude_service_id = std::nullopt);
+    result<void> _PublishHttp(const std::optional<ObjectId>& publish_service_id = std::nullopt);
     bbt_co_async result<void> _StartNetworkPhase(bbt::co::Deadline deadline);
     result<void> _PublishServiceLocked(const ObjectId& id, InboundDispatcher& dispatcher);
     result<void> _ValidateRoleTypeLocked(const CoServiceBase& service, const TypeInfo* type_info,
@@ -439,9 +438,8 @@ private:
     result<void> _CheckCoContext() const;
 
     /**
-     * Stop 逆序收口：Service → scoped Component → App
-     * Component（后两者按依赖逆拓扑）。各分支独立推进，失败记
-     * LifecycleFailure 并继续。
+     * Stop 逆序收口：按安装逆序停止服务，并按依赖逆拓扑停止各服务的私有组件。
+     * 各分支独立推进，失败记 LifecycleFailure 并继续。
      */
     bbt_co_async void _StopAll(bbt::co::Deadline deadline);
 

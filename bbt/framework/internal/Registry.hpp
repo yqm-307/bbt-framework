@@ -181,6 +181,12 @@ struct RegistryEntry {
 
     /* 拒新 dispatch */
     bool gate_closed = false;
+
+    /* 不可逆卸载或安装回滚意图，阻止热停降级为 Stopped。 */
+    bool uninstall_required = false;
+
+    /* HTTP 路由快照是否已发布本服务（受 Registry::Mutex() 保护）。 */
+    bool http_published = false;
     /**
      * 诊断：收口相位
      */

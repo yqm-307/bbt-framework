@@ -1226,6 +1226,14 @@ result<RegistryEntry*> Registry::BeginDestroyLocked(std::string_view id, bool re
         return result<RegistryEntry*>::err(MakeError(ErrorCode::NotFound,
                                                      "BeginDestroy: object not found"));
 
+    if (retain && (e->uninstall_required ||
+                   e->state == ObjectState::InstallFailed ||
+                   e->state == ObjectState::Uninstalling ||
+                   e->state == ObjectState::UninstallIncomplete))
+        return result<RegistryEntry*>::err(MakeError(
+            ErrorCode::InvalidArgument,
+            "BeginDestroy: cannot retain an uninstalling or install-failed object"));
+
     if (e->kind == ObjectKind::Component) {
         if (!retain) {
             if (!e->bindings.empty()) {

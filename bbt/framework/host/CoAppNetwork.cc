@@ -13,6 +13,10 @@
 namespace bbt::framework {
 namespace {
 
+bool IsStopState(AppState state) noexcept {
+    return state == AppState::Stopping || state == AppState::StopIncomplete || state == AppState::Stopped;
+}
+
 /**
  * 构造单服务 HTTP 门禁中间件：不捕获裸 CoApp* 或 CoServiceBase*，只捕获
  * (reg, id, generation, dispatch_epoch) 与该服务持久化的在途计数。
@@ -189,50 +193,78 @@ result<void> CoApp::_PublishDispatch() {
     return result<void>::ok();
 }
 
-result<void> CoApp::_PublishHttp(const std::optional<ObjectId>& include_service_id,
-                                 const std::optional<ObjectId>& exclude_service_id) {
+result<void> CoApp::_PublishHttp(const std::optional<ObjectId>& publish_service_id) {
     if (!m_options.ListenHttpUri().has_value())
         return result<void>::ok();
 
-    bbt::infra::http::Router app_router;
-    bool has_any_route = false;
-    {
-        std::lock_guard lock(m_registry->Mutex());
-        const auto services = m_registry->ListIdsByKindLocked(ObjectKind::Service);
-        for (const auto& id : services) {
-            if (exclude_service_id && id == *exclude_service_id)
-                continue;
-            const auto* e = m_registry->FindEntryLocked(id);
-            if (!e || e->gate_closed)
-                continue;
-            const bool is_included = include_service_id && id == *include_service_id;
-            if (e->state != ObjectState::Running && !is_included)
-                continue;
-            auto desc_it = m_net->service_descriptions.find(id);
-            if (desc_it == m_net->service_descriptions.end() || !desc_it->second->has_http_routes)
-                continue;
-            const auto& desc = *desc_it->second;
-            bbt::infra::http::Router wrapped;
-            wrapped.Use(MakeServiceHttpGate(
-                m_registry, id, e->generation, e->dispatch_epoch,
-                desc.http_inflight, desc.options.MaxInflight()));
-            wrapped.Include("", desc.http_router);
-            app_router.Include(desc.options.HttpPrefix(), wrapped);
-            has_any_route = true;
+    for (;;) {
+        bbt::infra::http::Router app_router;
+        bool has_any_route = false;
+        std::uint64_t snapshot_version = 0;
+        std::function<void()> build_hook;
+        {
+            std::lock_guard lock(m_registry->Mutex());
+            if (IsStopState(m_state.load()))
+                return result<void>::ok();
+            snapshot_version = m_net->http_route_version;
+            build_hook = m_net->http_publish_build_hook_for_test;
+            if (publish_service_id) {
+                const auto* target = m_registry->FindEntryLocked(*publish_service_id);
+                if (!target || target->gate_closed ||
+                    (target->state != ObjectState::Starting && target->state != ObjectState::Running))
+                    return result<void>::err(MakeError(ErrorCode::Closed, "publish_http: service closed during start"));
+            }
+            const auto services = m_registry->ListIdsByKindLocked(ObjectKind::Service);
+            for (const auto& id : services) {
+                const auto* e = m_registry->FindEntryLocked(id);
+                if (!e || e->gate_closed)
+                    continue;
+                const bool is_included = publish_service_id && id == *publish_service_id;
+                if (!e->http_published && !is_included)
+                    continue;
+                auto desc_it = m_net->service_descriptions.find(id);
+                if (desc_it == m_net->service_descriptions.end() || !desc_it->second->has_http_routes)
+                    continue;
+                const auto& desc = *desc_it->second;
+                bbt::infra::http::Router wrapped;
+                wrapped.Use(MakeServiceHttpGate(
+                    m_registry, id, e->generation, e->dispatch_epoch,
+                    desc.http_inflight, desc.options.MaxInflight()));
+                wrapped.Include("", desc.http_router);
+                app_router.Include(desc.options.HttpPrefix(), wrapped);
+                has_any_route = true;
+            }
         }
-    }
 
-    if (!has_any_route) {
-        m_net->runtime->PublishHttp({});
+        std::shared_ptr<const bbt::infra::http::ServerHandler> handler;
+        if (has_any_route) {
+            auto built = app_router.Build();
+            if (!built)
+                return result<void>::err(std::move(built.error()));
+            handler = std::make_shared<const bbt::infra::http::ServerHandler>(std::move(built.value()));
+        }
+        if (build_hook)
+            build_hook();
+
+        std::shared_ptr<const bbt::infra::http::ServerHandler> old_http;
+        {
+            std::lock_guard lock(m_registry->Mutex());
+            if (IsStopState(m_state.load()))
+                return result<void>::ok();
+            if (m_net->http_route_version != snapshot_version)
+                continue;
+            if (publish_service_id) {
+                auto* target = m_registry->FindEntryLocked(*publish_service_id);
+                if (!target || target->gate_closed ||
+                    (target->state != ObjectState::Starting && target->state != ObjectState::Running))
+                    return result<void>::err(MakeError(ErrorCode::Closed, "publish_http: service closed before commit"));
+                target->http_published = true;
+                ++m_net->http_route_version;
+            }
+            old_http = m_net->runtime->PublishHttp(std::move(handler));
+        }
         return result<void>::ok();
     }
-
-    auto built = app_router.Build();
-    if (!built)
-        return result<void>::err(std::move(built.error()));
-    auto handler = std::make_shared<const bbt::infra::http::ServerHandler>(std::move(built.value()));
-    m_net->runtime->PublishHttp(std::move(handler));
-    return result<void>::ok();
 }
 
 bbt_co_async result<void> CoApp::_StartNetworkPhase(bbt::co::Deadline deadline) {
@@ -241,7 +273,7 @@ bbt_co_async result<void> CoApp::_StartNetworkPhase(bbt::co::Deadline deadline) 
         r = bbt_co_await m_net->host->Start(deadline);
     if (!r)
         return r;
-    m_net->network_published = true;
+    m_net->network_published.store(true, std::memory_order_release);
     return result<void>::ok();
 }
 

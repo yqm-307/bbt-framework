@@ -92,7 +92,8 @@ struct AppRuntimeState : public bbt::co::CoRuntimeOnly {
     void Publish(std::shared_ptr<InboundDispatcher> d);
     std::shared_ptr<InboundDispatcher> GetDispatcher() const;
 
-    void PublishHttp(std::shared_ptr<const bbt::infra::http::ServerHandler> handler);
+    std::shared_ptr<const bbt::infra::http::ServerHandler> PublishHttp(
+        std::shared_ptr<const bbt::infra::http::ServerHandler> handler);
     std::shared_ptr<const bbt::infra::http::ServerHandler> GetHttpHandler() const;
     bbt::infra::result<bbt::infra::http::Response> DispatchHttp(
         bbt::infra::IncomingCallContext context,

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <vector>
@@ -30,8 +32,12 @@ struct CoApp::NetworkState : public bbt::co::CoRuntimeOnly {
     /* 按实例保存描述直到卸载；表在安装完成后只读。 */
     std::map<ObjectId, std::shared_ptr<const InboundDispatcher::ServiceDescription>> service_descriptions;
 
-    /* 宿主启动与回滚阶段读写。 */
-    bool network_published{false};
+    /* HTTP 路由快照版本与构建测试屏障（受 Registry::Mutex() 保护；hook 在锁外调用）。 */
+    std::uint64_t http_route_version{0};
+    std::function<void()> http_publish_build_hook_for_test;
+
+    /* 宿主启动与回滚阶段读写；跨线程/协程借用读取需 acquire/release 同步。 */
+    std::atomic_bool network_published{false};
     std::atomic_bool network_needed{false};
 };
 

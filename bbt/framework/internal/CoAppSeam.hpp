@@ -94,4 +94,9 @@ bbt_co_domain_only std::shared_ptr<detail::Registry> RegistryForTest(const CoApp
  */
 bbt_co_domain_only std::shared_ptr<const bbt::infra::http::ServerHandler> HttpHandlerForTest(const CoApp& app);
 
+/**
+ * 注入 HTTP 路由发布构建完成后的测试屏障（锁外调用，仅框架测试使用）。
+ */
+bbt_co_domain_only void SetHttpPublishBuildHookForTest(CoApp& app, std::function<void()> hook);
+
 }

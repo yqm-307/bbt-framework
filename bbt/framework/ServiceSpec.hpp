@@ -113,7 +113,7 @@ public:
 
 private:
     detail::ServiceAssemblyPlan _TakePlan();
-    bool _Consumed() const noexcept { return m_consumed; }
+    bool _Consumed() const noexcept;
 
     detail::ServiceAssemblyPlan m_plan;
     bool m_consumed{false};
@@ -149,7 +149,7 @@ public:
 
 private:
     detail::ServiceAssemblyPlan _TakePlan();
-    bool _Consumed() const noexcept { return m_consumed; }
+    bool _Consumed() const noexcept;
 
     detail::ServiceAssemblyPlan m_plan;
     bool m_consumed{false};

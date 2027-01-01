@@ -1,6 +1,6 @@
 /**
  * 资源生命周期 live 验收：真实 Redis/MongoDB 后端经
- * CoInstallComponent<R>(name, Options) 装配进 CoApp（受管组件），
+ * ServiceSpec 装配为服务私有组件（受管组件），
  * service handler 在受管请求上下文（协程 + InboundDispatcher 注入的
  * RequestScope）内经 GetComponent<R>(name) 消费真实命令
  * 往返；RequestShutdown 后 CoStop 对资源同步收口到 Closed 终态。
@@ -27,7 +27,7 @@
  * CoStop 推进至 Stopped，组件销毁意味着其同步 OnStop 已落定
  * （Redis 只封口自己的 client；Mongo 按本轮停止期限等待物理回收）。IsClosed/IsReclaimed 只读
  * 观测口在对象销毁后不可读——旧「shutdown 后 IsClosed」断言映射为
- * 「控制面强引用观测窗口 + 销毁完成（FindComponent→NotFound）+
+ * 「控制面强引用观测窗口 + 销毁完成（FindService→NotFound）+
  * Mongo 兄弟句柄在 owner Close 后命令如实失败（只接受 Closed）」。
  */
 #define BOOST_TEST_MAIN
@@ -708,7 +708,7 @@ inline bool RunRedisCleanup(inf::redis::CoRedisCli& cli,
  * L-R1：redis 组件装配 → 控制面显式 Connect（协程上下文）→
  * service handler 内经 GetComponent 做真实 Set/Get/Ping 往返 →
  * RequestShutdown 后 CoStop 收口；控制面强引用不阻塞 CoStop，收口后
- * 组件销毁（FindComponent→NotFound），旧强引用观测到 IsClosed==true。
+ * 组件销毁（FindService→NotFound），旧强引用观测到 IsClosed==true。
  * 入站经 DispatchInboundForTest（InboundDispatcher+RequestScope 真实
  * 链路），不绕过 Dispatcher 直接调 handler。
  */
@@ -737,6 +737,7 @@ BOOST_AUTO_TEST_CASE(live_redis_resource_lifecycle) {
             .AddComponent<fw::RedisNetResource>("cache", fw::RedisNetResource::Options{}.SetAddress(address));
         auto svc_h = bbt_co_await app->CoInstallService(std::move(spec));
         BOOST_REQUIRE(svc_h);
+        BOOST_REQUIRE(bbt_co_await app->CoStart());
         auto cr = app->GetServiceComponent<fw::RedisNetResource>(svc_h.value(), "cache");
         BOOST_REQUIRE(cr);
         cli = std::move(cr).value();
@@ -911,6 +912,14 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
         rcfg.connect_timeout = std::chrono::milliseconds{5000};
         rcfg.socket_timeout = std::chrono::milliseconds{5000};
         rcfg.wait_queue_timeout = std::chrono::milliseconds{5000};
+        auto w0_cfg = rcfg;
+        if (w0_cfg.uri.find('?') == std::string::npos) {
+            if (!w0_cfg.uri.empty() && w0_cfg.uri.back() != '/')
+                w0_cfg.uri.push_back('/');
+            w0_cfg.uri += "?w=0";
+        } else {
+            w0_cfg.uri += "&w=0";
+        }
         fw::ServiceSpec<DocSvc> spec;
         spec.SetOptions(DocSvcOpts())
             .AddComponent<fw::MongoDbResource>("docs", fw::MongoDbResource::Options{}

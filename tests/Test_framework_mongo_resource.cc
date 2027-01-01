@@ -218,7 +218,6 @@ bbt_co_async int VerifySlowStop() {
         auto blocked = bbt_co_await app->CoUninstall(docs_comp);
         Check(!blocked && blocked.error().code == fw::ErrorCode::InvalidArgument, "direct Mongo uninstall must be rejected");
     }
-    RequireOk(bbt_co_await app->CoStopObject(user, fw::LifecycleOptions{}.SetDeadline(Clock::now() + 2s)), "stop Mongo user");
     auto named_db = Take(resource->Database("named"), "named database");
     auto default_db = Take(resource->DefaultDatabase(), "default database");
     auto named_coll = Take(resource->Collection("named", "items"), "named collection");

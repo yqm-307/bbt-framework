@@ -238,6 +238,11 @@ struct detail::CoAppTestAccess {
     bbt_co_domain_only static std::shared_ptr<const bbt::infra::http::ServerHandler> GetHttpHandler(const CoApp& app) {
         return app.m_net->runtime->GetHttpHandler();
     }
+
+    bbt_co_domain_only static void SetHttpPublishBuildHook(CoApp& app, std::function<void()> hook) {
+        std::lock_guard<std::mutex> lock(app.m_registry->Mutex());
+        app.m_net->http_publish_build_hook_for_test = std::move(hook);
+    }
 };
 
 bbt_co_domain_only std::shared_ptr<CoApp> MakeCoAppWithHostGateForTest(AppOptions options, std::string name,
@@ -813,7 +818,7 @@ bbt_co_async result<std::shared_ptr<bbt::infra::net::ISource>> CoApp::BorrowNetw
         return Source::err(MakeError(ErrorCode::Closed, "BorrowNetworkSource: app is stopping or stopped"));
     if (state != AppState::Running)
         return Source::err(MakeError(ErrorCode::RuntimeUnavailable, "BorrowNetworkSource: app is not running"));
-    if (!m_net->host || !m_net->network_published)
+    if (!m_net->host || !m_net->network_published.load(std::memory_order_acquire))
         return Source::err(MakeError(ErrorCode::RuntimeUnavailable, "BorrowNetworkSource: network host is not ready"));
     if (auto closed = m_net->host->CloseReason())
         return Source::err(std::move(*closed));
@@ -856,7 +861,7 @@ CoApp::_BorrowNetworkSource(bbt::co::Deadline deadline) {
     }
     if (auto closed = m_net->host->CloseReason())
         return Source::err(std::move(*closed));
-    if (m_net->host->UsesDefaultProtocolGate() && !m_net->network_published) {
+    if (m_net->host->UsesDefaultProtocolGate() && !m_net->network_published.load(std::memory_order_acquire)) {
         if (auto valid = _ValidateNetworkConfig(); !valid)
             return Source::err(std::move(valid.error()));
         if (auto started = bbt_co_await _StartNetworkPhase(deadline); !started)
@@ -890,7 +895,7 @@ bbt_co_async result<void> CoApp::CoStartObject(const ObjectHandle& handle, const
     const auto deadline = m_registry->ResolveDeadline(life);
 
     bool already_running_for_deferred_network = false;
-    if (m_net->host != nullptr && _NeedsNetwork() && !m_net->network_published) {
+    if (m_net->host != nullptr && _NeedsNetwork() && !m_net->network_published.load(std::memory_order_acquire)) {
         std::lock_guard lock(m_registry->Mutex());
         if (auto resolved = m_registry->ResolveHandleLocked(handle); resolved) {
             const auto* entry = resolved.value();
@@ -902,7 +907,7 @@ bbt_co_async result<void> CoApp::CoStartObject(const ObjectHandle& handle, const
     result<void> r = result<void>::ok();
     if (!already_running_for_deferred_network)
         r = bbt_co_await _StartServiceSubtree(handle, deadline);
-    if (r && m_net->host != nullptr && _NeedsNetwork() && !m_net->network_published) {
+    if (r && m_net->host != nullptr && _NeedsNetwork() && !m_net->network_published.load(std::memory_order_acquire)) {
         if (auto valid = _ValidateNetworkConfig(); !valid)
             return valid;
         if (auto started = bbt_co_await _StartNetworkPhase(deadline); !started)
@@ -936,18 +941,21 @@ bbt_co_async result<void> CoApp::_StartServiceSubtree(const ObjectHandle& servic
      */
     if (service_has_http && m_options.ListenHttpUri().has_value()) {
         bbt::infra::http::Router candidate;
-        std::lock_guard lock(m_registry->Mutex());
-        const auto services = m_registry->ListIdsByKindLocked(ObjectKind::Service);
-        for (const auto& id : services) {
-            const auto* e = m_registry->FindEntryLocked(id);
-            if (!e || e->gate_closed)
-                continue;
-            if (e->state != ObjectState::Running && id != service_id)
-                continue;
-            auto desc_it = m_net->service_descriptions.find(id);
-            if (desc_it == m_net->service_descriptions.end() || !desc_it->second->has_http_routes)
-                continue;
-            candidate.Include(desc_it->second->options.HttpPrefix(), desc_it->second->http_router);
+        {
+            std::lock_guard lock(m_registry->Mutex());
+            const auto services = m_registry->ListIdsByKindLocked(ObjectKind::Service);
+            for (const auto& id : services) {
+                const auto* e = m_registry->FindEntryLocked(id);
+                if (!e)
+                    continue;
+                const bool is_target = (id == service_id);
+                if (!is_target && (e->gate_closed || !e->http_published))
+                    continue;
+                auto desc_it = m_net->service_descriptions.find(id);
+                if (desc_it == m_net->service_descriptions.end() || !desc_it->second->has_http_routes)
+                    continue;
+                candidate.Include(desc_it->second->options.HttpPrefix(), desc_it->second->http_router);
+            }
         }
         if (auto built = candidate.Build(); !built)
             return result<void>::err(std::move(built.error()));
@@ -1033,6 +1041,8 @@ bbt_co_async result<ObjectKind> CoApp::_BeginObjectStart(const ObjectHandle& han
     const auto kind = entry->kind;
     if (kind != ObjectKind::Service && kind != ObjectKind::Component)
         return result<ObjectKind>::err(MakeError(ErrorCode::InvalidArgument, "expected a service or component instance"));
+    if (entry->uninstall_required)
+        return result<ObjectKind>::err(MakeError(ErrorCode::Closed, "start: object requires uninstall: " + handle.Id()));
     const bool retry = entry->state == ObjectState::Failed && entry->last_error && entry->last_error->phase == "start";
     const bool restart = entry->state == ObjectState::Stopped;
     if (!restart && (entry->gate_closed || (entry->state != ObjectState::Installed && !retry)))
@@ -1065,32 +1075,82 @@ bbt_co_async result<ObjectKind> CoApp::_BeginObjectStart(const ObjectHandle& han
 bbt_co_async result<void> CoApp::_FinishObjectStart(const ObjectHandle& handle, bbt::co::Deadline deadline,
                                                     ObjectKind kind, result<void> outcome) {
     const auto& id = handle.Id();
+    const bool on_start_succeeded = static_cast<bool>(outcome);
     if (kind == ObjectKind::Service) {
         bool has_http = false;
-        if (outcome) {
+        bool rpc_published = false;
+        std::string service_address;
+        if (on_start_succeeded) {
             std::lock_guard lock(m_registry->Mutex());
-            if (auto dispatcher = m_net->runtime->GetDispatcher())
+            if (const auto* entry = m_registry->FindEntryLocked(id))
+                service_address = entry->service_address;
+            if (auto dispatcher = m_net->runtime->GetDispatcher()) {
                 outcome = _PublishServiceLocked(id, *dispatcher);
+                rpc_published = static_cast<bool>(outcome);
+            }
             auto desc_it = m_net->service_descriptions.find(id);
             has_http = desc_it != m_net->service_descriptions.end() && desc_it->second->has_http_routes;
         }
-        if (outcome && has_http) {
-            outcome = _PublishHttp(id, std::nullopt);
-            if (!outcome) {
-                std::string service_address;
+        if (outcome && has_http)
+            outcome = _PublishHttp(id);
+        if (!outcome) {
+            if (rpc_published && !service_address.empty())
+                m_net->runtime->RemoveDispatch(service_address);
+            if (!on_start_succeeded) {
+                std::lock_guard lock(m_registry->Mutex());
+                if (auto* entry = m_registry->FindEntryLocked(id))
+                    static_cast<CoServiceBase*>(entry->object.get())->_BindNetwork({});
+            } else {
+                _RecordLifecycleFailure(id, handle.Generation(), "start", "publish", outcome.error());
+                std::shared_ptr<detail::RegistryEntry::StartGate> aborted_gate;
                 {
                     std::lock_guard lock(m_registry->Mutex());
-                    if (auto* entry = m_registry->FindEntryLocked(id))
-                        service_address = entry->service_address;
+                    if (auto* entry = m_registry->FindEntryLocked(id)) {
+                        static_cast<CoServiceBase*>(entry->object.get())->_BindNetwork({});
+                        entry->gate_closed = true;
+                        entry->start_hook_id = 0;
+                        aborted_gate = std::move(entry->start_gate);
+                    }
                 }
-                if (!service_address.empty())
-                    m_net->runtime->RemoveDispatch(service_address);
+                if (aborted_gate) {
+                    aborted_gate->committed.store(false, std::memory_order_release);
+                    aborted_gate->ready.Notify();
+                }
+                m_registry->RequestObjectTaskStop(id);
+                auto task_drain = bbt_co_await m_registry->DrainManagedTasks(id, deadline);
+                result<void> comp_stop = task_drain ? bbt_co_await _RunHookCo(id, &ObjectBase::OnStop, "stop", deadline) : task_drain;
+                bool still_busy = false;
+                {
+                    std::lock_guard lock(m_registry->Mutex());
+                    if (const auto* entry = m_registry->FindEntryLocked(id))
+                        still_busy = entry->hooks_in_flight > 0 || entry->managed_tasks_in_flight > 0;
+                }
+                if (!comp_stop || still_busy) {
+                    Error rb_err = !comp_stop ? comp_stop.error() : MakeError(ErrorCode::TimedOut, "start_rollback: compensating OnStop still in flight");
+                    _RecordLifecycleFailure(id, handle.Generation(), "start_rollback", "stop", rb_err);
+                    {
+                        std::lock_guard lock(m_registry->Mutex());
+                        if (auto* entry = m_registry->FindEntryLocked(id)) {
+                            entry->gate_closed = true;
+                            entry->destroy_phase = "start_rollback";
+                        }
+                    }
+                    bbt_co_await m_registry->CoSetStateAndDispatch(
+                        id, ObjectState::StopIncomplete, ObjectError{rb_err.code, "start_rollback", {}}, deadline);
+                    return outcome;
+                }
+                {
+                    std::lock_guard lock(m_registry->Mutex());
+                    if (auto* entry = m_registry->FindEntryLocked(id)) {
+                        entry->gate_closed = false;
+                        entry->stop_hook_done = false;
+                        entry->stop_signal.reset();
+                    }
+                }
+                bbt_co_await m_registry->CoSetStateAndDispatch(
+                    id, ObjectState::Failed, ObjectError{outcome.error().code, "start", {}}, deadline);
+                return outcome;
             }
-        }
-        if (!outcome) {
-            std::lock_guard lock(m_registry->Mutex());
-            auto* entry = m_registry->FindEntryLocked(id);
-            static_cast<CoServiceBase*>(entry->object.get())->_BindNetwork({});
         }
     }
     if (!outcome) {
@@ -1228,7 +1288,15 @@ bbt_co_async result<void> CoApp::CoStopObject(const ObjectHandle& handle, const 
         if (kind != ObjectKind::Service)
             return result<void>::err(MakeError(ErrorCode::InvalidArgument,
                                                "CoStopObject: direct component lifecycle is forbidden; stop the owning service"));
-        if (resolved.value()->state == ObjectState::Stopped)
+        const auto st = resolved.value()->state;
+        if (resolved.value()->uninstall_required ||
+            st == ObjectState::InstallFailed ||
+            st == ObjectState::Uninstalling ||
+            st == ObjectState::UninstallIncomplete)
+            return result<void>::err(MakeError(
+                ErrorCode::InvalidArgument,
+                "CoStopObject: service requires uninstall; finish with CoUninstall or CoStop"));
+        if (st == ObjectState::Stopped)
             return result<void>::ok();
     }
     const auto deadline = m_registry->ResolveShutdownDeadline(life);
@@ -1259,7 +1327,7 @@ bbt_co_async result<void> CoApp::_StopImpl(const LifecycleOptions& life) {
     const auto reason = MakeError(ErrorCode::Closed, "framework app stopped");
 
     if (m_net->host != nullptr) {
-        if (m_net->host->CloseReason() || (s == AppState::StopIncomplete && !m_net->network_published)) {
+        if (m_net->host->CloseReason() || (s == AppState::StopIncomplete && !m_net->network_published.load(std::memory_order_acquire))) {
             m_net->runtime->Release();
             if (!(bbt_co_await _CloseNetwork(deadline, reason))) {
                 _SetAppState(AppState::StopIncomplete);
@@ -1454,46 +1522,68 @@ bbt_co_async result<void> CoApp::_RollbackServiceSubtreeStart(
     const ObjectId& failing_id,
     const Error& start_err,
     bbt::co::Deadline deadline) {
-    bool hook_still_running = false;
+    bool retain_subtree_incomplete = false;
     {
         std::lock_guard lock(m_registry->Mutex());
         const auto* fe = m_registry->FindEntryLocked(failing_id);
-        if (fe && (fe->hooks_in_flight > 0 || fe->managed_tasks_in_flight > 0))
-            hook_still_running = true;
+        if (fe && (fe->hooks_in_flight > 0 || fe->managed_tasks_in_flight > 0 ||
+                   fe->state == ObjectState::StopIncomplete))
+            retain_subtree_incomplete = true;
     }
 
-    /**
-     * hook 超时仍在运行：禁止销毁或停止它可能正在访问的依赖。
-     * 封门、撤销任务接纳，并把整棵子树（含已启动兄弟组件）置为 StopIncomplete 供新 deadline 续等。
-     */
-    if (hook_still_running) {
-        m_registry->RequestObjectTaskStop(service_id);
+    auto seal_and_request_stop = [&](const Error& state_err,
+                                     const ObjectId& rec_id,
+                                     const char* rec_op,
+                                     const char* rec_phase,
+                                     const Error& rec_err) -> detail::ObserverEvents {
+        std::vector<ObjectId> targets;
+        std::unordered_set<ObjectId> seen;
+        const auto add_target = [&](const ObjectId& id) {
+            if (seen.insert(id).second)
+                targets.push_back(id);
+        };
+        add_target(service_id);
+        add_target(failing_id);
         for (const auto& cid : started_components)
-            m_registry->RequestObjectTaskStop(cid);
-        m_registry->RequestObjectTaskStop(failing_id);
+            add_target(cid);
+
+        std::vector<ObjectId> sealed_ids;
         detail::ObserverEvents events;
         {
             std::lock_guard lock(m_registry->Mutex());
-            const auto seal_incomplete = [&](const ObjectId& id) {
+            for (const auto& id : targets) {
                 auto* e = m_registry->FindEntryLocked(id);
-                if (!e)
-                    return;
+                if (!e || e->state == ObjectState::Stopped)
+                    continue;
                 e->gate_closed = true;
-                e->destroy_phase = "start_rollback";
-                auto ev = m_registry->SetStateLocked(
-                    *e, ObjectState::StopIncomplete, ObjectError{start_err.code, "start_rollback", {}});
-                events.insert(events.end(), ev.begin(), ev.end());
-            };
-            seal_incomplete(service_id);
-            if (failing_id != service_id)
-                seal_incomplete(failing_id);
-            for (const auto& cid : started_components) {
-                if (cid != failing_id && cid != service_id)
-                    seal_incomplete(cid);
+                if (e->state != ObjectState::StopIncomplete) {
+                    e->destroy_phase = "start_rollback";
+                    auto ev = m_registry->SetStateLocked(
+                        *e, ObjectState::StopIncomplete, ObjectError{state_err.code, "start_rollback", {}});
+                    events.insert(events.end(), ev.begin(), ev.end());
+                } else if (e->destroy_phase.empty()) {
+                    e->destroy_phase = "start_rollback";
+                }
+                sealed_ids.push_back(id);
             }
-            const auto* fe = m_registry->FindEntryLocked(failing_id);
-            m_registry->RecordFailure({failing_id, fe ? fe->generation : 0, "start", "start_rollback", start_err.code, std::chrono::system_clock::now(), {}});
+            const auto* re = m_registry->FindEntryLocked(rec_id);
+            m_registry->RecordFailure({rec_id, re ? re->generation : 0, rec_op, rec_phase, rec_err.code, std::chrono::system_clock::now(), {}});
         }
+
+        /**
+         * 先在锁内发布 gate_closed 再锁外通知 stop_signal，避免新提交任务漏收停止信号。
+         */
+        for (const auto& id : sealed_ids)
+            m_registry->RequestObjectTaskStop(id);
+        return events;
+    };
+
+    /**
+     * hook 超时仍在运行或补偿停止失败：禁止销毁或停止它可能正在访问的依赖。
+     * 先在锁内封门并置 StopIncomplete，再锁外通知已登记的任务退出信号。
+     */
+    if (retain_subtree_incomplete) {
+        auto events = seal_and_request_stop(start_err, failing_id, "start", "start_rollback", start_err);
         bbt_co_await m_registry->CoDispatchEvents(std::move(events), deadline);
         return result<void>::err(start_err);
     }
@@ -1507,18 +1597,7 @@ bbt_co_async result<void> CoApp::_RollbackServiceSubtreeStart(
     ComponentClosePass pass(deps);
     auto rollback_err = bbt_co_await pass.Run(*this, reverse_started, deadline, false, true, &service_id);
     if (rollback_err) {
-        detail::ObserverEvents events;
-        {
-            std::lock_guard lock(m_registry->Mutex());
-            if (auto* se = m_registry->FindEntryLocked(service_id)) {
-                se->gate_closed = true;
-                se->destroy_phase = "start_rollback";
-                events = m_registry->SetStateLocked(
-                    *se, ObjectState::StopIncomplete, ObjectError{rollback_err->code, "start_rollback", {}});
-            }
-            const auto* se = m_registry->FindEntryLocked(service_id);
-            m_registry->RecordFailure({service_id, se ? se->generation : 0, "start_rollback", "stop", rollback_err->code, std::chrono::system_clock::now(), {}});
-        }
+        auto events = seal_and_request_stop(*rollback_err, service_id, "start_rollback", "stop", *rollback_err);
         bbt_co_await m_registry->CoDispatchEvents(std::move(events), deadline);
     }
     return result<void>::err(start_err);
@@ -1595,7 +1674,7 @@ bbt_co_async void CoApp::_RollbackStart(const std::vector<ObjectId>& started,
         m_registry->RequestAllTaskStops();
         m_net->runtime->Release();
         const bool network_closed = bbt_co_await _CloseNetwork(deadline, MakeError(ErrorCode::Closed, "framework start rolled back"));
-        m_net->network_published = false;
+        m_net->network_published.store(false, std::memory_order_release);
         if (!network_closed) {
             _SetAppState(AppState::StopIncomplete);
             return;
@@ -2008,6 +2087,7 @@ bbt_co_async result<void> CoApp::_RollbackInstall(const std::vector<ObjectId>& c
         std::lock_guard lk(m_registry->Mutex());
         for (const auto& cid : comp_ids) {
             if (auto* ce = m_registry->FindEntryLocked(cid)) {
+                ce->uninstall_required = true;
                 m_registry->EndOpLocked(*ce);
                 if (!installed_components.count(cid)) {
                     ce->stop_hook_done = true;
@@ -2016,6 +2096,7 @@ bbt_co_async result<void> CoApp::_RollbackInstall(const std::vector<ObjectId>& c
             }
         }
         if (auto* se = m_registry->FindEntryLocked(service_id)) {
+            se->uninstall_required = true;
             se->state = ObjectState::InstallFailed;
             m_registry->EndOpLocked(*se);
             if (!service_installed) {
@@ -2137,18 +2218,19 @@ bbt_co_async result<ObjectHandle> CoApp::_InstallServicePlan(detail::ServiceAsse
         if (!seen_comp_bindings.emplace(b.subject_component, b.dep_role).second)
             return Installed::err(MakeError(ErrorCode::InvalidArgument, "InstallService: duplicate binding for component role '" + b.dep_role + "'"));
         if (comp_type_infos[sit->second]) {
-            const auto& subj_info = comp_type_infos[sit->second];
-            const DependencySpec* dep = nullptr;
-            for (const auto& d : subj_info->dependencies) {
-                if (d.role == b.dep_role) {
-                    dep = &d;
+            const auto subj_info = comp_type_infos[sit->second];
+            std::optional<std::size_t> dep_idx;
+            for (std::size_t di = 0; di < subj_info->dependencies.size(); ++di) {
+                if (subj_info->dependencies[di].role == b.dep_role) {
+                    dep_idx = di;
                     break;
                 }
             }
-            if (!dep)
+            if (!dep_idx)
                 return Installed::err(MakeError(ErrorCode::InvalidArgument, "InstallService: undeclared component role '" + b.dep_role + "'"));
-            if ((dep->cpp_type && *dep->cpp_type != *plan.components[tit->second].cpp_type) ||
-                (!dep->type_key.empty() && (!comp_type_infos[tit->second] || dep->type_key != comp_type_infos[tit->second]->type_key)))
+            const auto& dep = subj_info->dependencies[*dep_idx];
+            if ((dep.cpp_type && *dep.cpp_type != *plan.components[tit->second].cpp_type) ||
+                (!dep.type_key.empty() && (!comp_type_infos[tit->second] || dep.type_key != comp_type_infos[tit->second]->type_key)))
                 return Installed::err(MakeError(ErrorCode::InvalidArgument, "InstallService: target type mismatch for component role '" + b.dep_role + "'"));
         }
     }
@@ -2509,17 +2591,29 @@ bbt_co_async result<void> CoApp::_StopServicePhase(const ObjectId& id, bbt::co::
         auto* e = r.value();
         const auto service_address = e->service_address;
         e->destroy_phase = operation;
+        if (uninstall)
+            e->uninstall_required = true;
         m_registry->RevokeObserversOfLocked(id);
         auto ev = m_registry->SetStateLocked(*e, uninstall ? ObjectState::Uninstalling : ObjectState::Stopping);
         m_net->runtime->RemoveDispatch(service_address);
         auto desc_it = m_net->service_descriptions.find(id);
         has_http = desc_it != m_net->service_descriptions.end() && desc_it->second->has_http_routes;
+        if (e->http_published) {
+            e->http_published = false;
+            if (has_http)
+                ++m_net->http_route_version;
+        }
         lk.unlock();
         bbt_co_await m_registry->CoDispatchEvents(std::move(ev), deadline);
     }
 
-    if (has_http)
-        (void)_PublishHttp(std::nullopt, id);
+    if (has_http && !IsStopState(m_state.load())) {
+        if (auto pub = _PublishHttp(); !pub) {
+            bbt_co_await _AbortDestroy(id, operation, "publish_http", pub.error(), incomplete);
+            acquired = false;
+            return pub;
+        }
+    }
 
     if (auto r = bbt_co_await _DrainObject(id, deadline, operation, incomplete); !r) {
         acquired = false;
@@ -2618,6 +2712,7 @@ bbt_co_async bool CoApp::_CloseNetwork(bbt::co::Deadline deadline, Error reason)
         return true;
     if (!m_net->host->CloseReason())
         m_net->host->Close(std::move(reason));
+    m_net->network_published.store(false, std::memory_order_release);
     auto closed = bbt_co_await m_net->host->CoWaitOwnersReleased(deadline);
     if (closed)
         return true;
@@ -2696,6 +2791,10 @@ bbt_co_domain_only std::shared_ptr<detail::Registry> RegistryForTest(const CoApp
 
 bbt_co_domain_only std::shared_ptr<const bbt::infra::http::ServerHandler> HttpHandlerForTest(const CoApp& app) {
     return detail::CoAppTestAccess::GetHttpHandler(app);
+}
+
+bbt_co_domain_only void SetHttpPublishBuildHookForTest(CoApp& app, std::function<void()> hook) {
+    detail::CoAppTestAccess::SetHttpPublishBuildHook(app, std::move(hook));
 }
 
 }

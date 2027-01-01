@@ -3500,9 +3500,12 @@ CO_TEST_CASE(ac1_2_install_rollback_failure_retains_incomplete_then_resumes) {
     BOOST_CHECK(!dup_r && dup_r.error().code == ErrorCode::InvalidArgument);
 
     /**
-     * 清除 A.OnStop 失败并续等卸载，收口完成。
+     * 清除 A.OnStop 失败并验证 CoStopObject 不可降级半成品为 Stopped，随后 CoUninstall 收口完成。
      */
     a_fail_stop->store(false, std::memory_order_release);
+    auto bad_stop = bbt_co_await app->CoStopObject(svc.value());
+    BOOST_CHECK(!bad_stop && bad_stop.error().code == ErrorCode::InvalidArgument);
+    BOOST_CHECK(AssemblyValue(svc.value().Info()).state == fw::ObjectState::UninstallIncomplete);
     BOOST_REQUIRE(bbt_co_await app->CoUninstall(svc.value()));
     BOOST_CHECK(!app->FindService("rb_svc"));
     BOOST_CHECK(app->PendingCleanup().empty());
@@ -3518,6 +3521,117 @@ CO_TEST_CASE(ac1_2_install_rollback_failure_retains_incomplete_then_resumes) {
     auto ok = bbt_co_await app->CoInstallService(std::move(reinstall));
     BOOST_REQUIRE(ok);
     BOOST_REQUIRE(bbt_co_await app->CoStop());
+
+    /**
+     * App 处于 Running 时，安装回滚未完成的服务同样拒绝 CoStopObject 和 CoStartObject。
+     */
+    {
+        auto running_app = fw::CoApp::Create(MakeAppOptions());
+        BOOST_REQUIRE(bbt_co_await running_app->CoStart());
+        auto ra_fail_stop = std::make_shared<std::atomic<bool>>(true);
+        auto ra_stops = std::make_shared<std::atomic<int>>(0);
+        auto ra_uninstalls = std::make_shared<std::atomic<int>>(0);
+
+        fw::ServiceSpec<PlainService> rspec("rb_svc_running");
+        rspec.AddSupportComponent<InstallRollbackComponent>(
+                 "a", InstallRollbackComponent::Options{false, ra_fail_stop, ra_stops, ra_uninstalls})
+            .AddSupportComponent<InstallRollbackComponent>(
+                "b", InstallRollbackComponent::Options{true, nullptr, nullptr, nullptr})
+            .BindComponent("b", "a", "a");
+
+        auto rinstalled = bbt_co_await running_app->CoInstallService(std::move(rspec));
+        BOOST_REQUIRE(!rinstalled);
+        auto rsvc = running_app->FindService("rb_svc_running");
+        BOOST_REQUIRE(rsvc);
+        BOOST_CHECK(AssemblyValue(rsvc.value().Info()).state == fw::ObjectState::UninstallIncomplete);
+
+        ra_fail_stop->store(false, std::memory_order_release);
+        auto rstop = bbt_co_await running_app->CoStopObject(rsvc.value());
+        BOOST_CHECK(!rstop && rstop.error().code == ErrorCode::InvalidArgument);
+        BOOST_CHECK(AssemblyValue(rsvc.value().Info()).state == fw::ObjectState::UninstallIncomplete);
+
+        auto rstart = bbt_co_await running_app->CoStartObject(rsvc.value());
+        BOOST_CHECK(!rstart && rstart.error().code == ErrorCode::Overloaded);
+        BOOST_CHECK(AssemblyValue(rsvc.value().Info()).state == fw::ObjectState::UninstallIncomplete);
+
+        BOOST_REQUIRE(bbt_co_await running_app->CoUninstall(rsvc.value()));
+        BOOST_CHECK(!running_app->FindService("rb_svc_running"));
+        BOOST_CHECK_EQUAL(ra_stops->load(), 2);
+        BOOST_CHECK_EQUAL(ra_uninstalls->load(), 1);
+        BOOST_REQUIRE(bbt_co_await running_app->CoStop());
+    }
+}
+
+namespace {
+
+class RollbackSealedComponent final : public fw::CoComponent {
+public:
+    struct Options {
+        std::shared_ptr<std::atomic<bool>> fail_stop;
+        std::shared_ptr<std::atomic<int>> stop_calls;
+        std::shared_ptr<std::atomic<bool>> task_started;
+        std::shared_ptr<std::atomic<bool>> task_stopped;
+        std::shared_ptr<std::atomic<RollbackSealedComponent*>> instance_out;
+    };
+    explicit RollbackSealedComponent(fw::detail::ConstructKey k, Options o)
+        : fw::CoComponent(k), m_opts(std::move(o)) {
+        if (m_opts.instance_out)
+            m_opts.instance_out->store(this, std::memory_order_release);
+    }
+
+    result<void> TrySpawn() {
+        return SpawnTask("probe-after-seal", [](fw::ObjectStopToken) {});
+    }
+
+    bbt_co_async result<void> TryReload() {
+        return bbt_co_await CoCommitReload([] {}, {}, std::chrono::steady_clock::now() + std::chrono::seconds(1));
+    }
+
+protected:
+    ~RollbackSealedComponent() noexcept override = default;
+    bbt_co_async result<void> OnStart() override {
+        if (m_opts.task_started && m_opts.task_stopped) {
+            auto started = m_opts.task_started;
+            auto stopped = m_opts.task_stopped;
+            return SpawnTask("hold-until-seal", [started, stopped](fw::ObjectStopToken token) {
+                started->store(true, std::memory_order_release);
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (!token.IsStopRequested() && std::chrono::steady_clock::now() < deadline)
+                    bbtco_sleep(5);
+                if (token.IsStopRequested())
+                    stopped->store(true, std::memory_order_release);
+            });
+        }
+        return result<void>::ok();
+    }
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
+        if (m_opts.stop_calls)
+            m_opts.stop_calls->fetch_add(1, std::memory_order_acq_rel);
+        if (m_opts.fail_stop && m_opts.fail_stop->load(std::memory_order_acquire))
+            return result<void>::err(fw::MakeError(ErrorCode::InternalError, "rollback stop failed"));
+        return result<void>::ok();
+    }
+
+private:
+    Options m_opts;
+    friend class fw::detail::Registry;
+};
+
+class FailOnStartService final : public fw::CoService<> {
+public:
+    static constexpr std::string_view kServiceName = "fail_on_start_svc";
+    explicit FailOnStartService(fw::detail::ConstructKey k) : fw::CoService<>(k) {}
+
+protected:
+    ~FailOnStartService() noexcept override = default;
+    bbt_co_async result<void> OnStart() override {
+        return result<void>::err(fw::MakeError(ErrorCode::InternalError, "service start failed"));
+    }
+
+private:
+    friend class fw::detail::Registry;
+};
+
 }
 
 /**
@@ -3600,6 +3714,73 @@ CO_TEST_CASE(ac1_3_start_failure_rollback_vs_timeout_stop_incomplete) {
         BOOST_CHECK(app->PendingCleanup().empty());
         BOOST_CHECK_EQUAL(a_stops->load(), 1);
         BOOST_CHECK_EQUAL(a_uninstalls->load(), 1);
+    }
+
+    /**
+     * (c) Service::OnStart 失败且回滚时 B.OnStop 失败：保留依赖 A 但必须封门置 StopIncomplete，
+     *     通知已运行任务停止，并拒绝 SpawnTask 与 CoCommitReload；清除失败后 CoStop 收口。
+     */
+    {
+        auto app = fw::CoApp::Create(MakeAppOptions());
+        BOOST_REQUIRE(bbt_co_await app->CoStart());
+        auto a_stops = std::make_shared<std::atomic<int>>(0);
+        auto a_task_started = std::make_shared<std::atomic<bool>>(false);
+        auto a_task_stopped = std::make_shared<std::atomic<bool>>(false);
+        auto a_ptr = std::make_shared<std::atomic<RollbackSealedComponent*>>(nullptr);
+        auto b_fail_stop = std::make_shared<std::atomic<bool>>(true);
+        auto b_stops = std::make_shared<std::atomic<int>>(0);
+
+        fw::ServiceSpec<FailOnStartService> spec("start_rb_stop_fail");
+        spec.AddSupportComponent<RollbackSealedComponent>(
+                "a", RollbackSealedComponent::Options{nullptr, a_stops, a_task_started, a_task_stopped, a_ptr})
+            .AddSupportComponent<RollbackSealedComponent>(
+                "b", RollbackSealedComponent::Options{b_fail_stop, b_stops, nullptr, nullptr, nullptr})
+            .BindComponent("b", "a", "a");
+        auto svc = AssemblyValue(bbt_co_await app->CoInstallService(std::move(spec)));
+        auto a_h = AssemblyValue(app->FindServiceComponent<RollbackSealedComponent>(svc, "a"));
+        auto b_h = AssemblyValue(app->FindServiceComponent<RollbackSealedComponent>(svc, "b"));
+        auto a_owner = AssemblyValue(app->GetServiceComponent<RollbackSealedComponent>(svc, "a"));
+
+        auto st = bbt_co_await app->CoStartObject(svc);
+        BOOST_REQUIRE(!st);
+        BOOST_CHECK_EQUAL(a_stops->load(), 0);
+        BOOST_CHECK_EQUAL(b_stops->load(), 1);
+        BOOST_CHECK(AssemblyValue(svc.Info()).state == fw::ObjectState::StopIncomplete);
+        BOOST_CHECK(AssemblyValue(a_h.Info()).state == fw::ObjectState::StopIncomplete);
+        BOOST_CHECK(AssemblyValue(b_h.Info()).state == fw::ObjectState::StopIncomplete);
+
+        const auto wait_end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!a_task_stopped->load(std::memory_order_acquire) && std::chrono::steady_clock::now() < wait_end)
+            bbtco_sleep(5);
+        BOOST_CHECK(a_task_started->load(std::memory_order_acquire));
+        BOOST_CHECK(a_task_stopped->load(std::memory_order_acquire));
+
+        auto spawn_r = a_owner->TrySpawn();
+        BOOST_CHECK(!spawn_r && spawn_r.error().code == ErrorCode::Closed);
+        auto reload_r = bbt_co_await a_owner->TryReload();
+        BOOST_CHECK(!reload_r && reload_r.error().code == ErrorCode::Closed);
+        auto retry_start = bbt_co_await app->CoStartObject(svc);
+        BOOST_CHECK(!retry_start && retry_start.error().code == ErrorCode::Overloaded);
+
+        bool saw_start_fail = false;
+        bool saw_rollback_fail = false;
+        for (const auto& f : app->LifecycleFailures()) {
+            if (f.operation == "start" && f.phase == "start")
+                saw_start_fail = true;
+            if (f.operation == "start_rollback" && f.phase == "stop")
+                saw_rollback_fail = true;
+        }
+        BOOST_CHECK(saw_start_fail);
+        BOOST_CHECK(saw_rollback_fail);
+
+        b_fail_stop->store(false, std::memory_order_release);
+        BOOST_REQUIRE(bbt_co_await app->CoStop(
+            fw::LifecycleOptions{}.SetDeadline(
+                std::chrono::steady_clock::now() + std::chrono::seconds(3))));
+        BOOST_CHECK(app->State() == fw::AppState::Stopped);
+        BOOST_CHECK(app->PendingCleanup().empty());
+        BOOST_CHECK_EQUAL(a_stops->load(), 1);
+        BOOST_CHECK_EQUAL(b_stops->load(), 2);
     }
 }
 

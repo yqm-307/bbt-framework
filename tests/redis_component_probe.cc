@@ -172,9 +172,9 @@ bbt_co_async void Exercise(fw::CoApp& app, fw::ObjectHandle writer, fw::ObjectHa
 
     const auto w_stats = Value(writer_owner->Client(), "get writer client")->Stats();
     const auto r_stats = Value(reader_owner->Client(), "get reader client")->Stats();
-    Check(w_stats.connected && w_stats.connects_total == 1 && w_stats.commands_total == 4 && w_stats.commands_failed_total == 0,
+    Check(w_stats.connected && w_stats.connects_total == 1 && w_stats.commands_total == 3 && w_stats.commands_failed_total == 0,
           "writer client stats mismatch");
-    Check(r_stats.connected && r_stats.connects_total == 1 && r_stats.commands_total == 8 && r_stats.commands_failed_total == 0,
+    Check(r_stats.connected && r_stats.connects_total == 1 && r_stats.commands_total == 7 && r_stats.commands_failed_total == 0,
           "reader client stats mismatch");
     std::printf("redis commands=%llu connections=%llu isolated-clients=yes\n",
                 static_cast<unsigned long long>(w_stats.commands_total + r_stats.commands_total),

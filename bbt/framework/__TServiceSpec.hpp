@@ -165,6 +165,11 @@ detail::ServiceAssemblyPlan ServiceSpec<S>::_TakePlan() {
     return std::move(m_plan);
 }
 
+template <class S>
+bool ServiceSpec<S>::_Consumed() const noexcept {
+    return m_consumed;
+}
+
 inline DynamicServiceSpec::DynamicServiceSpec(std::string type_key, std::string instance_name) {
     m_plan.service_type_key = std::move(type_key);
     m_plan.instance_name = std::move(instance_name);
@@ -236,6 +241,10 @@ inline DynamicServiceSpec& DynamicServiceSpec::BindComponent(
 inline detail::ServiceAssemblyPlan DynamicServiceSpec::_TakePlan() {
     m_consumed = true;
     return std::move(m_plan);
+}
+
+inline bool DynamicServiceSpec::_Consumed() const noexcept {
+    return m_consumed;
 }
 
 }

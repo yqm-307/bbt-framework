@@ -619,7 +619,7 @@ result<std::shared_ptr<bbt::infra::net::ISource>> InfraHttpHost::BorrowNetworkSo
         return std::make_shared<SealedOutboundSource>(
             std::move(dialer), [state = m_state] {
                 std::lock_guard<std::mutex> lock(state->mtx);
-                return state->close_reason.has_value();
+                return !state->open || state->close_reason.has_value();
             });
     };
     if (app_starting) {
@@ -629,8 +629,13 @@ result<std::shared_ptr<bbt::infra::net::ISource>> InfraHttpHost::BorrowNetworkSo
             return Source::ok(wrap_dialer(std::move(dialer)));
         return Source::err(MakeError(ErrorCode::Closed, "shared dialer is closed"));
     }
-    if (auto closed = CloseReason())
-        return Source::err(std::move(*closed));
+    {
+        std::lock_guard<std::mutex> lock(m_state->mtx);
+        if (m_state->close_reason)
+            return Source::err(*m_state->close_reason);
+        if (!m_state->open)
+            return Source::err(MakeError(ErrorCode::Closed, "network host is stopping"));
+    }
     auto engine = SharedEngine();
     if (!engine || engine->Phase() != net::EnginePhase::Running)
         return Source::err(MakeError(ErrorCode::RuntimeUnavailable, "shared engine is not running"));

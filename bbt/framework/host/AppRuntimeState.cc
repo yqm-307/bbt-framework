@@ -109,12 +109,10 @@ void AppRuntimeState::Release() noexcept {
     }
 }
 
-void AppRuntimeState::PublishHttp(std::shared_ptr<const bbt::infra::http::ServerHandler> handler) {
-    std::shared_ptr<const bbt::infra::http::ServerHandler> old_http;
-    {
-        std::lock_guard<std::mutex> lock(mtx);
-        old_http = std::exchange(http_handler, std::move(handler));
-    }
+std::shared_ptr<const bbt::infra::http::ServerHandler> AppRuntimeState::PublishHttp(
+    std::shared_ptr<const bbt::infra::http::ServerHandler> handler) {
+    std::lock_guard<std::mutex> lock(mtx);
+    return std::exchange(http_handler, std::move(handler));
 }
 
 std::shared_ptr<const bbt::infra::http::ServerHandler> AppRuntimeState::GetHttpHandler() const {
