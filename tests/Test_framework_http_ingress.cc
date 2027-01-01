@@ -88,6 +88,33 @@ void ExpectOkVoid(result<void> outcome, const char* what) {
 }
 
 /**
+ * 保证 CoApp（CoRuntimeOnly）的最后一个强引用无论正常结束还是断言失败都在受管协程域释放。
+ */
+class CoAppHolder {
+public:
+    CoAppHolder() = default;
+    CoAppHolder(const CoAppHolder&) = delete;
+    CoAppHolder& operator=(const CoAppHolder&) = delete;
+    ~CoAppHolder() {
+        if (m_app) {
+            framework_test::RunNetworkCo([this] {
+                if (m_app->State() == fw::AppState::Running)
+                    (void)bbt_co_await m_app->CoStop();
+                m_app.reset();
+            });
+        }
+    }
+
+    std::shared_ptr<fw::CoApp>& Ref() noexcept { return m_app; }
+    fw::CoApp* operator->() const noexcept { return m_app.get(); }
+    fw::CoApp& operator*() const noexcept { return *m_app; }
+    explicit operator bool() const noexcept { return static_cast<bool>(m_app); }
+
+private:
+    std::shared_ptr<fw::CoApp> m_app;
+};
+
+/**
  * 独立 HTTP 客户端宿主：与被测服务端使用各自 HostGate，避免关闭状态耦合。
  */
 struct HttpClientBox {
@@ -108,8 +135,8 @@ struct HttpClientBox {
         if (app) {
             framework_test::RunNetworkCo([&] {
                 ExpectOkVoid(bbt_co_await app->CoStop(), "client CoStop");
+                app.reset();
             });
-            app.reset();
         }
         source.reset();
         const auto err = fixture.Finish();
@@ -585,14 +612,14 @@ BOOST_AUTO_TEST_SUITE(framework_http_ingress)
 BOOST_AUTO_TEST_CASE(ac2_1_http_only_root_and_component_access) {
     framework_test::TestEngineFixture server_fix;
     HttpClientBox client;
-    std::shared_ptr<fw::CoApp> app;
+    CoAppHolder app;
     std::string endpoint;
     HelloHttpService::s_install_calls.store(0, std::memory_order_release);
     HelloHttpService::s_configure_calls.store(0, std::memory_order_release);
 
     framework_test::RunNetworkCo([&] {
         auto opts = BaseOptions().ListenHttp("127.0.0.1:0");
-        app = fw::MakeCoAppWithHostGateForTest(opts, "http_only", server_fix.Gate());
+        app.Ref() = fw::MakeCoAppWithHostGateForTest(opts, "http_only", server_fix.Gate());
         fw::ServiceSpec<HelloHttpService> spec("hello_http");
         spec.AddComponent<GreetingComponent>("greeting", GreetingComponent::Options{"hello world"});
         ExpectOk(bbt_co_await app->CoInstallService(std::move(spec)), "install hello");
@@ -625,8 +652,9 @@ BOOST_AUTO_TEST_CASE(ac2_1_http_only_root_and_component_access) {
 
     framework_test::RunNetworkCo([&] {
         ExpectOkVoid(bbt_co_await app->CoStop(), "stop hello");
+        BOOST_CHECK(app->State() == fw::AppState::Stopped);
+        app.Ref().reset();
     });
-    BOOST_CHECK(app->State() == fw::AppState::Stopped);
 }
 
 /**
@@ -648,7 +676,7 @@ BOOST_AUTO_TEST_CASE(ac2_2_prefix_validation_isolation_conflict_and_rate_limit) 
 
     framework_test::TestEngineFixture server_fix;
     HttpClientBox client;
-    std::shared_ptr<fw::CoApp> app;
+    CoAppHolder app;
     std::string endpoint;
     auto gate_a = std::make_shared<CoGate>();
     auto entered_a = std::make_shared<std::atomic<bool>>(false);
@@ -656,7 +684,7 @@ BOOST_AUTO_TEST_CASE(ac2_2_prefix_validation_isolation_conflict_and_rate_limit) 
 
     HelloHttpService::s_install_calls.store(0, std::memory_order_release);
     framework_test::RunNetworkCo([&] {
-        app = fw::MakeCoAppWithHostGateForTest(
+        app.Ref() = fw::MakeCoAppWithHostGateForTest(
             BaseOptions().ListenHttp("127.0.0.1:0"), "multi_http", server_fix.Gate());
 
         /**
@@ -765,6 +793,7 @@ BOOST_AUTO_TEST_CASE(ac2_2_prefix_validation_isolation_conflict_and_rate_limit) 
 
     framework_test::RunNetworkCo([&] {
         ExpectOkVoid(bbt_co_await app->CoStop(), "stop multi_http");
+        app.Ref().reset();
     });
 }
 
@@ -772,7 +801,7 @@ BOOST_AUTO_TEST_CASE(ac2_3_http_gateway_calls_backend_rpc_and_drains_on_stop) {
     BackendChild backend(g_self_path.c_str());
     framework_test::TestEngineFixture gw_fix;
     HttpClientBox client;
-    std::shared_ptr<fw::CoApp> app;
+    CoAppHolder app;
     std::string endpoint;
     auto entered = std::make_shared<std::atomic<bool>>(false);
     auto gate = std::make_shared<CoGate>();
@@ -783,7 +812,7 @@ BOOST_AUTO_TEST_CASE(ac2_3_http_gateway_calls_backend_rpc_and_drains_on_stop) {
                         .ListenHttp("127.0.0.1:0")
                         .SetLocalIdentity("gw")
                         .AddRoute("backend.echo", backend.endpoint);
-        app = fw::MakeCoAppWithHostGateForTest(opts, "gateway", gw_fix.Gate());
+        app.Ref() = fw::MakeCoAppWithHostGateForTest(opts, "gateway", gw_fix.Gate());
         fw::ServiceSpec<GatewayHttpService> spec("gateway_http");
         spec.SetOptions(fw::ServiceOptions{}
                             .SetConfig(GatewayHttpService::Options{entered, gate}));
@@ -820,13 +849,16 @@ BOOST_AUTO_TEST_CASE(ac2_3_http_gateway_calls_backend_rpc_and_drains_on_stop) {
     stop_fut.get();
     BOOST_CHECK_EQUAL(slow.status_code, 200);
     BOOST_CHECK_EQUAL(slow.body, "rpc:slow");
-    BOOST_CHECK(app->State() == fw::AppState::Stopped);
+    framework_test::RunNetworkCo([&] {
+        BOOST_CHECK(app->State() == fw::AppState::Stopped);
+        app.Ref().reset();
+    });
 }
 
 BOOST_AUTO_TEST_CASE(ac2_4_hot_stop_service_vs_app_stop_incomplete) {
     framework_test::TestEngineFixture fix;
     HttpClientBox client;
-    std::shared_ptr<fw::CoApp> app;
+    CoAppHolder app;
     std::string endpoint;
     auto cfg_a = std::make_shared<std::atomic<int>>(0);
     auto entered_a = std::make_shared<std::atomic<bool>>(false);
@@ -839,7 +871,7 @@ BOOST_AUTO_TEST_CASE(ac2_4_hot_stop_service_vs_app_stop_incomplete) {
     });
 
     framework_test::RunNetworkCo([&] {
-        app = fw::MakeCoAppWithHostGateForTest(
+        app.Ref() = fw::MakeCoAppWithHostGateForTest(
             BaseOptions().ListenHttp("127.0.0.1:0"), "hot_stop", fix.Gate());
         fw::ServiceSpec<TaggedHttpService> a("svc_a");
         a.SetOptions(fw::ServiceOptions{}
@@ -919,21 +951,22 @@ BOOST_AUTO_TEST_CASE(ac2_4_hot_stop_service_vs_app_stop_incomplete) {
         ExpectOkVoid(bbt_co_await app->CoStop(
                          fw::LifecycleOptions{}.SetDeadline(Clock::now() + 5000ms)),
                      "retry CoStop");
+        BOOST_CHECK(app->State() == fw::AppState::Stopped);
+        app.Ref().reset();
     });
-    BOOST_CHECK(app->State() == fw::AppState::Stopped);
 }
 
 BOOST_AUTO_TEST_CASE(ac2_4_restart_http_conflict_rejected_before_onstart) {
     framework_test::TestEngineFixture fix;
     HttpClientBox client;
-    std::shared_ptr<fw::CoApp> app;
+    CoAppHolder app;
     std::string endpoint;
     auto comp_starts = std::make_shared<std::atomic<int>>(0);
     auto svc_starts = std::make_shared<std::atomic<int>>(0);
     fw::ObjectHandle h_a;
 
     framework_test::RunNetworkCo([&] {
-        app = fw::MakeCoAppWithHostGateForTest(
+        app.Ref() = fw::MakeCoAppWithHostGateForTest(
             BaseOptions().ListenHttp("127.0.0.1:0"), "restart_conflict", fix.Gate());
         fw::ServiceSpec<CountedHttpService> a("svc_a");
         a.SetOptions(fw::ServiceOptions{}
@@ -970,13 +1003,14 @@ BOOST_AUTO_TEST_CASE(ac2_4_restart_http_conflict_rejected_before_onstart) {
 
     framework_test::RunNetworkCo([&] {
         ExpectOkVoid(bbt_co_await app->CoStop(), "stop restart_conflict");
+        app.Ref().reset();
     });
 }
 
 BOOST_AUTO_TEST_CASE(ac2_5_concurrent_uninstall_vs_hot_start_preserves_live_route) {
     framework_test::TestEngineFixture fix;
     HttpClientBox client;
-    std::shared_ptr<fw::CoApp> app;
+    CoAppHolder app;
     std::string endpoint;
     fw::ObjectHandle h_a;
     fw::ObjectHandle h_b;
@@ -989,7 +1023,7 @@ BOOST_AUTO_TEST_CASE(ac2_5_concurrent_uninstall_vs_hot_start_preserves_live_rout
     });
 
     framework_test::RunNetworkCo([&] {
-        app = fw::MakeCoAppWithHostGateForTest(
+        app.Ref() = fw::MakeCoAppWithHostGateForTest(
             BaseOptions().ListenHttp("127.0.0.1:0"), "concurrent_publish", fix.Gate());
         fw::ServiceSpec<TaggedHttpService> a("svc_a");
         a.SetOptions(fw::ServiceOptions{}
@@ -1039,16 +1073,14 @@ BOOST_AUTO_TEST_CASE(ac2_5_concurrent_uninstall_vs_hot_start_preserves_live_rout
     framework_test::RunNetworkCo([&] {
         fw::SetHttpPublishBuildHookForTest(*app, {});
         ExpectOkVoid(bbt_co_await app->CoStop(), "stop concurrent_publish");
+        app.Ref().reset();
     });
 }
 
 BOOST_AUTO_TEST_CASE(ac2_5_stale_http_snapshot_rejected_across_reinstall) {
     framework_test::TestEngineFixture fix;
-    std::shared_ptr<fw::CoApp> app;
-    std::shared_ptr<const http::ServerHandler> stale_handler;
-
     framework_test::RunNetworkCo([&] {
-        app = fw::MakeCoAppWithHostGateForTest(
+        auto app = fw::MakeCoAppWithHostGateForTest(
             BaseOptions().ListenHttp("127.0.0.1:0"), "stale_snap", fix.Gate());
         fw::ServiceSpec<TaggedHttpService> v1("same_name");
         v1.SetOptions(fw::ServiceOptions{}
@@ -1056,7 +1088,7 @@ BOOST_AUTO_TEST_CASE(ac2_5_stale_http_snapshot_rejected_across_reinstall) {
                           .SetConfig(TaggedHttpService::Options{"v1", nullptr, nullptr, nullptr}));
         auto h1 = ExpectOk(bbt_co_await app->CoInstallService(std::move(v1)), "install v1");
         ExpectOkVoid(bbt_co_await app->CoStart(), "start v1");
-        stale_handler = fw::HttpHandlerForTest(*app);
+        auto stale_handler = fw::HttpHandlerForTest(*app);
         BOOST_REQUIRE(stale_handler && *stale_handler);
 
         ExpectOkVoid(bbt_co_await app->CoStopObject(h1), "stop v1");
@@ -1087,7 +1119,7 @@ BOOST_AUTO_TEST_CASE(ac2_5_stale_http_snapshot_rejected_across_reinstall) {
 BOOST_AUTO_TEST_CASE(ac2_4_redundant_start_with_inflight_request_keeps_running) {
     framework_test::TestEngineFixture fix;
     HttpClientBox client;
-    std::shared_ptr<fw::CoApp> app;
+    CoAppHolder app;
     std::string endpoint;
     fw::ObjectHandle svc_h;
     auto entered = std::make_shared<std::atomic<bool>>(false);
@@ -1095,7 +1127,7 @@ BOOST_AUTO_TEST_CASE(ac2_4_redundant_start_with_inflight_request_keeps_running) 
     auto guard = boost::scope::make_scope_exit([gate]() noexcept { gate->Open(); });
 
     framework_test::RunNetworkCo([&] {
-        app = fw::MakeCoAppWithHostGateForTest(
+        app.Ref() = fw::MakeCoAppWithHostGateForTest(
             BaseOptions().ListenHttp("127.0.0.1:0"), "redundant_start_inflight", fix.Gate());
         fw::ServiceSpec<TaggedHttpService> svc("live_svc");
         svc.SetOptions(fw::ServiceOptions{}
@@ -1126,13 +1158,14 @@ BOOST_AUTO_TEST_CASE(ac2_4_redundant_start_with_inflight_request_keeps_running) 
 
     framework_test::RunNetworkCo([&] {
         ExpectOkVoid(bbt_co_await app->CoStop(), "stop redundant_start_inflight");
+        app.Ref().reset();
     });
 }
 
 BOOST_AUTO_TEST_CASE(ac2_4_router_copy_reentrancy_and_exception_compensation) {
     framework_test::TestEngineFixture fix;
     HttpClientBox client;
-    std::shared_ptr<fw::CoApp> app;
+    CoAppHolder app;
     std::string endpoint;
     fw::ObjectHandle svc_h;
     auto arm_throw_in_onstart = std::make_shared<std::atomic<bool>>(true);
@@ -1144,7 +1177,7 @@ BOOST_AUTO_TEST_CASE(ac2_4_router_copy_reentrancy_and_exception_compensation) {
     auto svc_stops = std::make_shared<std::atomic<int>>(0);
 
     framework_test::RunNetworkCo([&] {
-        app = fw::MakeCoAppWithHostGateForTest(
+        app.Ref() = fw::MakeCoAppWithHostGateForTest(
             BaseOptions().ListenHttp("127.0.0.1:0"), "router_copy_exc", fix.Gate());
         ExpectOkVoid(bbt_co_await app->CoStart(), "start app");
         endpoint = app->BoundEndpoint();
@@ -1153,7 +1186,7 @@ BOOST_AUTO_TEST_CASE(ac2_4_router_copy_reentrancy_and_exception_compensation) {
         spec.SetOptions(fw::ServiceOptions{}
                             .SetHttpPrefix("/throw")
                             .SetConfig(ThrowingCopyHttpService::Options{
-                                app, arm_throw_in_onstart, throw_on_copy, reentrant_find_ok,
+                                app.Ref(), arm_throw_in_onstart, throw_on_copy, reentrant_find_ok,
                                 svc_starts, svc_stops}))
             .AddComponent<CountedStartStopComponent>(
                 "c", CountedStartStopComponent::Options{comp_starts, comp_stops});
@@ -1180,21 +1213,20 @@ BOOST_AUTO_TEST_CASE(ac2_4_router_copy_reentrancy_and_exception_compensation) {
 
     framework_test::RunNetworkCo([&] {
         ExpectOkVoid(bbt_co_await app->CoStop(), "stop router_copy_exc");
+        app.Ref().reset();
     });
 }
 
 BOOST_AUTO_TEST_CASE(ac2_3_gateway_single_owner_fault_wakes_sibling_and_stops) {
     for (const bool fault_http : {true, false}) {
         framework_test::TestEngineFixture fix;
-        std::shared_ptr<fw::InfraHttpHost> host;
-        std::shared_ptr<fw::CoApp> app;
         const std::string msg = fault_http ? "http-owner-fault" : "rpc-owner-fault";
 
         framework_test::RunNetworkCo([&] {
             auto opts = BaseOptions()
                             .ListenHttp("127.0.0.1:0")
                             .SetLocalIdentity("gw-fault");
-            host = std::make_shared<fw::InfraHttpHost>(
+            auto host = std::make_shared<fw::InfraHttpHost>(
                 opts.NetworkLimits(),
                 bbt::infra::ListenAddress{},
                 opts.LocalIdentity(),
@@ -1208,7 +1240,7 @@ BOOST_AUTO_TEST_CASE(ac2_3_gateway_single_owner_fault_wakes_sibling_and_stops) {
                 r.status_code = 200;
                 return bbt::infra::result<bbt::infra::http::Response>::ok(std::move(r));
             });
-            app = fw::MakeCoAppForTest(opts, fw::CoAppSeam{host, {}, {}});
+            auto app = fw::MakeCoAppForTest(opts, fw::CoAppSeam{host, {}, {}});
             ExpectOkVoid(bbt_co_await app->CoStart(), "start gateway host");
             BOOST_REQUIRE(host->has_http_server() && host->has_rpc_client());
             BOOST_CHECK(!host->http_owner_released() && !host->rpc_owner_released());
@@ -1258,9 +1290,9 @@ BOOST_AUTO_TEST_CASE(ac2_6_dual_listen_rejected_before_host_start) {
 BOOST_AUTO_TEST_CASE(ac3_1_borrow_network_source_state_matrix) {
     {
         framework_test::TestEngineFixture fix;
-        std::shared_ptr<fw::CoApp> app;
+        CoAppHolder app;
         framework_test::RunNetworkCo([&] {
-            app = fw::MakeCoAppWithHostGateForTest(BaseOptions(), "no_net_src", fix.Gate());
+            app.Ref() = fw::MakeCoAppWithHostGateForTest(BaseOptions(), "no_net_src", fix.Gate());
             auto created = bbt_co_await app->BorrowNetworkSource();
             BOOST_CHECK(!created && created.error().code == ErrorCode::RuntimeUnavailable);
         });
@@ -1276,6 +1308,7 @@ BOOST_AUTO_TEST_CASE(ac3_1_borrow_network_source_state_matrix) {
             ExpectOkVoid(bbt_co_await app->CoStop(), "stop no_net_src");
             auto stopped = bbt_co_await app->BorrowNetworkSource();
             BOOST_CHECK(!stopped && stopped.error().code == ErrorCode::Closed);
+            app.Ref().reset();
         });
     }
 
@@ -1313,7 +1346,7 @@ BOOST_AUTO_TEST_CASE(ac3_1_borrow_network_source_state_matrix) {
     {
         framework_test::TestEngineFixture fix;
         HttpClientBox client;
-        std::shared_ptr<fw::CoApp> app;
+        CoAppHolder app;
         std::string endpoint;
         std::shared_ptr<net::ISource> borrowed;
         auto entered = std::make_shared<std::atomic<bool>>(false);
@@ -1321,7 +1354,7 @@ BOOST_AUTO_TEST_CASE(ac3_1_borrow_network_source_state_matrix) {
         auto release_guard = boost::scope::make_scope_exit([gate]() noexcept { gate->Open(); });
 
         framework_test::RunNetworkCo([&] {
-            app = fw::MakeCoAppWithHostGateForTest(
+            app.Ref() = fw::MakeCoAppWithHostGateForTest(
                 BaseOptions().ListenHttp("127.0.0.1:0"), "http_stopping_seal", fix.Gate());
             fw::ServiceSpec<TaggedHttpService> hold("svc_hold");
             hold.SetOptions(fw::ServiceOptions{}
@@ -1369,7 +1402,10 @@ BOOST_AUTO_TEST_CASE(ac3_1_borrow_network_source_state_matrix) {
         gate->Open();
         BOOST_CHECK_EQUAL(req_fut.get().status_code, 200);
         stop_fut.get();
-        BOOST_CHECK(app->State() == fw::AppState::Stopped);
+        framework_test::RunNetworkCo([&] {
+            BOOST_CHECK(app->State() == fw::AppState::Stopped);
+            app.Ref().reset();
+        });
     }
 }
 

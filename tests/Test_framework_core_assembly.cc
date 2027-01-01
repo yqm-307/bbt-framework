@@ -3741,26 +3741,29 @@ CO_TEST_CASE(ac1_3_start_failure_rollback_vs_timeout_stop_incomplete) {
         auto b_h = AssemblyValue(app->FindServiceComponent<RollbackSealedComponent>(svc, "b"));
         auto a_owner = AssemblyValue(app->GetServiceComponent<RollbackSealedComponent>(svc, "a"));
 
-        auto obs_fired = std::make_shared<std::atomic<bool>>(false);
-        auto obs_a_sealed = std::make_shared<std::atomic<bool>>(false);
-        auto obs_spawn_closed = std::make_shared<std::atomic<bool>>(false);
-        auto obs_reload_closed = std::make_shared<std::atomic<bool>>(false);
+        auto first_latched = std::make_shared<std::atomic<bool>>(false);
+        auto first_a_sealed = std::make_shared<std::atomic<bool>>(false);
+        auto first_spawn_closed = std::make_shared<std::atomic<bool>>(false);
+        auto first_reload_closed = std::make_shared<std::atomic<bool>>(false);
+        auto obs_done = std::make_shared<CoGate>();
         auto tok = AssemblyValue(app->CoObserve(
             app->Handle(), svc,
-            [a_h, a_owner, obs_fired, obs_a_sealed, obs_spawn_closed, obs_reload_closed](
+            [a_h, a_owner, first_latched, first_a_sealed, first_spawn_closed, first_reload_closed, obs_done](
                 const fw::ObjectStateEvent& ev) {
                 if (ev.state != fw::ObjectState::Failed && ev.state != fw::ObjectState::StopIncomplete)
                     return;
-                obs_fired->store(true, std::memory_order_release);
+                if (first_latched->exchange(true, std::memory_order_acq_rel))
+                    return;
                 auto ai = a_h.Info();
                 if (ai && ai.value().state == fw::ObjectState::StopIncomplete)
-                    obs_a_sealed->store(true, std::memory_order_release);
+                    first_a_sealed->store(true, std::memory_order_release);
                 auto sp = a_owner->TrySpawn();
                 if (!sp && sp.error().code == ErrorCode::Closed)
-                    obs_spawn_closed->store(true, std::memory_order_release);
+                    first_spawn_closed->store(true, std::memory_order_release);
                 auto rl = bbt_co_await a_owner->TryReload();
                 if (!rl && rl.error().code == ErrorCode::Closed)
-                    obs_reload_closed->store(true, std::memory_order_release);
+                    first_reload_closed->store(true, std::memory_order_release);
+                obs_done->Open();
             }));
 
         auto st = bbt_co_await app->CoStartObject(svc);
@@ -3770,10 +3773,21 @@ CO_TEST_CASE(ac1_3_start_failure_rollback_vs_timeout_stop_incomplete) {
         BOOST_CHECK(AssemblyValue(svc.Info()).state == fw::ObjectState::StopIncomplete);
         BOOST_CHECK(AssemblyValue(a_h.Info()).state == fw::ObjectState::StopIncomplete);
         BOOST_CHECK(AssemblyValue(b_h.Info()).state == fw::ObjectState::StopIncomplete);
-        BOOST_CHECK(obs_fired->load(std::memory_order_acquire));
-        BOOST_CHECK(obs_a_sealed->load(std::memory_order_acquire));
-        BOOST_CHECK(obs_spawn_closed->load(std::memory_order_acquire));
-        BOOST_CHECK(obs_reload_closed->load(std::memory_order_acquire));
+
+        bbt::co::WaitOptions obs_wait;
+        obs_wait.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        if (!obs_done->open.load(std::memory_order_acquire)) {
+            (void)bbt_co_await obs_done->waiter->WaitWithCallback(obs_wait, [obs_done] {
+                if (obs_done->open.load(std::memory_order_acquire))
+                    obs_done->waiter->Notify();
+                return true;
+            });
+        }
+        BOOST_REQUIRE(obs_done->open.load(std::memory_order_acquire));
+        BOOST_CHECK(first_latched->load(std::memory_order_acquire));
+        BOOST_CHECK(first_a_sealed->load(std::memory_order_acquire));
+        BOOST_CHECK(first_spawn_closed->load(std::memory_order_acquire));
+        BOOST_CHECK(first_reload_closed->load(std::memory_order_acquire));
         BOOST_REQUIRE(bbt_co_await tok.CoRevoke());
 
         const auto wait_end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
