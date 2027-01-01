@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/framework/Component.hpp>
+
 namespace bbt::framework {
 
 template <class C>

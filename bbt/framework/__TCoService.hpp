@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/framework/CoService.hpp>
+
 namespace bbt::framework {
 
 template <class... Components>

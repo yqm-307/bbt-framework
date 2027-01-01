@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/framework/internal/MethodTable.hpp>
+
 namespace bbt::framework {
 
 /**

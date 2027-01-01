@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/framework/internal/Registry.hpp>
+
 namespace bbt::framework::detail {
 
 template <class T>

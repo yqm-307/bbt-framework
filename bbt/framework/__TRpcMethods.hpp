@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/framework/RpcMethods.hpp>
+
 namespace bbt::framework {
 
 template <auto Ptr>

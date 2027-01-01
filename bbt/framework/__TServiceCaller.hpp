@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/framework/ServiceCaller.hpp>
+
 namespace bbt::framework {
 
 template <class Req, class Resp>

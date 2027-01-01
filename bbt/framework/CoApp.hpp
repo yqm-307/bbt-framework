@@ -6,10 +6,12 @@
  */
 #pragma once
 
+#include <any>
 #include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
