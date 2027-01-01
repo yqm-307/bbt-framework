@@ -80,6 +80,12 @@ public:
         const ObjectHandle& service) const;
 
     /**
+     * @brief 校验服务句柄归属与目标代次（允许 Stopping/Stopped 等非激活态，供 Unpublish 幂等校验）。
+     */
+    bool OwnsServiceGeneration(const ObjectHandle& service,
+                               std::uint64_t expected_generation) const noexcept;
+
+    /**
      * @brief 查询指定代次的服务是否仍处于活跃接纳态，用于扩展重合成时修剪陈旧路由。
      */
     bool IsServiceActive(const ObjectId& service_id,
@@ -97,9 +103,9 @@ public:
         std::string peer_principal = {}) const;
 
     /**
-     * @brief 协议 owner 异常退出时向宿主广播首因关闭，唤醒同宿主其他 owner。
+     * @brief 协议 owner 异常退出时向宿主提交首因关闭，并返回宿主仲裁后的生效原因。
      */
-    void NotifyOwnerFailure(Error reason) const noexcept;
+    Error NotifyOwnerFailure(Error reason) const noexcept;
 
     explicit operator bool() const noexcept { return m_impl != nullptr; }
 

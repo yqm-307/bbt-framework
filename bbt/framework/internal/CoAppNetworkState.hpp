@@ -22,6 +22,8 @@ namespace detail {
 struct IngressRuntimeAccess {
     static IngressRuntime Make(std::shared_ptr<Registry> registry,
                                std::weak_ptr<INetworkHost> host);
+    static void BindHost(const IngressRuntime& runtime,
+                         std::weak_ptr<INetworkHost> host) noexcept;
 };
 
 }
@@ -37,6 +39,7 @@ struct CoApp::NetworkState : public bbt::co::CoRuntimeOnly {
     std::shared_ptr<INetworkHost> host;
     std::shared_ptr<AppRuntimeState> runtime;
     IngressRuntime ingress_runtime;
+    std::vector<std::shared_ptr<IProtocolIngress>> owned_ingresses;
     std::optional<Error> ingress_attach_error;
 
     /* 各次发布共享累计值；旧分发仍可在摘表后记账。 */

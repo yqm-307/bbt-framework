@@ -133,6 +133,7 @@ struct HttpIngress::Impl {
     /* 路由与运行时绑定状态。 */
     bool attached{false};
     bool released{false};
+    bool start_attempted{false};
     IngressRuntime runtime;
     std::map<ObjectId, std::shared_ptr<const PublishedRoute>> routes;
     std::uint64_t route_version{0};
@@ -155,6 +156,10 @@ struct HttpIngress::Impl {
     bool drained{false};
     bool server_ready{false};
     bool server_sealed{false};
+
+    bool IsClosedLocked() const noexcept {
+        return released || close_reason.has_value();
+    }
 
     bbt_co_async static result<void> WaitFor(const std::shared_ptr<Impl>& impl,
                                              bbt::co::Deadline deadline,
@@ -200,6 +205,8 @@ struct HttpIngress::Impl {
                     std::shared_ptr<const inf_http::ServerHandler> h;
                     {
                         std::lock_guard<std::mutex> lock(impl->mtx);
+                        if (impl->IsClosedLocked())
+                            return MakeTextReply(503, "service unavailable");
                         h = impl->current_handler;
                     }
                     return (h && *h) ? (*h)(std::move(ctx), std::move(req))
@@ -294,18 +301,21 @@ struct HttpIngress::Impl {
             reason = MakeError(ErrorCode::InternalError, "HTTP owner failed");
         }
 
-        std::optional<Error> notify_failure;
+        bool should_notify_host = false;
         {
             std::lock_guard<std::mutex> lock(impl->mtx);
             if (impl->close_reason)
                 reason = impl->close_reason;
-            else if (impl->start_result) {
-                impl->close_reason = reason;
-                notify_failure = reason;
-            }
+            else if (impl->start_result)
+                should_notify_host = true;
         }
-        if (notify_failure)
-            rt.NotifyOwnerFailure(*notify_failure);
+        if (should_notify_host) {
+            Error authoritative = rt.NotifyOwnerFailure(*reason);
+            std::lock_guard<std::mutex> lock(impl->mtx);
+            if (!impl->close_reason)
+                impl->close_reason = std::move(authoritative);
+            reason = impl->close_reason;
+        }
         impl->wait_state.Notify();
 
         if (server) {
@@ -342,15 +352,29 @@ struct HttpIngress::Impl {
             }
             impl->wait_state.Notify();
         };
-        auto acceptor_box = std::make_shared<std::shared_ptr<bbt::infra::net::IAcceptor>>(acceptor);
+        std::shared_ptr<std::shared_ptr<bbt::infra::net::IAcceptor>> acceptor_box;
         try {
+            acceptor_box = std::make_shared<std::shared_ptr<bbt::infra::net::IAcceptor>>(acceptor);
             bool submitted = false;
             // NOLINTNEXTLINE(coroutine-sugar) -- HTTP owner uses an explicit stack size (SyntaxMacro.hpp gap).
             g_scheduler->RegistCoroutineTask(
                 kHttpOwnerStackBytes,
                 [impl, acceptor_box, server_options, rt, publish_released] {
+                    bool published = false;
+                    auto ensure_released = boost::scope::make_scope_exit([&]() noexcept {
+                        acceptor_box->reset();
+                        if (!published) {
+                            published = true;
+                            try {
+                                publish_released(result<void>::err(
+                                    MakeError(ErrorCode::InternalError, "HTTP owner exited abnormally")));
+                            } catch (...) {
+                            }
+                        }
+                    });
                     auto done = bbt_co_await ServeHttp(impl, *acceptor_box, server_options, rt);
                     acceptor_box->reset();
+                    published = true;
                     publish_released(std::move(done));
                 },
                 submitted);
@@ -358,32 +382,46 @@ struct HttpIngress::Impl {
                 return;
         } catch (...) {
         }
-        acceptor_box->reset();
+        if (acceptor_box)
+            acceptor_box->reset();
         publish_released(result<void>::err(MakeError(ErrorCode::RuntimeUnavailable, "cannot submit HTTP owner")));
     }
 
     /**
-     * 锁外合成并原子切换全局 Router 快照；自动剔除已停服/卸载的陈旧路由。
+     * 锁外合成并原子切换全局 Router 快照；upsert 与 remove 均在构建成功后一次提交，
+     * 并在每次重试时按同代次复用 inflight 计数及剔除已失效陈旧路由。
      */
     static result<void> Rebuild(const std::shared_ptr<Impl>& impl,
-                                const std::shared_ptr<const PublishedRoute>& upsert) {
+                                const std::shared_ptr<const PublishedRoute>& upsert,
+                                const ObjectId* remove_id = nullptr,
+                                std::uint64_t remove_generation = 0) {
         for (;;) {
             std::vector<std::shared_ptr<const PublishedRoute>> active;
             std::vector<ObjectId> stale_ids;
+            std::shared_ptr<const PublishedRoute> effective_upsert;
             std::uint64_t version = 0;
             std::function<void()> hook;
             IngressRuntime rt;
+            bool will_remove_target = false;
             {
                 std::lock_guard<std::mutex> lock(impl->mtx);
-                if (impl->released) {
-                    return upsert ? result<void>::err(MakeError(ErrorCode::Closed, "HttpIngress released"))
+                if (impl->IsClosedLocked()) {
+                    return upsert ? result<void>::err(MakeError(ErrorCode::Closed, "HttpIngress closed"))
                                   : result<void>::ok();
                 }
                 version = impl->route_version;
                 hook = impl->publish_build_hook_for_test;
                 rt = impl->runtime;
+                if (remove_id) {
+                    auto rit = impl->routes.find(*remove_id);
+                    if (rit == impl->routes.end() || rit->second->generation != remove_generation)
+                        return result<void>::ok();
+                    will_remove_target = true;
+                }
                 for (const auto& [id, r] : impl->routes) {
                     if (upsert && id == upsert->id)
+                        continue;
+                    if (will_remove_target && id == *remove_id)
                         continue;
                     if (rt.IsServiceActive(r->id, r->generation, r->dispatch_epoch))
                         active.push_back(r);
@@ -393,7 +431,13 @@ struct HttpIngress::Impl {
                 if (upsert) {
                     if (!rt.IsServiceActive(upsert->id, upsert->generation, upsert->dispatch_epoch))
                         return result<void>::err(MakeError(ErrorCode::Closed, "HttpIngress: service closed during publish"));
-                    active.push_back(upsert);
+                    auto candidate = std::make_shared<PublishedRoute>(*upsert);
+                    if (auto it = impl->routes.find(candidate->id);
+                        it != impl->routes.end() && it->second->generation == candidate->generation) {
+                        candidate->inflight = it->second->inflight;
+                    }
+                    effective_upsert = std::move(candidate);
+                    active.push_back(effective_upsert);
                 }
             }
 
@@ -426,9 +470,9 @@ struct HttpIngress::Impl {
             std::vector<std::shared_ptr<const PublishedRoute>> dropped;
             {
                 std::lock_guard<std::mutex> lock(impl->mtx);
-                if (impl->released) {
-                    return upsert ? result<void>::err(MakeError(ErrorCode::Closed, "HttpIngress released"))
-                                  : result<void>::ok();
+                if (impl->IsClosedLocked()) {
+                    return effective_upsert ? result<void>::err(MakeError(ErrorCode::Closed, "HttpIngress closed"))
+                                            : result<void>::ok();
                 }
                 if (impl->route_version != version)
                     continue;
@@ -438,12 +482,19 @@ struct HttpIngress::Impl {
                         impl->routes.erase(it);
                     }
                 }
-                if (upsert) {
-                    if (!rt.IsServiceActive(upsert->id, upsert->generation, upsert->dispatch_epoch))
+                if (will_remove_target) {
+                    if (auto it = impl->routes.find(*remove_id);
+                        it != impl->routes.end() && it->second->generation == remove_generation) {
+                        dropped.push_back(std::move(it->second));
+                        impl->routes.erase(it);
+                    }
+                }
+                if (effective_upsert) {
+                    if (!rt.IsServiceActive(effective_upsert->id, effective_upsert->generation, effective_upsert->dispatch_epoch))
                         return result<void>::err(MakeError(ErrorCode::Closed, "HttpIngress: service closed before commit"));
-                    impl->routes[upsert->id] = upsert;
+                    impl->routes[effective_upsert->id] = effective_upsert;
                     ++impl->route_version;
-                } else if (!stale_ids.empty()) {
+                } else if (will_remove_target || !stale_ids.empty()) {
                     ++impl->route_version;
                 }
                 old_handler = std::exchange(impl->current_handler, std::move(handler));
@@ -479,8 +530,8 @@ bbt_co_domain_only result<void> HttpIngress::Publish(const ObjectHandle& service
     IngressRuntime rt;
     {
         std::lock_guard<std::mutex> lock(m_impl->mtx);
-        if (m_impl->released)
-            return result<void>::err(MakeError(ErrorCode::Closed, "HttpIngress released"));
+        if (m_impl->IsClosedLocked())
+            return result<void>::err(MakeError(ErrorCode::Closed, "HttpIngress closed"));
         rt = m_impl->runtime;
     }
     if (!rt)
@@ -509,30 +560,26 @@ bbt_co_domain_only result<void> HttpIngress::Publish(const ObjectHandle& service
     spec->prefix = std::move(prefix);
     spec->router = std::move(router);
     spec->max_inflight = max_inflight;
-    {
-        std::lock_guard<std::mutex> lock(m_impl->mtx);
-        if (auto it = m_impl->routes.find(spec->id); it != m_impl->routes.end() &&
-                                                     it->second->generation == spec->generation) {
-            spec->inflight = it->second->inflight;
-        }
-    }
     return Impl::Rebuild(m_impl, spec);
 }
 
 bbt_co_domain_only result<void> HttpIngress::Unpublish(const ObjectHandle& service) {
-    std::shared_ptr<const PublishedRoute> removed;
+    IngressRuntime rt;
+    std::uint64_t generation = 0;
     {
         std::lock_guard<std::mutex> lock(m_impl->mtx);
-        if (m_impl->released)
+        if (m_impl->IsClosedLocked())
             return result<void>::ok();
+        rt = m_impl->runtime;
         auto it = m_impl->routes.find(service.Id());
         if (it == m_impl->routes.end())
             return result<void>::ok();
-        removed = std::move(it->second);
-        m_impl->routes.erase(it);
-        ++m_impl->route_version;
+        generation = it->second->generation;
     }
-    return Impl::Rebuild(m_impl, nullptr);
+    if (!rt || !rt.OwnsServiceGeneration(service, generation))
+        return result<void>::ok();
+    const ObjectId service_id = service.Id();
+    return Impl::Rebuild(m_impl, nullptr, &service_id, generation);
 }
 
 result<void> HttpIngress::AttachRuntime(IngressRuntime runtime) {
@@ -576,12 +623,15 @@ bbt_co_async result<void> HttpIngress::Start(const IngressTransport& transport, 
         std::lock_guard<std::mutex> lock(m_impl->mtx);
         if (m_impl->close_reason)
             return result<void>::err(*m_impl->close_reason);
-        if (m_impl->owner_pending || m_impl->server_ready)
+        if (m_impl->released)
+            return result<void>::err(MakeError(ErrorCode::Closed, "HTTP ingress already released"));
+        if (m_impl->start_attempted || m_impl->owner_pending || m_impl->server_ready)
             return result<void>::err(MakeError(ErrorCode::RuntimeUnavailable, "HTTP ingress already started"));
         rt = transport.runtime ? transport.runtime : m_impl->runtime;
         if (!rt)
             return result<void>::err(MakeError(ErrorCode::InvalidArgument, "HTTP ingress runtime unavailable"));
         m_impl->bound_endpoint = transport.bound_endpoint;
+        m_impl->start_attempted = true;
         m_impl->owner_pending = true;
     }
 
@@ -639,11 +689,13 @@ bbt_co_async result<void> HttpIngress::CoDrain(bbt::co::Deadline deadline) {
 void HttpIngress::Release() noexcept {
     std::shared_ptr<const inf_http::ServerHandler> old_handler;
     std::map<ObjectId, std::shared_ptr<const PublishedRoute>> old_routes;
+    IngressRuntime old_runtime;
     {
         std::lock_guard<std::mutex> lock(m_impl->mtx);
         m_impl->released = true;
         old_handler = std::move(m_impl->current_handler);
         old_routes = std::move(m_impl->routes);
+        old_runtime = std::move(m_impl->runtime);
     }
 }
 

@@ -491,7 +491,16 @@ bbt_co_async result<void> InfraHttpHost::_Start(bbt::co::Deadline deadline) {
             m_limits,
             owns_listener ? bound_endpoint : std::string{},
             ingress_runtime};
-        auto started = bbt_co_await ingress->Start(transport, deadline);
+        result<void> started = result<void>::ok();
+        try {
+            started = bbt_co_await ingress->Start(transport, deadline);
+        } catch (const std::exception& ex) {
+            started = result<void>::err(MakeError(
+                ErrorCode::InternalError, std::string("ingress Start threw: ") + ex.what()));
+        } catch (...) {
+            started = result<void>::err(MakeError(
+                ErrorCode::InternalError, "ingress Start threw non-standard exception"));
+        }
         if (!started)
             return started;
     }

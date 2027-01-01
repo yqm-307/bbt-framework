@@ -44,6 +44,7 @@
 #include <bbt/infra/http/Client.hpp>
 #include <bbt/infra/http/Router.hpp>
 #include <bbt/infra/net/Error.hpp>
+#include <bbt/infra/net/interface/IAcceptor.hpp>
 
 #include <bbt/framework/Framework.hpp>
 #include <bbt/framework/HostRuntime.hpp>
@@ -1479,6 +1480,159 @@ BOOST_AUTO_TEST_CASE(ac3_1_borrow_network_source_state_matrix) {
             app.Ref().reset();
         });
     }
+}
+
+namespace {
+
+class StubAcceptor final : public net::IAcceptor {
+public:
+    net::ConnectionResult Accept(const bbt::co::WaitOptions& = {}) override {
+        return {net::make_error_code(net::NetErrc::Closed), nullptr};
+    }
+
+    void Close() noexcept override {}
+
+    std::error_code LocalAddresses(std::vector<net::Address>&) const override {
+        return {};
+    }
+
+    net::RoleDomain GetDomain() const noexcept override {
+        return net::RoleDomain{};
+    }
+};
+
+}
+
+/**
+ * 跨 App 复用同一 HttpIngress 失败时不影响原 App，同 App 重复挂载同一实例也被拒绝。
+ */
+BOOST_AUTO_TEST_CASE(ac2_6_cross_app_attach_and_duplicate_ingress_isolation) {
+    framework_test::TestEngineFixture fix;
+    HttpClientBox client;
+    CoAppHolder app1;
+    std::string endpoint;
+    auto shared = MakeHttpIngress();
+
+    framework_test::RunNetworkCo([&] {
+        app1.Ref() = fw::MakeCoAppWithHostGateForTest(
+            BaseOptions().AddIngress(shared), "cross_app_owner", fix.Gate());
+        fw::ServiceSpec<TaggedHttpService> svc("owner_svc");
+        svc.SetOptions(fw::ServiceOptions{}.SetConfig(
+            TaggedHttpService::Options{shared, "/shared", "alive", nullptr, nullptr, nullptr}));
+        ExpectOk(bbt_co_await app1->CoInstallService(std::move(svc)), "install owner_svc");
+        ExpectOkVoid(bbt_co_await app1->CoStart(), "start app1");
+        endpoint = app1->BoundEndpoint();
+    });
+
+    const auto before = client.Request(endpoint, "GET", "/shared/ping");
+    BOOST_CHECK_EQUAL(before.status_code, 200);
+    BOOST_CHECK_EQUAL(before.body, "alive");
+
+    framework_test::RunNetworkCo([&] {
+        auto app2 = fw::MakeCoAppWithHostGateForTest(
+            BaseOptions().AddIngress(shared), "cross_app_intruder", fix.Gate());
+        auto started = bbt_co_await app2->CoStart();
+        BOOST_CHECK(!started && started.error().code == ErrorCode::InvalidArgument);
+        ExpectOkVoid(bbt_co_await app2->CoStop(), "stop app2");
+    });
+
+    const auto after = client.Request(endpoint, "GET", "/shared/ping");
+    BOOST_CHECK_EQUAL(after.status_code, 200);
+    BOOST_CHECK_EQUAL(after.body, "alive");
+
+    framework_test::RunNetworkCo([&] {
+        ExpectOkVoid(bbt_co_await app1->CoStop(), "stop app1");
+        BOOST_CHECK(app1->State() == fw::AppState::Stopped);
+        app1.Ref().reset();
+
+        auto dup = MakeHttpIngress();
+        auto app_dup = fw::MakeCoAppWithHostGateForTest(
+            BaseOptions().AddIngress(dup).AddIngress(dup), "same_app_dup_ingress", fix.Gate());
+        auto dup_started = bbt_co_await app_dup->CoStart();
+        BOOST_CHECK(!dup_started && dup_started.error().code == ErrorCode::InvalidArgument);
+        ExpectOkVoid(bbt_co_await app_dup->CoStop(), "stop app_dup");
+    });
+}
+
+/**
+ * 旧代次服务句柄调用 Unpublish 不会误删同名重装后的新代次路由。
+ */
+BOOST_AUTO_TEST_CASE(ac2_5_stale_handle_unpublish_preserves_new_generation) {
+    framework_test::TestEngineFixture fix;
+    HttpClientBox client;
+    CoAppHolder app;
+    std::string endpoint;
+    auto http_ingress = MakeHttpIngress();
+
+    framework_test::RunNetworkCo([&] {
+        app.Ref() = fw::MakeCoAppWithHostGateForTest(
+            BaseOptions().AddIngress(http_ingress), "stale_unpublish", fix.Gate());
+        fw::ServiceSpec<TaggedHttpService> v1("same_name");
+        v1.SetOptions(fw::ServiceOptions{}.SetConfig(
+            TaggedHttpService::Options{http_ingress, "/svc", "v1", nullptr, nullptr, nullptr}));
+        auto h1 = ExpectOk(bbt_co_await app->CoInstallService(std::move(v1)), "install v1");
+        ExpectOkVoid(bbt_co_await app->CoStart(), "start app");
+        endpoint = app->BoundEndpoint();
+
+        ExpectOkVoid(bbt_co_await app->CoStopObject(h1), "stop v1");
+        ExpectOkVoid(bbt_co_await app->CoUninstall(h1), "uninstall v1");
+
+        fw::ServiceSpec<TaggedHttpService> v2("same_name");
+        v2.SetOptions(fw::ServiceOptions{}.SetConfig(
+            TaggedHttpService::Options{http_ingress, "/svc", "v2", nullptr, nullptr, nullptr}));
+        auto h2 = ExpectOk(bbt_co_await app->CoInstallService(std::move(v2)), "install v2");
+        ExpectOkVoid(bbt_co_await app->CoStartObject(h2), "start v2");
+
+        ExpectOkVoid(http_ingress->Unpublish(h1), "stale unpublish");
+    });
+
+    const auto resp = client.Request(endpoint, "GET", "/svc/ping");
+    BOOST_CHECK_EQUAL(resp.status_code, 200);
+    BOOST_CHECK_EQUAL(resp.body, "v2");
+
+    framework_test::RunNetworkCo([&] {
+        ExpectOkVoid(bbt_co_await app->CoStop(), "stop stale_unpublish");
+        app.Ref().reset();
+    });
+}
+
+/**
+ * Close/Release 封口 Publish 与 Start，且已启动的 HttpIngress 拒绝重复 Start。
+ */
+BOOST_AUTO_TEST_CASE(ac2_6_close_and_release_seal_publish_and_start) {
+    framework_test::TestEngineFixture fix;
+    auto http_ingress = MakeHttpIngress();
+    auto acceptor = std::make_shared<StubAcceptor>();
+
+    framework_test::RunNetworkCo([&] {
+        auto app = fw::MakeCoAppWithHostGateForTest(
+            BaseOptions().AddIngress(http_ingress), "close_seal", fix.Gate());
+        fw::ServiceSpec<TaggedHttpService> svc("seal_svc");
+        svc.SetOptions(fw::ServiceOptions{}.SetConfig(
+            TaggedHttpService::Options{http_ingress, "/seal", "ok", nullptr, nullptr, nullptr}));
+        auto svc_h = ExpectOk(bbt_co_await app->CoInstallService(std::move(svc)), "install seal_svc");
+        ExpectOkVoid(bbt_co_await app->CoStart(), "start close_seal");
+
+        fw::IngressTransport transport{acceptor, BaseOptions().NetworkLimits(), "127.0.0.1:1", {}};
+        auto dup_start = bbt_co_await http_ingress->Start(transport, Clock::now() + 1000ms);
+        BOOST_CHECK(!dup_start && dup_start.error().code == ErrorCode::RuntimeUnavailable);
+
+        auto before_close = http_ingress->Publish(svc_h, "/ok2", http::Router{});
+        ExpectOkVoid(std::move(before_close), "publish before close");
+
+        http_ingress->Close(fw::MakeError(ErrorCode::Closed, "manual close"));
+        auto after_close = http_ingress->Publish(svc_h, "/after", http::Router{});
+        BOOST_CHECK(!after_close && after_close.error().code == ErrorCode::Closed);
+
+        ExpectOkVoid(bbt_co_await app->CoStop(), "stop close_seal");
+        auto after_stop = http_ingress->Publish(svc_h, "/after_stop", http::Router{});
+        BOOST_CHECK(!after_stop && after_stop.error().code == ErrorCode::Closed);
+
+        auto fresh_released = MakeHttpIngress();
+        fresh_released->Release();
+        auto start_released = bbt_co_await fresh_released->Start(transport, Clock::now() + 1000ms);
+        BOOST_CHECK(!start_released && start_released.error().code == ErrorCode::Closed);
+    });
 }
 
 BOOST_AUTO_TEST_SUITE_END()

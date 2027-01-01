@@ -66,6 +66,7 @@ struct IngressExecutionGuard::State : public bbt::co::CoRuntimeOnly {
 };
 
 struct IngressRuntime::Impl {
+    mutable std::mutex mtx;
     std::shared_ptr<detail::Registry> registry;
     std::weak_ptr<INetworkHost> host;
 };
@@ -109,6 +110,17 @@ bbt_co_domain_only result<IngressPublishTarget> IngressRuntime::ResolvePublishTa
     return Out::ok(IngressPublishTarget{entry->id, entry->generation, entry->dispatch_epoch});
 }
 
+bool IngressRuntime::OwnsServiceGeneration(const ObjectHandle& service,
+                                           std::uint64_t expected_generation) const noexcept {
+    if (!m_impl || !m_impl->registry)
+        return false;
+    std::lock_guard<std::mutex> lock(m_impl->registry->Mutex());
+    auto resolved = m_impl->registry->ResolveHandleLocked(service);
+    return resolved &&
+           resolved.value()->kind == ObjectKind::Service &&
+           resolved.value()->generation == expected_generation;
+}
+
 bool IngressRuntime::IsServiceActive(const ObjectId& service_id,
                                      std::uint64_t generation,
                                      std::uint64_t dispatch_epoch) const noexcept {
@@ -138,24 +150,37 @@ bbt_co_domain_only IngressExecutionGuard IngressRuntime::AcquireServiceExecution
             MakeError(ErrorCode::RuntimeUnavailable, "ingress runtime unavailable"));
     }
     auto reg = m_impl->registry;
-    if (!reg->AcquireDispatchLease(service_id, dispatch_epoch, generation)) {
-        return IngressExecutionGuard(
-            MakeError(ErrorCode::RuntimeUnavailable, "service unavailable"));
-    }
-    LeaseReleaser lease(reg, service_id);
+    ObjectId id_copy = service_id;
     auto ctx = std::make_shared<RequestContext>();
     ctx->deadline = deadline;
     ctx->peer_principal = std::move(peer_principal);
+    if (!reg->AcquireDispatchLease(id_copy, dispatch_epoch, generation)) {
+        return IngressExecutionGuard(
+            MakeError(ErrorCode::RuntimeUnavailable, "service unavailable"));
+    }
+    LeaseReleaser lease(reg, std::move(id_copy));
     auto state = std::make_unique<IngressExecutionGuard::State>(
         std::move(lease), reg, std::move(ctx));
     return IngressExecutionGuard(std::move(state));
 }
 
-void IngressRuntime::NotifyOwnerFailure(Error reason) const noexcept {
+Error IngressRuntime::NotifyOwnerFailure(Error reason) const noexcept {
     if (!m_impl)
-        return;
-    if (auto host = m_impl->host.lock())
-        host->Close(std::move(reason));
+        return reason;
+    std::weak_ptr<INetworkHost> weak_host;
+    {
+        std::lock_guard<std::mutex> lock(m_impl->mtx);
+        weak_host = m_impl->host;
+    }
+    if (auto host = weak_host.lock()) {
+        try {
+            host->Close(reason);
+            if (auto latched = host->CloseReason())
+                return std::move(*latched);
+        } catch (...) {
+        }
+    }
+    return reason;
 }
 
 IngressRuntime detail::IngressRuntimeAccess::Make(std::shared_ptr<Registry> registry,
@@ -164,6 +189,14 @@ IngressRuntime detail::IngressRuntimeAccess::Make(std::shared_ptr<Registry> regi
     impl->registry = std::move(registry);
     impl->host = std::move(host);
     return IngressRuntime(std::move(impl));
+}
+
+void detail::IngressRuntimeAccess::BindHost(const IngressRuntime& runtime,
+                                            std::weak_ptr<INetworkHost> host) noexcept {
+    if (!runtime.m_impl)
+        return;
+    std::lock_guard<std::mutex> lock(runtime.m_impl->mtx);
+    runtime.m_impl->host = std::move(host);
 }
 
 }

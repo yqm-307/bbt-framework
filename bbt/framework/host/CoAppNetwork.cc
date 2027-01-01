@@ -11,7 +11,7 @@
 namespace bbt::framework {
 
 void CoApp::_ReleaseIngresses() noexcept {
-    for (const auto& ingress : m_options.Ingresses()) {
+    for (const auto& ingress : m_net->owned_ingresses) {
         if (ingress)
             ingress->Release();
     }

@@ -395,20 +395,35 @@ CoApp::CoApp(AppOptions options, std::string name, std::shared_ptr<detail::HostG
     const bool has_rpc_listen = m_options.ListenUri().has_value();
     const bool has_rpc_egress = has_rpc_listen || !m_options.StaticRoutes().empty() ||
                                 m_options.DynamicRoutes() != nullptr || !m_options.LocalIdentity().empty();
-    m_net->host = std::make_shared<InfraHttpHost>(
-        m_options.NetworkLimits(), m_options.ListenAddr(),
-        m_options.LocalIdentity(), [signal = m_shutdown](std::error_code error) noexcept { signal->Request(error); },
-        nullptr, std::move(gate), m_options.Ingresses(), has_rpc_egress);
-    m_net->runtime = MakeRuntimeState(m_options, m_net->host);
-    m_net->ingress_runtime = detail::IngressRuntimeAccess::Make(m_registry, m_net->host);
-    m_net->host->InstallRpcHandler(RpcAdmission{m_net->runtime});
-    m_net->host->SetIngressRuntime(m_net->ingress_runtime);
+    m_net->runtime = MakeRuntimeState(m_options, nullptr);
+    m_net->ingress_runtime = detail::IngressRuntimeAccess::Make(m_registry, {});
+    std::set<const IProtocolIngress*> seen_ingresses;
     for (const auto& ingress : m_options.Ingresses()) {
         if (!ingress)
             continue;
-        if (auto attached = ingress->AttachRuntime(m_net->ingress_runtime); !attached && !m_net->ingress_attach_error)
-            m_net->ingress_attach_error = std::move(attached.error());
+        if (!seen_ingresses.insert(ingress.get()).second) {
+            if (!m_net->ingress_attach_error) {
+                m_net->ingress_attach_error = MakeError(
+                    ErrorCode::InvalidArgument, "CoApp: duplicate ingress instance in AppOptions");
+            }
+            continue;
+        }
+        auto attached = ingress->AttachRuntime(m_net->ingress_runtime);
+        if (!attached) {
+            if (!m_net->ingress_attach_error)
+                m_net->ingress_attach_error = std::move(attached.error());
+            continue;
+        }
+        m_net->owned_ingresses.push_back(ingress);
     }
+    m_net->host = std::make_shared<InfraHttpHost>(
+        m_options.NetworkLimits(), m_options.ListenAddr(),
+        m_options.LocalIdentity(), [signal = m_shutdown](std::error_code error) noexcept { signal->Request(error); },
+        nullptr, std::move(gate), m_net->owned_ingresses, has_rpc_egress);
+    m_net->runtime->host = m_net->host;
+    detail::IngressRuntimeAccess::BindHost(m_net->ingress_runtime, m_net->host);
+    m_net->host->InstallRpcHandler(RpcAdmission{m_net->runtime});
+    m_net->host->SetIngressRuntime(m_net->ingress_runtime);
 }
 
 CoApp::CoApp(AppOptions options, CoAppSeam seam)
@@ -428,11 +443,24 @@ CoApp::CoApp(AppOptions options, CoAppSeam seam)
     m_net->ingress_runtime = detail::IngressRuntimeAccess::Make(m_registry, m_net->host);
     if (m_net->host)
         m_net->host->SetIngressRuntime(m_net->ingress_runtime);
+    std::set<const IProtocolIngress*> seen_ingresses;
     for (const auto& ingress : m_options.Ingresses()) {
         if (!ingress)
             continue;
-        if (auto attached = ingress->AttachRuntime(m_net->ingress_runtime); !attached && !m_net->ingress_attach_error)
-            m_net->ingress_attach_error = std::move(attached.error());
+        if (!seen_ingresses.insert(ingress.get()).second) {
+            if (!m_net->ingress_attach_error) {
+                m_net->ingress_attach_error = MakeError(
+                    ErrorCode::InvalidArgument, "CoApp: duplicate ingress instance in AppOptions");
+            }
+            continue;
+        }
+        auto attached = ingress->AttachRuntime(m_net->ingress_runtime);
+        if (!attached) {
+            if (!m_net->ingress_attach_error)
+                m_net->ingress_attach_error = std::move(attached.error());
+            continue;
+        }
+        m_net->owned_ingresses.push_back(ingress);
     }
 }
 
