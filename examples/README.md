@@ -5,7 +5,7 @@
 
 | 需求 | 例程 | 公开面 | 边界 |
 |---|---|---|---|
-| 最简原生 HTTP/1.1 服务端 | [`http_test.cc`](http_test.cc) | `BBT_FRAMEWORK_MAIN_WITH_SETUP_AND_ARGS()`、`AppOptions::ListenHttp`、`CoServiceBase::OnConfigureHttp`、`CoWaitShutdownRequest` | HTTP-only 免身份；不注册 ctest，自动化验收见 `framework.http_ingress` |
+| 最简原生 HTTP/1.1 服务端 | [`http_test.cc`](http_test.cc) | `BBT_FRAMEWORK_MAIN_WITH_SETUP_AND_ARGS()`、`AppOptions::AddIngress`、`ext::http::HttpIngress`（`Publish`/`Unpublish`）、`CoWaitShutdownRequest` | HTTP-only 免身份；链接 `bbt::framework_http`；不注册 ctest，自动化验收见 `framework.http_ingress` |
 | 服务私有组件隔离与热重载 | [`component_services/`](component_services/README.md) | `ServiceSpec`/`DynamicServiceSpec`、`FindServiceComponent`、`GetServiceComponent<C>`、`GetComponent<C>(role)`、`PriceBook::CoReload`/`CoCommitReload`、`CoObserve` | 服务间 Share-Nothing 隔离，每个服务拥有独立私有组件实例，禁止直调组件生命周期 |
 | 跨进程模块复用（代码层） | 同上（`node` 模式） | 同一业务头 `store.hpp` 在独立进程各自装配 | 两个进程各有独立组件实例，不是 RPC、不是集群、不是服务发现 |
 | 结构化 RPC / 跨语言 wire | [`getvalue/`](getvalue/README.md) | `BBT_FRAMEWORK_MAIN_WITH_SETUP_AND_ARGS()`、`CoService` + `kRpcMethods`（`ProtoMethod`）、infra RPC 会话 + `ProtoCodec` | 需要 protobuf 前缀与 `BBT_INFRA_RPC_NET=ON`；单服务 |

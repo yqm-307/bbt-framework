@@ -207,6 +207,7 @@ bbt_co_async result<void> InfraHttpHost::_ServeRpc(const std::shared_ptr<Handler
     } catch (...) {
         reason = MakeError(ErrorCode::InternalError, "RPC owner failed");
     }
+    std::optional<Error> broadcast_reason;
     {
         std::lock_guard<std::mutex> lock(state->mtx);
         state->open = false;
@@ -215,7 +216,11 @@ bbt_co_async result<void> InfraHttpHost::_ServeRpc(const std::shared_ptr<Handler
             reason = state->close_reason;
         else if (state->rpc_start)
             state->close_reason = reason;
+        if (state->close_reason)
+            broadcast_reason = state->close_reason;
     }
+    if (broadcast_reason)
+        _CloseIngresses(state, *broadcast_reason);
     _NotifyAllOwners(state);
 
     if (server)

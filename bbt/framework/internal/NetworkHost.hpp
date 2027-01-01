@@ -18,10 +18,10 @@
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
 #include <bbt/infra/common/NetworkTypes.hpp>
-#include <bbt/infra/http/Server.hpp>
 #include <bbt/infra/rpc/Request.hpp>
 #include <bbt/infra/rpc/Response.hpp>
 
+#include <bbt/framework/ProtocolIngress.hpp>
 #include <bbt/framework/Result.hpp>
 
 namespace bbt::infra::net {
@@ -40,7 +40,6 @@ public:
     using RpcDispatch = std::function<result<bbt::infra::rpc::Response>(
         const bbt::infra::rpc::Request& request, const std::function<void()>& on_dispatched,
         std::uint64_t local_attempt_id)>;
-    using HttpDispatch = bbt::infra::http::ServerHandler;
 
     virtual ~INetworkHost() = default;
 
@@ -67,9 +66,9 @@ public:
         bbt::co::Deadline deadline) = 0;
 
     /**
-     * @brief 等已接纳的 HTTP handler 排空完成；期间保持 RPC 出站 client 可用。
+     * @brief 等已接纳的协议扩展入站 handler 排空完成；期间保持 RPC 出站 client 可用。
      */
-    bbt_co_async virtual result<void> WaitHttpHandlersDone(bbt::co::Deadline deadline) {
+    bbt_co_async virtual result<void> WaitIngressHandlersDone(bbt::co::Deadline deadline) {
         (void)deadline;
         return result<void>::ok();
     }
@@ -96,9 +95,9 @@ public:
     virtual void InstallRpcHandler(RpcDispatch handler) { (void)handler; }
 
     /**
-     * 安装入站 HTTP 业务入口；每次请求经此转发读取最新已发布路由快照。
+     * 注入协议无关入站运行时句柄，供宿主在启动协议扩展时移交。
      */
-    virtual void InstallHttpHandler(HttpDispatch handler) { (void)handler; }
+    virtual void SetIngressRuntime(IngressRuntime runtime) { (void)runtime; }
 
     /**
      * 经宿主唯一会话 owner 发起出站 RPC 调用。

@@ -114,6 +114,14 @@ CHECK_REMOVED_MEMBER(fw::CoApp, RemovedCoBindRole, &T::CoBindRole);
 CHECK_REMOVED_MEMBER(fw::CoApp, RemovedCoUnbindRole, &T::CoUnbindRole);
 CHECK_REMOVED_MEMBER(fw::CoApp, RemovedFindComponent, &T::FindComponent);
 CHECK_REMOVED_MEMBER(fw::CoApp, RemovedGetComponentByName, &T::template GetComponent<fw::CoComponent>);
+CHECK_REMOVED_MEMBER(fw::AppOptions, RemovedListenHttp, &T::ListenHttp);
+CHECK_REMOVED_MEMBER(fw::AppOptions, RemovedListenHttpUri, &T::ListenHttpUri);
+CHECK_REMOVED_MEMBER(fw::AppOptions, RemovedListenHttpAddr, &T::ListenHttpAddr);
+CHECK_REMOVED_MEMBER(fw::ServiceOptions, RemovedSetHttpPrefix, &T::SetHttpPrefix);
+CHECK_REMOVED_MEMBER(fw::ServiceOptions, RemovedHttpPrefix, &T::HttpPrefix);
+CHECK_REMOVED_MEMBER(fw::ServiceOptions, RemovedSetProtocolOption, &T::template SetProtocolOption<int>);
+CHECK_REMOVED_MEMBER(fw::ServiceOptions, RemovedGetProtocolOption, &T::template GetProtocolOption<int>);
+CHECK_REMOVED_MEMBER(fw::CoServiceBase, RemovedOnConfigureHttp, &T::OnConfigureHttp);
 #undef CHECK_REMOVED_MEMBER
 #undef REMOVED_NAME
 
@@ -396,12 +404,45 @@ BOOST_AUTO_TEST_CASE(legacy_bridge_headers_are_gone) {
     BOOST_CHECK(!fs::exists(root / "bbt/framework/internal/ErrorDomainRule.hpp"));
     BOOST_CHECK(!fs::exists(root / "bbt/framework/actor/OrderedIngress.cc"));
     BOOST_CHECK(!fs::exists(root / "bbt/framework/actor/OrderedSession.cc"));
+    BOOST_CHECK(!fs::exists(root / "bbt/framework/host/HttpIngressOwner.cc"));
 
     /**
      * 唯一聚合头与新接线在场。
      */
     BOOST_CHECK(fs::exists(root / "bbt/framework/Framework.hpp"));
+    BOOST_CHECK(fs::exists(root / "bbt/framework/ProtocolIngress.hpp"));
     BOOST_CHECK(fs::exists(root / "bbt/framework/internal/NetworkHost.hpp"));
+}
+
+BOOST_AUTO_TEST_CASE(core_is_protocol_agnostic_for_http) {
+    const fs::path core_root = fs::path(kSourceRoot) / "bbt/framework";
+    std::size_t scanned_core = 0;
+    for (const auto& entry : fs::recursive_directory_iterator(core_root)) {
+        if (!entry.is_regular_file())
+            continue;
+        const auto rel = fs::relative(entry.path(), core_root).generic_string();
+        if (rel.rfind("ext/", 0) == 0 || !IsScannedFile(entry.path()) || rel == "CMakeLists.txt")
+            continue;
+        ++scanned_core;
+        const std::string text = ReadAll(entry.path());
+        BOOST_CHECK_MESSAGE(text.find("bbt/infra/http/") == std::string::npos,
+                            entry.path() << " core file must not include bbt/infra/http/");
+        BOOST_CHECK_MESSAGE(text.find("ListenHttp") == std::string::npos,
+                            entry.path() << " core file must not reference ListenHttp");
+        BOOST_CHECK_MESSAGE(text.find("SetHttpPrefix") == std::string::npos,
+                            entry.path() << " core file must not reference SetHttpPrefix");
+        BOOST_CHECK_MESSAGE(text.find("OnConfigureHttp") == std::string::npos,
+                            entry.path() << " core file must not reference OnConfigureHttp");
+    }
+    BOOST_REQUIRE_GT(scanned_core, 0u);
+
+    for (const auto* ext_file : {"bbt/framework/ext/HttpIngress.hpp", "bbt/framework/ext/HttpIngress.cc"}) {
+        const fs::path path = fs::path(kSourceRoot) / ext_file;
+        BOOST_REQUIRE(fs::exists(path));
+        const std::string text = ReadAll(path);
+        BOOST_CHECK_MESSAGE(text.find("bbt/framework/internal/") == std::string::npos,
+                            path << " HTTP extension must not include bbt/framework/internal/");
+    }
 }
 
 /**

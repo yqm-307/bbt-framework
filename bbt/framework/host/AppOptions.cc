@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <system_error>
 
+#include <bbt/framework/ProtocolIngress.hpp>
+
 namespace bbt::framework {
 
 namespace {
@@ -29,9 +31,8 @@ AppOptions& AppOptions::Listen(std::string uri) {
     return *this;
 }
 
-AppOptions& AppOptions::ListenHttp(std::string uri) {
-    m_listen_http = std::move(uri);
-    m_listen_http_addr = ParseListenUri(*m_listen_http);
+AppOptions& AppOptions::AddIngress(std::shared_ptr<IProtocolIngress> ingress) {
+    m_ingresses.push_back(std::move(ingress));
     return *this;
 }
 
@@ -53,7 +54,13 @@ result<void> AppOptions::Validate() const {
     if (m_lifecycle_budget.count() <= 0)
         return result<void>::err(MakeError(ErrorCode::InvalidArgument,
                                            "AppOptions: SetLifecycleBudget must be a finite positive value"));
+    for (const auto& ingress : m_ingresses) {
+        if (!ingress) {
+            return result<void>::err(MakeError(ErrorCode::InvalidArgument,
+                                               "AppOptions: ingress must not be null"));
+        }
+    }
     return result<void>::ok();
 }
 
-} // namespace bbt::framework
+}

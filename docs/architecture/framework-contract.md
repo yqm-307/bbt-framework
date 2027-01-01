@@ -13,8 +13,8 @@
 ## 2. 协程生命周期与失败终态
 
 - 装配、启动、停止和卸载在受管协程中执行。生命周期回调与观察者通知不在持 Registry 锁时调用。框架捕获 hook 的错误和异常并关联到实例、阶段和错误码。
-- 预校验失败（重名、缺失必需角色、`RoleMethod` 类型不符、依赖环、`AppLimits` 不足、重复消费 Spec、非法 `HttpPrefix` 等）保证零登记、零绑定、零业务 hook。
-- `Install` 期某组件/服务 `OnInstall` 失败或 `OnConfigureHttp` 失败且回滚完成时撤销整棵候选子树（不留 `InstallFailed` 半成品）并保留诊断；回滚仅对已完成 `OnInstall` 的对象执行 `OnStop`/`OnUninstall`；若回滚自身失败或超时，则保留未收口条目为 `UninstallIncomplete` + `PendingCleanup` 并记录双诊断，清理完成前禁止同名重装，可经 `CoUninstall(service)` 续等。
+- 预校验失败（重名、缺失必需角色、`RoleMethod` 类型不符、依赖环、`AppLimits` 不足或重复消费 Spec 等）保证零登记、零绑定、零业务 hook。
+- `Install` 期某组件/服务 `OnInstall` 失败且回滚完成时撤销整棵候选子树（不留 `InstallFailed` 半成品）并保留诊断；回滚仅对已完成 `OnInstall` 的对象执行 `OnStop`/`OnUninstall`；若回滚自身失败或超时，则保留未收口条目为 `UninstallIncomplete` + `PendingCleanup` 并记录双诊断，清理完成前禁止同名重装，可经 `CoUninstall(service)` 续等。
 - 组件按依赖拓扑启动，关闭按依赖逆序。`CoStartObject(service)` 失败且 `hooks_in_flight == 0` 时逆拓扑回滚已启动私有组件并保留可重试的服务装配关系；若 `hooks_in_flight > 0`（超时仍在运行）或回滚停止失败，绝不销毁依赖，整棵未收口子树封门置 `StopIncomplete` 并记录 `PendingCleanup`，未排空前禁止重启/卸载。
 - 未启动、仍在启动、失败或已关门的源服务不能通过 `ServiceCaller` 发出新请求。源实例的状态和出站接线在同一 Registry 临界区核对，未激活前拒绝发送；就绪后的远程调用仍需要实际可用的网络出站通道。单实例关闭限制自己的接纳，卸载仅撤除该实例的发布与私有组件。
 - 服务和组件可以在自己的 `OnStart` 中调用 `SpawnTask`，无需 RPC 或外部触发。提交即占配额，任务只在本次启动进入 `Running` 后执行；启动失败则撤销，旧 hook 或任务未退出时重试返回 `Overloaded`。不要在 `OnStart` 中等待这些任务。运行期间也可继续提交。
@@ -82,6 +82,6 @@
 
 ## 7. 网络宿主与协议职责
 
-业务分发与网络能否启动分离；无监听也可显式做本地调用。单 Engine 支持无网络、HTTP-only（`AppOptions::ListenHttp`，免身份）、HTTP Gateway（`ListenHttp` + RPC 出站）、RPC 监听（`Listen`）与纯 RPC 出站五种合法模式，双监听在启动前拒绝（`InvalidArgument`）。进程级基础设施经 `CoApp::BorrowNetworkSource()` 借用已就绪的宿主出站源（不含关闭权）。
+业务分发与网络能否启动分离；无监听也可显式做本地调用。核心通过 `ProtocolIngress.hpp`（`IProtocolIngress`、`IngressRuntime`、`IngressExecutionGuard`、`IngressTransport`）定义协议无关的入站扩展契约，不依赖具体 HTTP 实现或链接 `bbt::infra_http_net`。单 Engine 支持无网络、HTTP-only（挂载 `bbt::framework_http`，免身份）、HTTP Gateway（`HttpIngress` + RPC 出站）、RPC 监听（`Listen`）与纯 RPC 出站五种合法模式，多监听在启动前拒绝（`InvalidArgument`）。进程级基础设施经 `CoApp::BorrowNetworkSource()` 借用已就绪的宿主出站源（不含关闭权）。
 
-RPC 入站通过 `AdmissionHandler` 转移有界 `AdmissionItem`，不在网络 reader 执行业务；HTTP 入站经 `HttpIngressOwner.cc` 托管 `http::Server`，服务通过 `ServiceOptions::SetHttpPrefix` 与 `CoServiceBase::OnConfigureHttp` 在 `Install` 期声明冻结路由并由代次租约 gate 中间件保护。`HostRuntime.hpp` 提供标准 Co 宿主入口。原生主线程在 `HostHook` 中运行共享 Engine 并负责物理回收；`CoStop` 先限时排空 HTTP 入站（保持 RPC Client 出站可用）再排空 RPC 与等待 owner 释放，Engine 的 `Run()` 返回且处于 `Stopped` 才确认物理收口，详见[宿主执行与关闭](../guides/http-host.md#执行与关闭)。
+RPC 入站仍留在核心，通过 `AdmissionHandler` 转移有界 `AdmissionItem`，不在网络 reader 执行业务；HTTP 入站由独立扩展 `bbt::framework_http`（`bbt/framework/ext/HttpIngress.{hpp,cc}`）托管 `http::Server`，业务服务按需在 `OnStart()` / `OnStop()` 主动调用 `Publish(Handle(), prefix, router, max_inflight)` 与 `Unpublish(Handle())`，由 `IngressExecutionGuard` 代次租约护卫保护（即使遗漏 `Unpublish`，停服后也会自动拒新 503 并在后续重合成时修剪）。`HostRuntime.hpp` 提供标准 Co 宿主入口。原生主线程在 `HostHook` 中运行共享 Engine 并负责物理回收；`CoStop` 先限时排空协议扩展入站（保持 RPC Client 出站可用）再排空 RPC 与等待 owner 释放，Engine 的 `Run()` 返回且处于 `Stopped` 才确认物理收口，详见[宿主执行与关闭](../guides/http-host.md#执行与关闭)。

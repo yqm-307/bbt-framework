@@ -81,7 +81,7 @@ using ObjectId = std::string;
  * @brief 受管对象生命周期状态。
  *
  * 状态推进由 Registry 在锁内完成并向观察者派发 ObjectStateEvent；
- * OnInstall / OnConfigureHttp 失败且回滚完成时会整树撤销，仅在回滚未完成时
+ * OnInstall / 协议扩展安装失败且回滚完成时会整树撤销，仅在回滚未完成时
  * 保留为 UninstallIncomplete；Failed 为运行期启动等 hook 失败状态。
  */
 enum class ObjectState {
@@ -575,9 +575,9 @@ private:
 /**
  * @brief Service 安装选项。
  *
- * 有 RPC 方法才要求 max_inflight > 0；HTTP 服务的 max_inflight 为 0 时仅受宿主
- * NetworkLimits::max_inflight 约束；Concurrent 不创建串行队列，
- * SerialByKey 要求 MaxSerialKeys > 0 且 SerialQueueCapacity > 0，且不可与非空 HTTP 路由混用。
+ * 有 RPC 方法才要求 max_inflight > 0；仅挂协议扩展的服务 max_inflight 为 0 时
+ * 由宿主/扩展限额约束。Concurrent 不创建串行队列，SerialByKey 要求
+ * MaxSerialKeys > 0 且 SerialQueueCapacity > 0。
  */
 class ServiceOptions {
 public:
@@ -600,16 +600,6 @@ public:
     }
 
     const std::string& ServiceAddress() const noexcept { return m_service_address; }
-
-    /**
-     * @brief 设置 HTTP 路由挂载前缀（默认 "" 表示根挂载；非空须以 '/' 开头且不以 '/' 结尾）。
-     */
-    ServiceOptions& SetHttpPrefix(std::string prefix) {
-        m_http_prefix = std::move(prefix);
-        return *this;
-    }
-
-    const std::string& HttpPrefix() const noexcept { return m_http_prefix; }
 
     /**
      * @brief 本服务安装/启动等生命周期步骤的时限选项。
@@ -683,7 +673,6 @@ private:
     ExecutionPolicy m_execution = ExecutionPolicy::Concurrent;
     std::any m_config;
     std::string m_service_address;
-    std::string m_http_prefix;
     /**
      * 0 = 未设；Install 校验 >0
      */

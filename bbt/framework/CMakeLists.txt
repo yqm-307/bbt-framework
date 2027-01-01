@@ -12,7 +12,7 @@ add_library(bbt_framework STATIC
     host/CoServiceCall.cc
     host/DynamicRouteTable.cc
     host/HostRuntime.cc
-    host/HttpIngressOwner.cc
+    host/ProtocolIngress.cc
     host/RpcProtocolOwner.cc
     host/InboundDispatcher.cc
     host/InfraHttpHost.cc
@@ -34,14 +34,21 @@ if(BBT_FRAMEWORK_ENABLE_DIAGNOSTICS)
     target_sources(bbt_framework PRIVATE diagnostic/Diagnostics.cc)
 endif()
 
-# RPC 与 HTTP 是框架必需入站能力：只用公开 target，无旧传输降级。
+# RPC 仍为核心内置入站能力：只用公开 target，无旧传输降级。
 if(NOT TARGET bbt::infra_rpc_net)
     message(FATAL_ERROR "bbt-framework requires bbt::infra_rpc_net (BBT_INFRA_RPC_NET=ON and pinned protobuf prefix)")
 endif()
-if(NOT TARGET bbt::infra_http_net)
-    message(FATAL_ERROR "bbt-framework requires bbt::infra_http_net (BBT_INFRA_HTTP_NET=ON)")
+target_link_libraries(bbt_framework PUBLIC bbt::infra_rpc_net)
+
+# 可选 HTTP/1.1 协议入站扩展：仅消费公开框架契约与 bbt::infra_http_net，核心不依赖本目标。
+if(TARGET bbt::infra_http_net)
+    add_library(bbt_framework_http STATIC
+        ext/HttpIngress.cc)
+    add_library(bbt::framework_http ALIAS bbt_framework_http)
+    target_link_libraries(bbt_framework_http PUBLIC bbt::framework bbt::infra_http_net)
+    target_compile_features(bbt_framework_http PUBLIC cxx_std_17)
+    target_compile_options(bbt_framework_http PRIVATE -Wall -Wextra)
 endif()
-target_link_libraries(bbt_framework PUBLIC bbt::infra_rpc_net bbt::infra_http_net)
 
 # 可选跨层诊断关联扩展：仅消费三层公开 Diagnostics 头文件，核心 bbt_framework 不依赖本目标。
 add_library(bbt_framework_diag_ext STATIC EXCLUDE_FROM_ALL

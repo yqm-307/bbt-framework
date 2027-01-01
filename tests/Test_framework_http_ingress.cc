@@ -2,13 +2,15 @@
  * 单 Engine 原生 HTTP/1.1 入站与出站源借用验收：
  * - AC2-1: HTTP-only 免身份启动、默认空前缀根挂载、GET/404/405、handler 内无锁 GetComponent。
  * - AC2-2: 非法前缀预校验零 hook、多服务前缀隔离、跨服务路由冲突拒启、
- *          无 ListenHttp 注册 HTTP 路由拒绝、SerialByKey 与 HTTP 互斥、每服务 MaxInflight 返回 429。
+ *          未注册 HttpIngress 时拒绝 IHttpEndpoint 与未认领 EndpointOptions、
+ *          同一 HttpIngress 禁跨 CoApp 复用、非 IHttpEndpoint 拒设 EndpointOptions、
+ *          SerialByKey 与 HTTP 互斥、每服务 MaxInflight 返回 429。
  * - AC2-3: HTTP Gateway 单 Engine 入站 HTTP + 出站 RPC（真实独立后端进程），
  *          验证正常调用及 Gateway CoStop 期间在途 HTTP handler 的出站 RPC 仍可完成。
  * - AC2-4: 单服务热停（CoStopObject）与整 App 停止（CoStop）语义分离，
  *          验证 OnConfigureHttp 仅调用一次、兄弟服务不受影响及超时保留 StopIncomplete。
  * - AC2-5: 旧 HTTP ServerHandler 快照跨卸载同名重装后被代次租约拒绝返回 503。
- * - AC2-6: 双监听（Listen + ListenHttp）在启动宿主前返回 InvalidArgument。
+ * - AC2-6: 双监听（Listen + HttpIngress）在启动宿主前返回 InvalidArgument。
  * - AC3-1: CoApp::BorrowNetworkSource() 完整状态矩阵。
  */
 
@@ -45,6 +47,7 @@
 
 #include <bbt/framework/Framework.hpp>
 #include <bbt/framework/HostRuntime.hpp>
+#include <bbt/framework/ext/HttpIngress.hpp>
 #include <bbt/framework/internal/CoAppSeam.hpp>
 #include <bbt/framework/internal/InfraHttpHost.hpp>
 
@@ -53,6 +56,7 @@
 extern char** environ;
 
 namespace fw = bbt::framework;
+namespace fw_http = bbt::framework::ext::http;
 namespace http = bbt::infra::http;
 namespace net = bbt::infra::net;
 using fw::ErrorCode;
@@ -61,6 +65,10 @@ using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
 namespace {
+
+std::shared_ptr<fw_http::HttpIngress> MakeHttpIngress(std::string uri = "127.0.0.1:0") {
+    return fw_http::HttpIngress::Create(fw_http::IngressOptions{}.Listen(std::move(uri)));
+}
 
 bbt::infra::NetworkLimits DefaultLimits() {
     return bbt::infra::NetworkLimits{64, 64, 8192, 65536, std::chrono::milliseconds{5000}};
@@ -234,8 +242,13 @@ public:
     inline static std::atomic<int> s_install_calls{0};
     inline static std::atomic<int> s_configure_calls{0};
 
-    explicit HelloHttpService(fw::detail::ConstructKey k)
-        : fw::CoService<GreetingComponent>(k) {}
+    struct Options {
+        std::shared_ptr<fw_http::HttpIngress> http;
+        std::string prefix;
+    };
+
+    HelloHttpService(fw::detail::ConstructKey k, Options o)
+        : fw::CoService<GreetingComponent>(k), m_opts(std::move(o)) {}
 
 protected:
     ~HelloHttpService() noexcept override = default;
@@ -245,8 +258,9 @@ protected:
         return result<void>::ok();
     }
 
-    void OnConfigureHttp(http::Router& router) override {
+    bbt_co_async result<void> OnStart() override {
         s_configure_calls.fetch_add(1, std::memory_order_acq_rel);
+        http::Router router;
         auto serve = [this](http::Request&) -> http::Reply {
             auto comp = GetComponent<GreetingComponent>("greeting");
             if (!comp)
@@ -259,8 +273,15 @@ protected:
         };
         router.Get("/").Handle(serve);
         router.Get("/index.html").Handle(serve);
+        return m_opts.http->Publish(Handle(), m_opts.prefix, std::move(router));
     }
 
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
+        return m_opts.http ? m_opts.http->Unpublish(Handle()) : result<void>::ok();
+    }
+
+private:
+    Options m_opts;
     friend class fw::detail::Registry;
 };
 
@@ -268,6 +289,7 @@ class CountedStartComponent final : public fw::CoComponent {
 public:
     struct Options {
         std::shared_ptr<std::atomic<int>> start_calls;
+        std::shared_ptr<std::atomic<int>> stop_calls{};
     };
     explicit CountedStartComponent(fw::detail::ConstructKey k, Options o)
         : fw::CoComponent(k), m_opts(std::move(o)) {}
@@ -277,6 +299,11 @@ protected:
     bbt_co_async result<void> OnStart() override {
         if (m_opts.start_calls)
             m_opts.start_calls->fetch_add(1, std::memory_order_acq_rel);
+        return result<void>::ok();
+    }
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
+        if (m_opts.stop_calls)
+            m_opts.stop_calls->fetch_add(1, std::memory_order_acq_rel);
         return result<void>::ok();
     }
 
@@ -289,6 +316,8 @@ class CountedHttpService final : public fw::CoService<CountedStartComponent> {
 public:
     static constexpr std::string_view kServiceName = "counted_http";
     struct Options {
+        std::shared_ptr<fw_http::HttpIngress> http;
+        std::string prefix;
         std::string body;
         std::shared_ptr<std::atomic<int>> start_calls;
     };
@@ -300,12 +329,14 @@ protected:
     bbt_co_async result<void> OnStart() override {
         if (m_opts.start_calls)
             m_opts.start_calls->fetch_add(1, std::memory_order_acq_rel);
-        return result<void>::ok();
-    }
-    void OnConfigureHttp(http::Router& router) override {
+        http::Router router;
         router.Get("/ping").Handle([this](http::Request&) -> http::Reply {
             return http::Text(200, m_opts.body);
         });
+        return m_opts.http->Publish(Handle(), m_opts.prefix, std::move(router));
+    }
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
+        return m_opts.http ? m_opts.http->Unpublish(Handle()) : result<void>::ok();
     }
 
 private:
@@ -367,6 +398,8 @@ class ThrowingCopyHttpService final : public fw::CoService<CountedStartStopCompo
 public:
     static constexpr std::string_view kServiceName = "throw_copy_svc";
     struct Options {
+        std::shared_ptr<fw_http::HttpIngress> http;
+        std::string prefix;
         std::weak_ptr<fw::CoApp> app;
         std::shared_ptr<std::atomic<bool>> arm_throw_in_onstart;
         std::shared_ptr<std::atomic<bool>> throw_on_copy;
@@ -384,19 +417,18 @@ protected:
             m_opts.start_calls->fetch_add(1, std::memory_order_acq_rel);
         if (m_opts.arm_throw_in_onstart && m_opts.arm_throw_in_onstart->load(std::memory_order_acquire))
             m_opts.throw_on_copy->store(true, std::memory_order_release);
-        return result<void>::ok();
-    }
-    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
-        if (m_opts.stop_calls)
-            m_opts.stop_calls->fetch_add(1, std::memory_order_acq_rel);
-        return result<void>::ok();
-    }
-    void OnConfigureHttp(http::Router& router) override {
+        http::Router router;
         ReentrantThrowProbe probe(m_opts.app, m_opts.throw_on_copy, m_opts.reentrant_find_ok);
         router.Get("/ping").Handle([probe](http::Request&) -> http::Reply {
             (void)probe;
             return http::Text(200, "recovered");
         });
+        return m_opts.http->Publish(Handle(), m_opts.prefix, std::move(router));
+    }
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
+        if (m_opts.stop_calls)
+            m_opts.stop_calls->fetch_add(1, std::memory_order_acq_rel);
+        return m_opts.http ? m_opts.http->Unpublish(Handle()) : result<void>::ok();
     }
 
 private:
@@ -408,10 +440,14 @@ class TaggedHttpService final : public fw::CoService<> {
 public:
     static constexpr std::string_view kServiceName = "tagged_http";
     struct Options {
+        std::shared_ptr<fw_http::HttpIngress> http;
+        std::string prefix;
         std::string body;
         std::shared_ptr<std::atomic<int>> configure_calls;
         std::shared_ptr<std::atomic<bool>> entered;
         std::shared_ptr<CoGate> gate;
+        std::size_t max_inflight{0};
+        bool unpublish_on_stop{true};
     };
     explicit TaggedHttpService(fw::detail::ConstructKey k, Options o)
         : fw::CoService<>(k), m_opts(std::move(o)) {}
@@ -419,9 +455,10 @@ public:
 protected:
     ~TaggedHttpService() noexcept override = default;
 
-    void OnConfigureHttp(http::Router& router) override {
+    bbt_co_async result<void> OnStart() override {
         if (m_opts.configure_calls)
             m_opts.configure_calls->fetch_add(1, std::memory_order_acq_rel);
+        http::Router router;
         router.Get("/ping").Handle([this](http::Request&) -> http::Reply {
             if (m_opts.entered)
                 m_opts.entered->store(true, std::memory_order_release);
@@ -429,6 +466,13 @@ protected:
                 (void)m_opts.gate->Wait(5000ms);
             return http::Text(200, m_opts.body);
         });
+        return m_opts.http->Publish(Handle(), m_opts.prefix, std::move(router), m_opts.max_inflight);
+    }
+
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
+        if (!m_opts.unpublish_on_stop || !m_opts.http)
+            return result<void>::ok();
+        return m_opts.http->Unpublish(Handle());
     }
 
 private:
@@ -462,6 +506,7 @@ class GatewayHttpService final : public fw::CoService<> {
 public:
     static constexpr std::string_view kServiceName = "gateway_http";
     struct Options {
+        std::shared_ptr<fw_http::HttpIngress> http;
         std::shared_ptr<std::atomic<bool>> entered;
         std::shared_ptr<CoGate> gate;
     };
@@ -471,7 +516,8 @@ public:
 protected:
     ~GatewayHttpService() noexcept override = default;
 
-    void OnConfigureHttp(http::Router& router) override {
+    bbt_co_async result<void> OnStart() override {
+        http::Router router;
         router.Get("/echo").Handle([this](http::Request&) -> http::Reply {
             auto req = fw::CoRpcReq::From(std::string("hi"));
             if (!req)
@@ -500,6 +546,11 @@ protected:
                 return http::Text(502, text.error().message);
             return http::Text(200, text.value());
         });
+        return m_opts.http->Publish(Handle(), "", std::move(router));
+    }
+
+    bbt_co_async result<void> OnStop(bbt::co::Deadline) override {
+        return m_opts.http ? m_opts.http->Unpublish(Handle()) : result<void>::ok();
     }
 
 private:
@@ -610,6 +661,16 @@ int RunBackendMode() {
 
 }
 
+class PlainNoHttpService final : public fw::CoService<> {
+public:
+    static constexpr std::string_view kServiceName = "plain_no_http";
+    explicit PlainNoHttpService(fw::detail::ConstructKey k) : fw::CoService<>(k) {}
+
+protected:
+    ~PlainNoHttpService() noexcept override = default;
+    friend class fw::detail::Registry;
+};
+
 BOOST_AUTO_TEST_SUITE(framework_http_ingress)
 
 BOOST_AUTO_TEST_CASE(ac2_1_http_only_root_and_component_access) {
@@ -621,10 +682,12 @@ BOOST_AUTO_TEST_CASE(ac2_1_http_only_root_and_component_access) {
     HelloHttpService::s_configure_calls.store(0, std::memory_order_release);
 
     framework_test::RunNetworkCo([&] {
-        auto opts = BaseOptions().ListenHttp("127.0.0.1:0");
+        auto http_ingress = MakeHttpIngress();
+        auto opts = BaseOptions().AddIngress(http_ingress);
         app.Ref() = fw::MakeCoAppWithHostGateForTest(opts, "http_only", server_fix.Gate());
         fw::ServiceSpec<HelloHttpService> spec("hello_http");
-        spec.AddComponent<GreetingComponent>("greeting", GreetingComponent::Options{"hello world"});
+        spec.SetOptions(fw::ServiceOptions{}.SetConfig(HelloHttpService::Options{http_ingress, ""}))
+            .AddComponent<GreetingComponent>("greeting", GreetingComponent::Options{"hello world"});
         ExpectOk(bbt_co_await app->CoInstallService(std::move(spec)), "install hello");
         ExpectOkVoid(bbt_co_await app->CoStart(), "start hello");
         endpoint = app->BoundEndpoint();
@@ -661,19 +724,37 @@ BOOST_AUTO_TEST_CASE(ac2_1_http_only_root_and_component_access) {
 }
 
 /**
- * 无 ListenHttp 时注册 HTTP 路由必须在 Install 期被拒绝。
+ * 未挂载 HttpIngress 调 Publish 被拒；同一 HttpIngress 禁跨 CoApp 复用；
+ * 非法前缀拒绝；多服务隔离与冲突拒启；停服未 Unpublish 走租约 503 且不阻新服务；MaxInflight 返回 429。
  */
 BOOST_AUTO_TEST_CASE(ac2_2_prefix_validation_isolation_conflict_and_rate_limit) {
     {
         framework_test::TestEngineFixture fix;
         framework_test::RunNetworkCo([&] {
+            auto unattached = MakeHttpIngress();
             auto app = fw::MakeCoAppWithHostGateForTest(BaseOptions(), "no_http", fix.Gate());
-            fw::ServiceSpec<HelloHttpService> spec("hello_no_listen");
-            spec.AddComponent<GreetingComponent>("greeting", GreetingComponent::Options{"x"});
-            auto r = bbt_co_await app->CoInstallService(std::move(spec));
-            BOOST_CHECK(!r && r.error().code == ErrorCode::InvalidArgument);
-            BOOST_CHECK(!app->FindService("hello_no_listen"));
+            ExpectOkVoid(bbt_co_await app->CoStart(), "start no_http");
+            fw::ServiceSpec<HelloHttpService> spec("hello_no_attach");
+            spec.SetOptions(fw::ServiceOptions{}.SetConfig(HelloHttpService::Options{unattached, ""}))
+                .AddComponent<GreetingComponent>("greeting", GreetingComponent::Options{"x"});
+            auto h = ExpectOk(bbt_co_await app->CoInstallService(std::move(spec)), "install hello_no_attach");
+            auto st = bbt_co_await app->CoStartObject(h);
+            BOOST_CHECK(!st && st.error().code == ErrorCode::InvalidArgument);
             ExpectOkVoid(bbt_co_await app->CoStop(), "stop no_http");
+        });
+    }
+
+    {
+        framework_test::TestEngineFixture fix1;
+        framework_test::TestEngineFixture fix2;
+        framework_test::RunNetworkCo([&] {
+            auto shared = MakeHttpIngress();
+            auto app1 = fw::MakeCoAppWithHostGateForTest(BaseOptions().AddIngress(shared), "reuse_1", fix1.Gate());
+            auto app2 = fw::MakeCoAppWithHostGateForTest(BaseOptions().AddIngress(shared), "reuse_2", fix2.Gate());
+            auto st2 = bbt_co_await app2->CoStart();
+            BOOST_CHECK(!st2 && st2.error().code == ErrorCode::InvalidArgument);
+            ExpectOkVoid(bbt_co_await app1->CoStop(), "stop reuse_1");
+            ExpectOkVoid(bbt_co_await app2->CoStop(), "stop reuse_2");
         });
     }
 
@@ -681,99 +762,89 @@ BOOST_AUTO_TEST_CASE(ac2_2_prefix_validation_isolation_conflict_and_rate_limit) 
     HttpClientBox client;
     CoAppHolder app;
     std::string endpoint;
+    auto http_ingress = MakeHttpIngress();
     auto gate_a = std::make_shared<CoGate>();
     auto entered_a = std::make_shared<std::atomic<bool>>(false);
     auto release_guard = boost::scope::make_scope_exit([gate_a]() noexcept { gate_a->Open(); });
 
-    HelloHttpService::s_install_calls.store(0, std::memory_order_release);
     framework_test::RunNetworkCo([&] {
         app.Ref() = fw::MakeCoAppWithHostGateForTest(
-            BaseOptions().ListenHttp("127.0.0.1:0"), "multi_http", server_fix.Gate());
-
-        /**
-         * 非法前缀在预校验阶段拒绝，零 OnInstall 调用。
-         */
-        for (const char* bad_prefix : {"/", "a", "/a/", "/a/../b"}) {
-            fw::ServiceSpec<HelloHttpService> bad(std::string("bad_") + bad_prefix);
-            bad.SetOptions(fw::ServiceOptions{}.SetHttpPrefix(bad_prefix))
-                .AddComponent<GreetingComponent>("greeting", GreetingComponent::Options{"x"});
-            auto r = bbt_co_await app->CoInstallService(std::move(bad));
-            BOOST_CHECK_MESSAGE(!r && r.error().code == ErrorCode::InvalidArgument, bad_prefix);
-        }
-        BOOST_CHECK_EQUAL(HelloHttpService::s_install_calls.load(), 0);
-
-        /**
-         * SerialByKey 与 HTTP 互斥。
-         */
-        fw::ServiceSpec<TaggedHttpService> serial("serial_http");
-        serial.SetOptions(fw::ServiceOptions{}
-                              .SetExecution(fw::ExecutionPolicy::SerialByKey)
-                              .SetMaxSerialKeys(4)
-                              .SetSerialQueueCapacity(4)
-                              .SetHttpPrefix("/s")
-                              .SetConfig(TaggedHttpService::Options{"s", nullptr, nullptr, nullptr}));
-        auto sr = bbt_co_await app->CoInstallService(std::move(serial));
-        BOOST_CHECK(!sr && sr.error().code == ErrorCode::InvalidArgument);
-
-        /**
-         * 合法前缀 /a（MaxInflight=1）与 /b。
-         */
-        fw::ServiceSpec<TaggedHttpService> svc_a("svc_a");
-        svc_a.SetOptions(fw::ServiceOptions{}
-                             .SetHttpPrefix("/a")
-                             .SetMaxInflight(1)
-                             .SetConfig(TaggedHttpService::Options{"from-a", nullptr, entered_a, gate_a}));
-        ExpectOk(bbt_co_await app->CoInstallService(std::move(svc_a)), "install /a");
-
-        fw::ServiceSpec<TaggedHttpService> svc_b("svc_b");
-        svc_b.SetOptions(fw::ServiceOptions{}
-                             .SetHttpPrefix("/b")
-                             .SetConfig(TaggedHttpService::Options{"from-b", nullptr, nullptr, nullptr}));
-        ExpectOk(bbt_co_await app->CoInstallService(std::move(svc_b)), "install /b");
-
+            BaseOptions().AddIngress(http_ingress), "multi_http", server_fix.Gate());
         ExpectOkVoid(bbt_co_await app->CoStart(), "start multi_http");
         endpoint = app->BoundEndpoint();
+
+        for (const char* bad_prefix : {"/", "a", "/a/", "/a/../b"}) {
+            fw::ServiceSpec<HelloHttpService> bad(std::string("bad_") + bad_prefix);
+            bad.SetOptions(fw::ServiceOptions{}.SetConfig(HelloHttpService::Options{http_ingress, bad_prefix}))
+                .AddComponent<GreetingComponent>("greeting", GreetingComponent::Options{"x"});
+            auto bh = ExpectOk(bbt_co_await app->CoInstallService(std::move(bad)), "install bad prefix");
+            auto r = bbt_co_await app->CoStartObject(bh);
+            BOOST_CHECK_MESSAGE(!r && r.error().code == ErrorCode::InvalidArgument, bad_prefix);
+            ExpectOkVoid(bbt_co_await app->CoUninstall(bh), "uninstall bad prefix");
+        }
+
+        fw::ServiceSpec<TaggedHttpService> svc_a("svc_a");
+        svc_a.SetOptions(fw::ServiceOptions{}.SetConfig(
+            TaggedHttpService::Options{http_ingress, "/a", "from-a", nullptr, entered_a, gate_a, 1}));
+        auto a_h = ExpectOk(bbt_co_await app->CoInstallService(std::move(svc_a)), "install /a");
+        ExpectOkVoid(bbt_co_await app->CoStartObject(a_h), "start /a");
+
+        fw::ServiceSpec<TaggedHttpService> svc_b("svc_b");
+        svc_b.SetOptions(fw::ServiceOptions{}.SetConfig(
+            TaggedHttpService::Options{http_ingress, "/b", "from-b", nullptr, nullptr, nullptr}));
+        auto b_h = ExpectOk(bbt_co_await app->CoInstallService(std::move(svc_b)), "install /b");
+        ExpectOkVoid(bbt_co_await app->CoStartObject(b_h), "start /b");
     });
 
-    /**
-     * /a 与 /b 互不干扰。
-     */
     gate_a->Open();
     BOOST_CHECK_EQUAL(client.Request(endpoint, "GET", "/a/ping").body, "from-a");
     BOOST_CHECK_EQUAL(client.Request(endpoint, "GET", "/b/ping").body, "from-b");
 
-    /* 跨服务路由冲突在 Start 期预合成时拒绝，不影响在线服务。 */
     fw::ObjectHandle conflict_h;
     framework_test::RunNetworkCo([&] {
         fw::ServiceSpec<TaggedHttpService> conflict("svc_conflict");
-        conflict.SetOptions(fw::ServiceOptions{}
-                                .SetHttpPrefix("/b")
-                                .SetConfig(TaggedHttpService::Options{"dup", nullptr, nullptr, nullptr}));
+        conflict.SetOptions(fw::ServiceOptions{}.SetConfig(
+            TaggedHttpService::Options{http_ingress, "/b", "dup", nullptr, nullptr, nullptr}));
         conflict_h = ExpectOk(bbt_co_await app->CoInstallService(std::move(conflict)), "install conflict");
         auto st = bbt_co_await app->CoStartObject(conflict_h);
         BOOST_CHECK(!st && st.error().code == ErrorCode::InvalidArgument);
     });
     BOOST_CHECK_EQUAL(client.Request(endpoint, "GET", "/b/ping").body, "from-b");
 
-    /* 停掉 /b 触发路由重合成后，/a 的 MaxInflight=1 计数仍然连续有效（第二并发请求返回 429）。 */
-    auto block_a = std::make_shared<CoGate>();
-    auto release_block = boost::scope::make_scope_exit([block_a]() noexcept { block_a->Open(); });
+    /**
+     * 忘记 Unpublish 的停服服务立即经租约返回 503，且不阻断新服务复用同一前缀。
+     */
+    framework_test::RunNetworkCo([&] {
+        fw::ServiceSpec<TaggedHttpService> lazy("svc_lazy");
+        lazy.SetOptions(fw::ServiceOptions{}.SetConfig(
+            TaggedHttpService::Options{http_ingress, "/lazy", "old", nullptr, nullptr, nullptr, 0, false}));
+        auto lh = ExpectOk(bbt_co_await app->CoInstallService(std::move(lazy)), "install lazy");
+        ExpectOkVoid(bbt_co_await app->CoStartObject(lh), "start lazy");
+        ExpectOkVoid(bbt_co_await app->CoStopObject(lh), "stop lazy without unpublish");
+    });
+    BOOST_CHECK_EQUAL(client.Request(endpoint, "GET", "/lazy/ping").status_code, 503);
+    framework_test::RunNetworkCo([&] {
+        fw::ServiceSpec<TaggedHttpService> replacement("svc_lazy_new");
+        replacement.SetOptions(fw::ServiceOptions{}.SetConfig(
+            TaggedHttpService::Options{http_ingress, "/lazy", "new", nullptr, nullptr, nullptr}));
+        auto rh = ExpectOk(bbt_co_await app->CoInstallService(std::move(replacement)), "install lazy_new");
+        ExpectOkVoid(bbt_co_await app->CoStartObject(rh), "start lazy_new");
+    });
+    BOOST_CHECK_EQUAL(client.Request(endpoint, "GET", "/lazy/ping").body, "new");
+
     framework_test::RunNetworkCo([&] {
         auto b_h = ExpectOk(app->FindService("svc_b"), "find svc_b");
         ExpectOkVoid(bbt_co_await app->CoStopObject(b_h), "stop svc_b");
         ExpectOkVoid(bbt_co_await app->CoUninstall(conflict_h), "uninstall conflict");
     });
 
-    /* 重新挂一个挂起的 /a2 服务验证限额 429（避免复用已 open 的 gate_a）。 */
     auto gate_c = std::make_shared<CoGate>();
     auto entered_c = std::make_shared<std::atomic<bool>>(false);
     auto release_c = boost::scope::make_scope_exit([gate_c]() noexcept { gate_c->Open(); });
     framework_test::RunNetworkCo([&] {
         fw::ServiceSpec<TaggedHttpService> svc_c("svc_c");
-        svc_c.SetOptions(fw::ServiceOptions{}
-                             .SetHttpPrefix("/c")
-                             .SetMaxInflight(1)
-                             .SetConfig(TaggedHttpService::Options{"from-c", nullptr, entered_c, gate_c}));
+        svc_c.SetOptions(fw::ServiceOptions{}.SetConfig(
+            TaggedHttpService::Options{http_ingress, "/c", "from-c", nullptr, entered_c, gate_c, 1}));
         auto c_h = ExpectOk(bbt_co_await app->CoInstallService(std::move(svc_c)), "install svc_c");
         ExpectOkVoid(bbt_co_await app->CoStartObject(c_h), "start svc_c");
     });
@@ -811,14 +882,15 @@ BOOST_AUTO_TEST_CASE(ac2_3_http_gateway_calls_backend_rpc_and_drains_on_stop) {
     auto release_guard = boost::scope::make_scope_exit([gate]() noexcept { gate->Open(); });
 
     framework_test::RunNetworkCo([&] {
+        auto http_ingress = MakeHttpIngress();
         auto opts = BaseOptions()
-                        .ListenHttp("127.0.0.1:0")
+                        .AddIngress(http_ingress)
                         .SetLocalIdentity("gw")
                         .AddRoute("backend.echo", backend.endpoint);
         app.Ref() = fw::MakeCoAppWithHostGateForTest(opts, "gateway", gw_fix.Gate());
         fw::ServiceSpec<GatewayHttpService> spec("gateway_http");
         spec.SetOptions(fw::ServiceOptions{}
-                            .SetConfig(GatewayHttpService::Options{entered, gate}));
+                            .SetConfig(GatewayHttpService::Options{http_ingress, entered, gate}));
         ExpectOk(bbt_co_await app->CoInstallService(std::move(spec)), "install gateway");
         ExpectOkVoid(bbt_co_await app->CoStart(), "start gateway");
         endpoint = app->BoundEndpoint();
@@ -873,17 +945,16 @@ BOOST_AUTO_TEST_CASE(ac2_4_hot_stop_service_vs_app_stop_incomplete) {
         gate_b->Open();
     });
 
+    auto http_ingress = MakeHttpIngress();
     framework_test::RunNetworkCo([&] {
         app.Ref() = fw::MakeCoAppWithHostGateForTest(
-            BaseOptions().ListenHttp("127.0.0.1:0"), "hot_stop", fix.Gate());
+            BaseOptions().AddIngress(http_ingress), "hot_stop", fix.Gate());
         fw::ServiceSpec<TaggedHttpService> a("svc_a");
-        a.SetOptions(fw::ServiceOptions{}
-                         .SetHttpPrefix("/a")
-                         .SetConfig(TaggedHttpService::Options{"a", cfg_a, entered_a, gate_a}));
+        a.SetOptions(fw::ServiceOptions{}.SetConfig(
+            TaggedHttpService::Options{http_ingress, "/a", "a", cfg_a, entered_a, gate_a}));
         fw::ServiceSpec<TaggedHttpService> b("svc_b");
-        b.SetOptions(fw::ServiceOptions{}
-                         .SetHttpPrefix("/b")
-                         .SetConfig(TaggedHttpService::Options{"b", nullptr, entered_b, gate_b}));
+        b.SetOptions(fw::ServiceOptions{}.SetConfig(
+            TaggedHttpService::Options{http_ingress, "/b", "b", nullptr, entered_b, gate_b}));
         ExpectOk(bbt_co_await app->CoInstallService(std::move(a)), "install a");
         ExpectOk(bbt_co_await app->CoInstallService(std::move(b)), "install b");
         ExpectOkVoid(bbt_co_await app->CoStart(), "start hot_stop");
@@ -926,9 +997,8 @@ BOOST_AUTO_TEST_CASE(ac2_4_hot_stop_service_vs_app_stop_incomplete) {
     auto release_b2 = boost::scope::make_scope_exit([gate_b2]() noexcept { gate_b2->Open(); });
     framework_test::RunNetworkCo([&] {
         fw::ServiceSpec<TaggedHttpService> c("svc_c");
-        c.SetOptions(fw::ServiceOptions{}
-                         .SetHttpPrefix("/c")
-                         .SetConfig(TaggedHttpService::Options{"c", nullptr, entered_b2, gate_b2}));
+        c.SetOptions(fw::ServiceOptions{}.SetConfig(
+            TaggedHttpService::Options{http_ingress, "/c", "c", nullptr, entered_b2, gate_b2}));
         auto ch = ExpectOk(bbt_co_await app->CoInstallService(std::move(c)), "install c");
         ExpectOkVoid(bbt_co_await app->CoStartObject(ch), "start c");
     });
@@ -959,23 +1029,25 @@ BOOST_AUTO_TEST_CASE(ac2_4_hot_stop_service_vs_app_stop_incomplete) {
     });
 }
 
-BOOST_AUTO_TEST_CASE(ac2_4_restart_http_conflict_rejected_before_onstart) {
+BOOST_AUTO_TEST_CASE(ac2_4_restart_http_conflict_rolls_back_components) {
     framework_test::TestEngineFixture fix;
     HttpClientBox client;
     CoAppHolder app;
     std::string endpoint;
+    auto http_ingress = MakeHttpIngress();
     auto comp_starts = std::make_shared<std::atomic<int>>(0);
+    auto comp_stops = std::make_shared<std::atomic<int>>(0);
     auto svc_starts = std::make_shared<std::atomic<int>>(0);
     fw::ObjectHandle h_a;
 
     framework_test::RunNetworkCo([&] {
         app.Ref() = fw::MakeCoAppWithHostGateForTest(
-            BaseOptions().ListenHttp("127.0.0.1:0"), "restart_conflict", fix.Gate());
+            BaseOptions().AddIngress(http_ingress), "restart_conflict", fix.Gate());
         fw::ServiceSpec<CountedHttpService> a("svc_a");
-        a.SetOptions(fw::ServiceOptions{}
-                         .SetHttpPrefix("/same")
-                         .SetConfig(CountedHttpService::Options{"a", svc_starts}))
-            .AddComponent<CountedStartComponent>("c", CountedStartComponent::Options{comp_starts});
+        a.SetOptions(fw::ServiceOptions{}.SetConfig(
+                         CountedHttpService::Options{http_ingress, "/same", "a", svc_starts}))
+            .AddComponent<CountedStartComponent>(
+                "c", CountedStartComponent::Options{comp_starts, comp_stops});
         h_a = ExpectOk(bbt_co_await app->CoInstallService(std::move(a)), "install a");
         ExpectOkVoid(bbt_co_await app->CoStart(), "start a");
         endpoint = app->BoundEndpoint();
@@ -987,10 +1059,10 @@ BOOST_AUTO_TEST_CASE(ac2_4_restart_http_conflict_rejected_before_onstart) {
 
     framework_test::RunNetworkCo([&] {
         ExpectOkVoid(bbt_co_await app->CoStopObject(h_a), "hot stop a");
+        BOOST_CHECK_EQUAL(comp_stops->load(), 1);
         fw::ServiceSpec<TaggedHttpService> b("svc_b");
-        b.SetOptions(fw::ServiceOptions{}
-                         .SetHttpPrefix("/same")
-                         .SetConfig(TaggedHttpService::Options{"b", nullptr, nullptr, nullptr}));
+        b.SetOptions(fw::ServiceOptions{}.SetConfig(
+            TaggedHttpService::Options{http_ingress, "/same", "b", nullptr, nullptr, nullptr}));
         auto h_b = ExpectOk(bbt_co_await app->CoInstallService(std::move(b)), "install b");
         ExpectOkVoid(bbt_co_await app->CoStartObject(h_b), "start b");
     });
@@ -1000,8 +1072,9 @@ BOOST_AUTO_TEST_CASE(ac2_4_restart_http_conflict_rejected_before_onstart) {
         auto restart_r = bbt_co_await app->CoStartObject(h_a);
         BOOST_CHECK(!restart_r && restart_r.error().code == ErrorCode::InvalidArgument);
     });
-    BOOST_CHECK_EQUAL(comp_starts->load(), 1);
-    BOOST_CHECK_EQUAL(svc_starts->load(), 1);
+    BOOST_CHECK_EQUAL(comp_starts->load(), 2);
+    BOOST_CHECK_EQUAL(comp_stops->load(), 2);
+    BOOST_CHECK_EQUAL(svc_starts->load(), 2);
     BOOST_CHECK_EQUAL(client.Request(endpoint, "GET", "/same/ping").body, "b");
 
     framework_test::RunNetworkCo([&] {
@@ -1025,28 +1098,28 @@ BOOST_AUTO_TEST_CASE(ac2_5_concurrent_uninstall_vs_hot_start_preserves_live_rout
         release_uninstall->Open();
     });
 
+    auto http_ingress = MakeHttpIngress();
     framework_test::RunNetworkCo([&] {
         app.Ref() = fw::MakeCoAppWithHostGateForTest(
-            BaseOptions().ListenHttp("127.0.0.1:0"), "concurrent_publish", fix.Gate());
+            BaseOptions().AddIngress(http_ingress), "concurrent_publish", fix.Gate());
         fw::ServiceSpec<TaggedHttpService> a("svc_a");
-        a.SetOptions(fw::ServiceOptions{}
-                         .SetHttpPrefix("/a")
-                         .SetConfig(TaggedHttpService::Options{"a", nullptr, nullptr, nullptr}));
+        a.SetOptions(fw::ServiceOptions{}.SetConfig(
+            TaggedHttpService::Options{http_ingress, "/a", "a", nullptr, nullptr, nullptr}));
         fw::ServiceSpec<TaggedHttpService> b("svc_b");
-        b.SetOptions(fw::ServiceOptions{}
-                         .SetHttpPrefix("/b")
-                         .SetConfig(TaggedHttpService::Options{"b", nullptr, nullptr, nullptr}));
+        b.SetOptions(fw::ServiceOptions{}.SetConfig(
+            TaggedHttpService::Options{http_ingress, "/b", "b", nullptr, nullptr, nullptr}));
         h_a = ExpectOk(bbt_co_await app->CoInstallService(std::move(a)), "install a");
         ExpectOkVoid(bbt_co_await app->CoStart(), "start a");
         h_b = ExpectOk(bbt_co_await app->CoInstallService(std::move(b)), "install b");
         endpoint = app->BoundEndpoint();
 
-        fw::SetHttpPublishBuildHookForTest(*app, [armed, uninstall_paused, release_uninstall, wait_ok] {
-            if (armed->exchange(false, std::memory_order_acq_rel)) {
-                uninstall_paused->Open();
-                wait_ok->store(release_uninstall->Wait(5000ms), std::memory_order_release);
-            }
-        });
+        fw_http::detail::HttpIngressTestAccess::SetPublishBuildHook(
+            *http_ingress, [armed, uninstall_paused, release_uninstall, wait_ok] {
+                if (armed->exchange(false, std::memory_order_acq_rel)) {
+                    uninstall_paused->Open();
+                    wait_ok->store(release_uninstall->Wait(5000ms), std::memory_order_release);
+                }
+            });
     });
 
     auto uninstall_fut = std::async(std::launch::async, [&] {
@@ -1074,7 +1147,7 @@ BOOST_AUTO_TEST_CASE(ac2_5_concurrent_uninstall_vs_hot_start_preserves_live_rout
     BOOST_CHECK_EQUAL(after_a.status_code, 404);
 
     framework_test::RunNetworkCo([&] {
-        fw::SetHttpPublishBuildHookForTest(*app, {});
+        fw_http::detail::HttpIngressTestAccess::SetPublishBuildHook(*http_ingress, {});
         ExpectOkVoid(bbt_co_await app->CoStop(), "stop concurrent_publish");
         app.Ref().reset();
     });
@@ -1083,24 +1156,23 @@ BOOST_AUTO_TEST_CASE(ac2_5_concurrent_uninstall_vs_hot_start_preserves_live_rout
 BOOST_AUTO_TEST_CASE(ac2_5_stale_http_snapshot_rejected_across_reinstall) {
     framework_test::TestEngineFixture fix;
     framework_test::RunNetworkCo([&] {
+        auto http_ingress = MakeHttpIngress();
         auto app = fw::MakeCoAppWithHostGateForTest(
-            BaseOptions().ListenHttp("127.0.0.1:0"), "stale_snap", fix.Gate());
+            BaseOptions().AddIngress(http_ingress), "stale_snap", fix.Gate());
         fw::ServiceSpec<TaggedHttpService> v1("same_name");
-        v1.SetOptions(fw::ServiceOptions{}
-                          .SetHttpPrefix("/svc")
-                          .SetConfig(TaggedHttpService::Options{"v1", nullptr, nullptr, nullptr}));
+        v1.SetOptions(fw::ServiceOptions{}.SetConfig(
+            TaggedHttpService::Options{http_ingress, "/svc", "v1", nullptr, nullptr, nullptr}));
         auto h1 = ExpectOk(bbt_co_await app->CoInstallService(std::move(v1)), "install v1");
         ExpectOkVoid(bbt_co_await app->CoStart(), "start v1");
-        auto stale_handler = fw::HttpHandlerForTest(*app);
+        auto stale_handler = fw_http::detail::HttpIngressTestAccess::CurrentHandler(*http_ingress);
         BOOST_REQUIRE(stale_handler && *stale_handler);
 
         ExpectOkVoid(bbt_co_await app->CoStopObject(h1), "stop v1");
         ExpectOkVoid(bbt_co_await app->CoUninstall(h1), "uninstall v1");
 
         fw::ServiceSpec<TaggedHttpService> v2("same_name");
-        v2.SetOptions(fw::ServiceOptions{}
-                          .SetHttpPrefix("/svc")
-                          .SetConfig(TaggedHttpService::Options{"v2", nullptr, nullptr, nullptr}));
+        v2.SetOptions(fw::ServiceOptions{}.SetConfig(
+            TaggedHttpService::Options{http_ingress, "/svc", "v2", nullptr, nullptr, nullptr}));
         auto h2 = ExpectOk(bbt_co_await app->CoInstallService(std::move(v2)), "install v2");
         ExpectOkVoid(bbt_co_await app->CoStartObject(h2), "start v2");
 
@@ -1109,7 +1181,7 @@ BOOST_AUTO_TEST_CASE(ac2_5_stale_http_snapshot_rejected_across_reinstall) {
         auto stale_resp = ExpectOk((*stale_handler)(ctx, req), "invoke stale handler");
         BOOST_CHECK_EQUAL(stale_resp.status_code, 503);
 
-        auto fresh_handler = fw::HttpHandlerForTest(*app);
+        auto fresh_handler = fw_http::detail::HttpIngressTestAccess::CurrentHandler(*http_ingress);
         BOOST_REQUIRE(fresh_handler && *fresh_handler);
         auto fresh_resp = ExpectOk((*fresh_handler)(ctx, req), "invoke fresh handler");
         BOOST_CHECK_EQUAL(fresh_resp.status_code, 200);
@@ -1129,13 +1201,13 @@ BOOST_AUTO_TEST_CASE(ac2_4_redundant_start_with_inflight_request_keeps_running) 
     auto gate = std::make_shared<CoGate>();
     auto guard = boost::scope::make_scope_exit([gate]() noexcept { gate->Open(); });
 
+    auto http_ingress = MakeHttpIngress();
     framework_test::RunNetworkCo([&] {
         app.Ref() = fw::MakeCoAppWithHostGateForTest(
-            BaseOptions().ListenHttp("127.0.0.1:0"), "redundant_start_inflight", fix.Gate());
+            BaseOptions().AddIngress(http_ingress), "redundant_start_inflight", fix.Gate());
         fw::ServiceSpec<TaggedHttpService> svc("live_svc");
-        svc.SetOptions(fw::ServiceOptions{}
-                           .SetHttpPrefix("/live")
-                           .SetConfig(TaggedHttpService::Options{"ok", nullptr, entered, gate}));
+        svc.SetOptions(fw::ServiceOptions{}.SetConfig(
+            TaggedHttpService::Options{http_ingress, "/live", "ok", nullptr, entered, gate}));
         svc_h = ExpectOk(bbt_co_await app->CoInstallService(std::move(svc)), "install live_svc");
         ExpectOkVoid(bbt_co_await app->CoStart(), "start app");
         endpoint = app->BoundEndpoint();
@@ -1179,18 +1251,17 @@ BOOST_AUTO_TEST_CASE(ac2_4_router_copy_reentrancy_and_exception_compensation) {
     auto svc_starts = std::make_shared<std::atomic<int>>(0);
     auto svc_stops = std::make_shared<std::atomic<int>>(0);
 
+    auto http_ingress = MakeHttpIngress();
     framework_test::RunNetworkCo([&] {
         app.Ref() = fw::MakeCoAppWithHostGateForTest(
-            BaseOptions().ListenHttp("127.0.0.1:0"), "router_copy_exc", fix.Gate());
+            BaseOptions().AddIngress(http_ingress), "router_copy_exc", fix.Gate());
         ExpectOkVoid(bbt_co_await app->CoStart(), "start app");
         endpoint = app->BoundEndpoint();
 
         fw::ServiceSpec<ThrowingCopyHttpService> spec("throw_copy_svc");
-        spec.SetOptions(fw::ServiceOptions{}
-                            .SetHttpPrefix("/throw")
-                            .SetConfig(ThrowingCopyHttpService::Options{
-                                app.Ref(), arm_throw_in_onstart, throw_on_copy, reentrant_find_ok,
-                                svc_starts, svc_stops}))
+        spec.SetOptions(fw::ServiceOptions{}.SetConfig(ThrowingCopyHttpService::Options{
+                            http_ingress, "/throw", app.Ref(), arm_throw_in_onstart, throw_on_copy,
+                            reentrant_find_ok, svc_starts, svc_stops}))
             .AddComponent<CountedStartStopComponent>(
                 "c", CountedStartStopComponent::Options{comp_starts, comp_stops});
         svc_h = ExpectOk(bbt_co_await app->CoInstallService(std::move(spec)), "install throw_copy_svc");
@@ -1200,7 +1271,7 @@ BOOST_AUTO_TEST_CASE(ac2_4_router_copy_reentrancy_and_exception_compensation) {
         BOOST_CHECK(reentrant_find_ok->load(std::memory_order_acquire));
         BOOST_CHECK_EQUAL(comp_starts->load(), 1);
         BOOST_CHECK_EQUAL(svc_starts->load(), 1);
-        BOOST_CHECK_EQUAL(svc_stops->load(), 1);
+        BOOST_CHECK_EQUAL(svc_stops->load(), 0);
         BOOST_CHECK_EQUAL(comp_stops->load(), 1);
 
         arm_throw_in_onstart->store(false, std::memory_order_release);
@@ -1226,8 +1297,9 @@ BOOST_AUTO_TEST_CASE(ac2_3_gateway_single_owner_fault_wakes_sibling_and_stops) {
         const std::string msg = fault_http ? "http-owner-fault" : "rpc-owner-fault";
 
         framework_test::RunNetworkCo([&] {
+            auto http_ingress = MakeHttpIngress();
             auto opts = BaseOptions()
-                            .ListenHttp("127.0.0.1:0")
+                            .AddIngress(http_ingress)
                             .SetLocalIdentity("gw-fault");
             auto host = std::make_shared<fw::InfraHttpHost>(
                 opts.NetworkLimits(),
@@ -1236,28 +1308,25 @@ BOOST_AUTO_TEST_CASE(ac2_3_gateway_single_owner_fault_wakes_sibling_and_stops) {
                 fw::detail::HostGate::OnRunFailure{},
                 nullptr,
                 fix.Gate(),
-                opts.ListenHttpAddr(),
+                opts.Ingresses(),
                 true);
-            host->InstallHttpHandler([](bbt::infra::IncomingCallContext, bbt::infra::http::IncomingRequest) {
-                bbt::infra::http::Response r;
-                r.status_code = 200;
-                return bbt::infra::result<bbt::infra::http::Response>::ok(std::move(r));
-            });
             auto app = fw::MakeCoAppForTest(opts, fw::CoAppSeam{host, {}, {}});
             ExpectOkVoid(bbt_co_await app->CoStart(), "start gateway host");
-            BOOST_REQUIRE(host->has_http_server() && host->has_rpc_client());
-            BOOST_CHECK(!host->http_owner_released() && !host->rpc_owner_released());
+            BOOST_REQUIRE(fw_http::detail::HttpIngressTestAccess::HasServer(*http_ingress) && host->has_rpc_client());
+            BOOST_CHECK(!fw_http::detail::HttpIngressTestAccess::OwnerReleased(*http_ingress) && !host->rpc_owner_released());
 
             auto err = fw::MakeError(ErrorCode::RuntimeUnavailable, msg);
             if (fault_http)
-                host->InjectHttpOwnerFaultForTest(std::move(err));
+                fw_http::detail::HttpIngressTestAccess::InjectOwnerFault(*http_ingress, std::move(err));
             else
                 host->InjectRpcOwnerFaultForTest(std::move(err));
 
             const auto wait_end = Clock::now() + 2000ms;
-            while ((!host->http_owner_released() || !host->rpc_owner_released()) && Clock::now() < wait_end)
+            while ((!fw_http::detail::HttpIngressTestAccess::OwnerReleased(*http_ingress) ||
+                    !host->rpc_owner_released()) &&
+                   Clock::now() < wait_end)
                 bbtco_sleep(5);
-            BOOST_CHECK(host->http_owner_released());
+            BOOST_CHECK(fw_http::detail::HttpIngressTestAccess::OwnerReleased(*http_ingress));
             BOOST_CHECK(host->rpc_owner_released());
             const auto close_reason = host->CloseReason();
             BOOST_REQUIRE(close_reason.has_value());
@@ -1278,7 +1347,7 @@ BOOST_AUTO_TEST_CASE(ac2_6_dual_listen_rejected_before_host_start) {
         auto opts = BaseOptions()
                         .SetLocalIdentity("dual")
                         .Listen("127.0.0.1:0")
-                        .ListenHttp("127.0.0.1:0");
+                        .AddIngress(MakeHttpIngress());
         auto app = fw::MakeCoAppWithHostGateForTest(opts, "dual_listen", fix.Gate());
         auto started = bbt_co_await app->CoStart();
         BOOST_CHECK(!started && started.error().code == ErrorCode::InvalidArgument);
@@ -1323,7 +1392,7 @@ BOOST_AUTO_TEST_CASE(ac3_1_borrow_network_source_state_matrix) {
         std::shared_ptr<net::ISource> borrowed;
         framework_test::RunNetworkCo([&] {
             auto app = fw::MakeCoAppWithHostGateForTest(
-                BaseOptions().ListenHttp("127.0.0.1:0"), "http_src", fix.Gate());
+                BaseOptions().AddIngress(MakeHttpIngress()), "http_src", fix.Gate());
             auto before = bbt_co_await app->BorrowNetworkSource();
             BOOST_CHECK(!before && before.error().code == ErrorCode::RuntimeUnavailable);
 
@@ -1356,13 +1425,13 @@ BOOST_AUTO_TEST_CASE(ac3_1_borrow_network_source_state_matrix) {
         auto gate = std::make_shared<CoGate>();
         auto release_guard = boost::scope::make_scope_exit([gate]() noexcept { gate->Open(); });
 
+        auto http_ingress = MakeHttpIngress();
         framework_test::RunNetworkCo([&] {
             app.Ref() = fw::MakeCoAppWithHostGateForTest(
-                BaseOptions().ListenHttp("127.0.0.1:0"), "http_stopping_seal", fix.Gate());
+                BaseOptions().AddIngress(http_ingress), "http_stopping_seal", fix.Gate());
             fw::ServiceSpec<TaggedHttpService> hold("svc_hold");
-            hold.SetOptions(fw::ServiceOptions{}
-                                .SetHttpPrefix("/hold")
-                                .SetConfig(TaggedHttpService::Options{"held", nullptr, entered, gate}));
+            hold.SetOptions(fw::ServiceOptions{}.SetConfig(
+                TaggedHttpService::Options{http_ingress, "/hold", "held", nullptr, entered, gate}));
             ExpectOk(bbt_co_await app->CoInstallService(std::move(hold)), "install hold");
             ExpectOkVoid(bbt_co_await app->CoStart(), "start http_stopping_seal");
             endpoint = app->BoundEndpoint();

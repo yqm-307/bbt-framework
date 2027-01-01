@@ -21,3 +21,4 @@
 #include <bbt/framework/RpcPolicy.hpp>
 #include <bbt/framework/CoRpc.hpp>
 #include <bbt/framework/DynamicRouteTable.hpp>
+#include <bbt/framework/ProtocolIngress.hpp>

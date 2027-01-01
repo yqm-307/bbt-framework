@@ -133,13 +133,15 @@ add_test(NAME framework.managed_tasks COMMAND Test_framework_managed_tasks)
 set_tests_properties(framework.managed_tasks PROPERTIES
     TIMEOUT 30 LABELS "unit")
 
-# 原生单 Engine HTTP/1.1 入站与网关验收（AC2-1..AC2-6、AC3-1）。
-add_executable(Test_framework_http_ingress Test_framework_http_ingress.cc)
-target_link_libraries(Test_framework_http_ingress PRIVATE bbt::framework)
-target_compile_options(Test_framework_http_ingress PRIVATE -Wall -Wextra)
-add_test(NAME framework.http_ingress COMMAND Test_framework_http_ingress)
-set_tests_properties(framework.http_ingress PROPERTIES
-    TIMEOUT 60 LABELS "smoke;integration")
+# 原生单 Engine HTTP/1.1 扩展与网关验收（AC2-1..AC2-6、AC3-1）。
+if(TARGET bbt::framework_http)
+    add_executable(Test_framework_http_ingress Test_framework_http_ingress.cc)
+    target_link_libraries(Test_framework_http_ingress PRIVATE bbt::framework_http)
+    target_compile_options(Test_framework_http_ingress PRIVATE -Wall -Wextra)
+    add_test(NAME framework.http_ingress COMMAND Test_framework_http_ingress)
+    set_tests_properties(framework.http_ingress PROPERTIES
+        TIMEOUT 60 LABELS "smoke;integration")
+endif()
 
 # 真实 V2 会话入站→上下文落地→分发→回复；
 # InvalidContext 端到端、同步 Close、跨 worker 不串扰。

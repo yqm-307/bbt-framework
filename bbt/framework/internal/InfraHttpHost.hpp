@@ -1,10 +1,10 @@
 #pragma once
 
 /**
- * @brief 协议宿主：装配共享传输，RPC 协议对象只留在受管 owner 上。
+ * @brief 协议宿主：装配共享传输，RPC 协议对象只留在受管 owner 上；
+ *        其他协议经 IProtocolIngress 扩展接入。
  * Close 只关业务门和协议；共享 Engine 由运行它的原生宿主管理。
  */
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -15,6 +15,8 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
+
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
 #include <bbt/infra/net/Engine.hpp>
@@ -22,8 +24,9 @@
 #include <bbt/infra/rpc/Options.hpp>
 #include <bbt/infra/rpc/Request.hpp>
 #include <bbt/infra/rpc/Response.hpp>
-#include <bbt/framework/internal/NetworkHost.hpp>
+#include <bbt/framework/ProtocolIngress.hpp>
 #include <bbt/framework/internal/HostGate.hpp>
+#include <bbt/framework/internal/NetworkHost.hpp>
 
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
 #include <bbt/framework/internal/DiagHooks.hpp>
@@ -41,20 +44,17 @@ public:
                   std::string local_identity, detail::HostGate::OnRunFailure on_failure = {},
                   std::shared_ptr<bbt::infra::net::Engine> engine = {},
                   std::shared_ptr<detail::HostGate> host_gate = {},
-                  bbt::infra::ListenAddress listen_http = {},
+                  std::vector<std::shared_ptr<IProtocolIngress>> ingresses = {},
                   bool enable_rpc_client = true);
     ~InfraHttpHost() noexcept override;
 
     void InstallRpcHandler(RpcDispatch handler) override;
-    void InstallHttpHandler(HttpDispatch handler) override;
+    void SetIngressRuntime(IngressRuntime runtime) override;
 
     bool has_rpc_client() const;
     bool has_rpc_server() const;
-    bool has_http_server() const;
     bool rpc_server_closed() const;
     bool rpc_owner_released() const;
-    bool http_owner_released() const;
-    void InjectHttpOwnerFaultForTest(bbt::infra::Error error);
     void InjectRpcOwnerFaultForTest(bbt::infra::Error error);
 
     /**
@@ -65,13 +65,13 @@ public:
         const bbt::infra::CallOptions& options) override;
 
     /**
-     * @brief 幂等装配拨号源；无监听地址时不装配入站角色。Start 才发布并等待共享 Engine。
+     * @brief 幂等装配拨号源与可选接纳器；Start 才发布并等待共享 Engine。
      */
     result<void> Create() override;
     bbt_co_async result<void> Start(bbt::co::Deadline deadline) override;
     void StopAccepting() noexcept override;
     bbt_co_async result<void> WaitHandlersDone(bbt::co::Deadline deadline) override;
-    bbt_co_async result<void> WaitHttpHandlersDone(bbt::co::Deadline deadline) override;
+    bbt_co_async result<void> WaitIngressHandlersDone(bbt::co::Deadline deadline) override;
 
     /**
      * 只封口并发布首因，不等待业务完成或回收 Engine。
@@ -102,10 +102,16 @@ private:
     };
 
     struct HandlerState {
+        explicit HandlerState(std::vector<std::shared_ptr<IProtocolIngress>> ext_ingresses)
+            : ingresses(std::move(ext_ingresses)) {}
+
         std::mutex mtx;
 
         /* 只串行同步派发与 Actor 入队；业务进入可挂起阶段前解锁。 */
         std::mutex dispatch_mtx;
+
+        /* 构造期写入、此后只读的协议入站扩展列表。 */
+        const std::vector<std::shared_ptr<IProtocolIngress>> ingresses;
 
         /* CoApp 串行化生命周期转换；waiter 仅需单等待槽位。 */
         bbt::co::sync::CoWaiter drain_waiter;
@@ -132,33 +138,15 @@ private:
         bool rpc_server_sealed{false};
         bool rpc_client_ready{false};
         bool rpc_server_ready{false};
-
-        /* HTTP 入站 owner 同步状态：http::Server 仅驻留 _ServeHttp 局部协程栈。 */
-        HttpDispatch http;
-        bbt::co::sync::CoWaiter http_stop;
-        std::optional<result<void>> http_start;
-        std::optional<result<void>> http_done;
-        std::optional<result<void>> http_drain_result;
-        bbt::co::Deadline http_drain_deadline{bbt::co::Deadline::max()};
-        bool http_owner_pending{false};
-        bool http_stop_accepting_requested{false};
-        bool http_drain_requested{false};
-        bool http_drained{false};
-        bool http_server_ready{false};
-        bool http_server_sealed{false};
-        std::optional<bbt::infra::Error> http_owner_fault_for_test;
         std::optional<bbt::infra::Error> rpc_owner_fault_for_test;
     };
+
     static void _NotifyAllOwners(const std::shared_ptr<HandlerState>& state) noexcept;
+    static void _CloseIngresses(const std::shared_ptr<HandlerState>& state,
+                                const Error& reason) noexcept;
     bbt_co_async result<void> _Start(bbt::co::Deadline deadline);
     bbt_co_async result<void> _WaitFor(bbt::co::Deadline deadline, const std::function<bool()>& ready,
                                        const char* timeout_message);
-    static void _SubmitHttpOwner(const std::shared_ptr<HandlerState>& state,
-                                 const std::shared_ptr<bbt::infra::net::TcpServer>& acceptor,
-                                 const bbt::infra::http::ServerOptions& server_options);
-    bbt_co_async static result<void> _ServeHttp(const std::shared_ptr<HandlerState>& state,
-                                                const std::shared_ptr<bbt::infra::net::TcpServer>& acceptor,
-                                                const bbt::infra::http::ServerOptions& server_options);
     static std::shared_ptr<RpcEgressSlot> _CreateRpcEgressSlot();
     static void _CloseRpcEgressSlot(const std::shared_ptr<RpcEgressSlot>& slot);
     static void _SubmitRpcOwner(const std::shared_ptr<HandlerState>& state,
@@ -175,22 +163,24 @@ private:
                                   bbt::infra::rpc::AdmissionItem&&);
     bbt_co_async static void _SubmitRpcWorkers(const std::shared_ptr<HandlerState>&);
     bbt_co_async static void _RunRpc(const std::shared_ptr<HandlerState>&, bool submit_failed = false);
+
     const bbt::infra::NetworkLimits m_limits;
     const bbt::infra::ListenAddress m_listen;
-    const bbt::infra::ListenAddress m_listen_http;
     const bool m_enable_rpc_client;
     const std::string m_local_identity;
     const std::shared_ptr<HandlerState> m_state;
     const detail::HostGate::OnRunFailure m_on_run_failure;
     const std::shared_ptr<detail::HostGate> m_host_gate;
     const bool m_borrows_engine;
+    IngressRuntime m_ingress_runtime;
     std::shared_ptr<bbt::infra::net::Engine> m_engine;
     std::shared_ptr<bbt::infra::net::TcpServer> m_acceptor;
     std::shared_ptr<bbt::infra::net::TcpClient> m_dialer;
     bbt::infra::net::EngineConfig m_config;
     std::optional<bbt::infra::rpc::ClientOptions> m_rpc_client_options;
     std::optional<bbt::infra::rpc::ServerOptions> m_rpc_server_options;
-    std::optional<bbt::infra::http::ServerOptions> m_http_server_options;
+    std::shared_ptr<IProtocolIngress> m_listening_ingress;
+    std::string m_ingress_listen_host;
     bool m_started{false};
     bool m_bound_ready{false};
     bbt::infra::ListenAddress m_bound{};

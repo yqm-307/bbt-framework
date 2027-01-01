@@ -1,27 +1,19 @@
 /**
  * 最简原生 HTTP/1.1 服务端示例：返回写死在代码中的 hello world 页面。
  *
- * 三层职责（App -> Service -> Component）：
- * - CoApp：进程级底座，统一拥有单个网络 Engine、入站分发、路由与优雅停机；
- *   通过 AppOptions::ListenHttp("127.0.0.1:<port>") 开启 HTTP-only 入站（免身份）。
- * - CoService：业务服务单元，在 OnConfigureHttp(Router&) 中声明冻结路由并挂载到
- *   App；服务间 Share-Nothing 隔离，如需私有状态/连接池则经 ServiceSpec 装入本服务。
+ * 三层职责与极简协议扩展边界（方向 B）：
+ * - CoApp：仅驱动生命周期与共享 Engine 传输排空，不感知具体协议或服务路由。
+ * - CoService：在 OnStart() 中主动向 HttpIngress 发布冻结路由，在 OnStop() 中摘除。
  * - CoComponent：严格隶属单个 Service 的私有组件，不能直接安装到 CoApp 上。
  *
- * 关于 CoStart() 与主协程挂起：
- * - CoStart() 并不是一个阻塞循环；它按顺序启动服务与其私有组件、发布 HTTP 路由快照，
- *   并在宿主 Engine 上注册监听与接纳协程后立即返回。
- * - 真正让进程保持存活并处理并发请求的是下面这一句 CoWaitShutdownRequest()：
- *   当前主协程在此挂起（让出 worker 线程，不占 CPU），网络事件循环与请求 handler
- *   在各自受管协程中运行；收到 SIGINT/SIGTERM 触发 RequestShutdown() 后主协程唤醒，
- *   再由 CoStop() 按有限期限排空在途请求并收口关闭。
+ * CoStart() 启动服务与网络接纳后立即返回；主协程在 CoWaitShutdownRequest() 挂起，
+ * 收到 SIGINT/SIGTERM 触发 RequestShutdown() 后唤醒并执行 CoStop() 优雅收口。
  */
 
 #include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <string>
 
 #include <bbt/coroutine/coroutine.hpp>
@@ -30,8 +22,10 @@
 
 #include <bbt/framework/Framework.hpp>
 #include <bbt/framework/HostRuntime.hpp>
+#include <bbt/framework/ext/HttpIngress.hpp>
 
 namespace fw = bbt::framework;
+namespace fw_http = bbt::framework::ext::http;
 namespace http = bbt::infra::http;
 
 namespace {
@@ -66,19 +60,24 @@ bool ParsePort(const char* text, std::uint16_t* out) {
 }
 
 /**
- * 极简 HTTP 服务：使用默认空前缀挂载到根路径，响应 GET / 与 GET /index.html。
+ * 极简 HTTP 服务：在 OnStart() 主动向 HttpIngress 发布根路径路由。
  */
 class HelloHttpService final : public fw::CoService<> {
 public:
     static constexpr std::string_view kServiceName = "hello_http";
 
-    explicit HelloHttpService(fw::detail::ConstructKey key)
-        : fw::CoService<>(key) {}
+    struct Options {
+        std::shared_ptr<fw_http::HttpIngress> http;
+    };
+
+    HelloHttpService(fw::detail::ConstructKey key, Options options)
+        : fw::CoService<>(key), m_http(std::move(options.http)) {}
 
 protected:
     ~HelloHttpService() noexcept override = default;
 
-    void OnConfigureHttp(http::Router& router) override {
+    bbt_co_async fw::result<void> OnStart() override {
+        http::Router router;
         const auto serve_index = [](http::Request&) -> http::Reply {
             http::Response resp;
             resp.status_code = 200;
@@ -88,8 +87,15 @@ protected:
         };
         router.Get("/").Handle(serve_index);
         router.Get("/index.html").Handle(serve_index);
+        return m_http->Publish(Handle(), "", std::move(router));
     }
 
+    bbt_co_async fw::result<void> OnStop(bbt::co::Deadline) override {
+        return m_http->Unpublish(Handle());
+    }
+
+private:
+    std::shared_ptr<fw_http::HttpIngress> m_http;
     friend class fw::detail::Registry;
 };
 
@@ -110,8 +116,10 @@ int bbtco_main(int argc, char* argv[]) {
         return 64;
     }
 
+    auto http_ingress = fw_http::HttpIngress::Create(
+        fw_http::IngressOptions{}.Listen("127.0.0.1:" + std::to_string(port)));
     auto opts = fw::AppOptions{}
-                    .ListenHttp("127.0.0.1:" + std::to_string(port))
+                    .AddIngress(http_ingress)
                     .SetNetworkLimits(bbt::infra::NetworkLimits{
                         64, 64,
                         16 * 1024, 64 * 1024,
@@ -124,15 +132,13 @@ int bbtco_main(int argc, char* argv[]) {
     std::signal(SIGINT, HandleSignal);
     std::signal(SIGTERM, HandleSignal);
 
-    auto installed = bbt_co_await app->CoInstallService<HelloHttpService>();
+    auto installed = bbt_co_await app->CoInstallService<HelloHttpService>(
+        fw::ServiceOptions{}.SetConfig(HelloHttpService::Options{http_ingress}));
     if (!installed) {
         std::fprintf(stderr, "http_test: install failed: %s\n", installed.error().message.c_str());
         return 2;
     }
 
-    /*
-     * CoStart 只完成启动与入站注册，随后立即返回；不会在此处进入事件循环。
-     */
     auto started = bbt_co_await app->CoStart();
     if (!started) {
         std::fprintf(stderr, "http_test: start failed: %s\n", started.error().message.c_str());
@@ -142,9 +148,6 @@ int bbtco_main(int argc, char* argv[]) {
     std::printf("READY http://%s/\n", app->BoundEndpoint().c_str());
     std::fflush(stdout);
 
-    /**
-     * 主协程在此挂起，等待 SIGINT/SIGTERM 触发 RequestShutdown()。
-     */
     (void)bbt_co_await app->CoWaitShutdownRequest();
 
     const auto stopped = bbt_co_await app->CoStop();

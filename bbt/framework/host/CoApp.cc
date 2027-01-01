@@ -27,6 +27,7 @@
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 
 #include <bbt/framework/CoApp.hpp>
+#include <bbt/framework/ProtocolIngress.hpp>
 #include <bbt/framework/internal/AppRuntimeState.hpp>
 #include <bbt/framework/internal/CoAppNetworkState.hpp>
 #include <bbt/framework/internal/CoAppSeam.hpp>
@@ -234,15 +235,6 @@ struct detail::CoAppTestAccess {
     bbt_co_domain_only static std::shared_ptr<Registry> GetRegistry(const CoApp& app) {
         return app.m_registry;
     }
-
-    bbt_co_domain_only static std::shared_ptr<const bbt::infra::http::ServerHandler> GetHttpHandler(const CoApp& app) {
-        return app.m_net->runtime->GetHttpHandler();
-    }
-
-    bbt_co_domain_only static void SetHttpPublishBuildHook(CoApp& app, std::function<void()> hook) {
-        std::lock_guard<std::mutex> lock(app.m_registry->Mutex());
-        app.m_net->http_publish_build_hook_for_test = std::move(hook);
-    }
 };
 
 bbt_co_domain_only std::shared_ptr<CoApp> MakeCoAppWithHostGateForTest(AppOptions options, std::string name,
@@ -331,8 +323,8 @@ public:
     bbt_co_async result<void> WaitHandlersDone(bbt::co::Deadline deadline) override {
         return bbt_co_await m_inner->WaitHandlersDone(deadline);
     }
-    bbt_co_async result<void> WaitHttpHandlersDone(bbt::co::Deadline deadline) override {
-        return bbt_co_await m_inner->WaitHttpHandlersDone(deadline);
+    bbt_co_async result<void> WaitIngressHandlersDone(bbt::co::Deadline deadline) override {
+        return bbt_co_await m_inner->WaitIngressHandlersDone(deadline);
     }
     void Close(bbt::infra::Error reason) noexcept override { m_inner->Close(std::move(reason)); }
     bbt_co_async result<void> CoWaitOwnersReleased(bbt::co::Deadline deadline) override {
@@ -340,7 +332,7 @@ public:
     }
     std::optional<bbt::infra::Error> CloseReason() const noexcept override { return m_inner->CloseReason(); }
     void InstallRpcHandler(RpcDispatch handler) override { m_inner->InstallRpcHandler(std::move(handler)); }
-    void InstallHttpHandler(HttpDispatch handler) override { m_inner->InstallHttpHandler(std::move(handler)); }
+    void SetIngressRuntime(IngressRuntime runtime) override { m_inner->SetIngressRuntime(std::move(runtime)); }
     bbt_co_async result<bbt::infra::rpc::Response> RpcCall(
         std::string_view target, const bbt::infra::rpc::Request& request,
         const bbt::infra::CallOptions& options) override {
@@ -376,19 +368,6 @@ struct RpcAdmission final : public bbt::co::CoRuntimeOnly {
     }
 };
 
-struct HttpAdmission final : public bbt::co::CoRuntimeOnly {
-    explicit HttpAdmission(std::shared_ptr<AppRuntimeState> runtime_state)
-        : state(std::move(runtime_state)) {}
-
-    std::shared_ptr<AppRuntimeState> state;
-
-    bbt::infra::result<bbt::infra::http::Response> operator()(
-        bbt::infra::IncomingCallContext context,
-        bbt::infra::http::IncomingRequest request) const {
-        return state->DispatchHttp(std::move(context), std::move(request));
-    }
-};
-
 std::shared_ptr<AppRuntimeState> MakeRuntimeState(
     const AppOptions& options, const std::shared_ptr<INetworkHost>& host) {
     auto runtime = std::make_shared<AppRuntimeState>();
@@ -419,10 +398,17 @@ CoApp::CoApp(AppOptions options, std::string name, std::shared_ptr<detail::HostG
     m_net->host = std::make_shared<InfraHttpHost>(
         m_options.NetworkLimits(), m_options.ListenAddr(),
         m_options.LocalIdentity(), [signal = m_shutdown](std::error_code error) noexcept { signal->Request(error); },
-        nullptr, std::move(gate), m_options.ListenHttpAddr(), has_rpc_egress);
+        nullptr, std::move(gate), m_options.Ingresses(), has_rpc_egress);
     m_net->runtime = MakeRuntimeState(m_options, m_net->host);
+    m_net->ingress_runtime = detail::IngressRuntimeAccess::Make(m_registry, m_net->host);
     m_net->host->InstallRpcHandler(RpcAdmission{m_net->runtime});
-    m_net->host->InstallHttpHandler(HttpAdmission{m_net->runtime});
+    m_net->host->SetIngressRuntime(m_net->ingress_runtime);
+    for (const auto& ingress : m_options.Ingresses()) {
+        if (!ingress)
+            continue;
+        if (auto attached = ingress->AttachRuntime(m_net->ingress_runtime); !attached && !m_net->ingress_attach_error)
+            m_net->ingress_attach_error = std::move(attached.error());
+    }
 }
 
 CoApp::CoApp(AppOptions options, CoAppSeam seam)
@@ -439,6 +425,15 @@ CoApp::CoApp(AppOptions options, CoAppSeam seam)
         m_net->host = std::make_shared<SeamNetworkHost>(
             std::move(seam.host), std::move(seam.rpc_send), std::move(seam.network_source));
     m_net->runtime = MakeRuntimeState(m_options, m_net->host);
+    m_net->ingress_runtime = detail::IngressRuntimeAccess::Make(m_registry, m_net->host);
+    if (m_net->host)
+        m_net->host->SetIngressRuntime(m_net->ingress_runtime);
+    for (const auto& ingress : m_options.Ingresses()) {
+        if (!ingress)
+            continue;
+        if (auto attached = ingress->AttachRuntime(m_net->ingress_runtime); !attached && !m_net->ingress_attach_error)
+            m_net->ingress_attach_error = std::move(attached.error());
+    }
 }
 
 bbt_co_domain_only std::shared_ptr<CoApp> MakeCoAppForTest(AppOptions options, CoAppSeam seam) {
@@ -919,7 +914,6 @@ bbt_co_async result<void> CoApp::CoStartObject(const ObjectHandle& handle, const
 bbt_co_async result<void> CoApp::_StartServiceSubtree(const ObjectHandle& service, bbt::co::Deadline deadline,
                                                       bool* dependency_rejected) {
     const auto& service_id = service.Id();
-    bool service_has_http = false;
     {
         std::lock_guard lock(m_registry->Mutex());
         auto resolved = m_registry->ResolveHandleLocked(service);
@@ -940,45 +934,6 @@ bbt_co_async result<void> CoApp::_StartServiceSubtree(const ObjectHandle& servic
             return result<void>::err(MakeError(ErrorCode::Overloaded, "instance operation in progress: " + service_id));
         if (entry->hooks_in_flight > 0 || entry->managed_tasks_in_flight > 0)
             return result<void>::err(MakeError(ErrorCode::Overloaded, "start: service has in-flight hooks or tasks"));
-        auto desc_it = m_net->service_descriptions.find(service_id);
-        service_has_http = desc_it != m_net->service_descriptions.end() && desc_it->second->has_http_routes;
-    }
-
-    /**
-     * 先做全局 HTTP 路由冲突预检，再启动私有组件或执行 Service::OnStart；
-     * 锁内仅收集不可变描述强引用，Include 与 Build 在锁外执行并捕获异常。
-     */
-    if (service_has_http && m_options.ListenHttpUri().has_value()) {
-        std::vector<std::shared_ptr<const InboundDispatcher::ServiceDescription>> descs;
-        {
-            std::lock_guard lock(m_registry->Mutex());
-            const auto services = m_registry->ListIdsByKindLocked(ObjectKind::Service);
-            for (const auto& id : services) {
-                const auto* e = m_registry->FindEntryLocked(id);
-                if (!e)
-                    continue;
-                const bool is_target = (id == service_id);
-                if (!is_target && (e->gate_closed || !e->http_published))
-                    continue;
-                auto desc_it = m_net->service_descriptions.find(id);
-                if (desc_it == m_net->service_descriptions.end() || !desc_it->second->has_http_routes)
-                    continue;
-                descs.push_back(desc_it->second);
-            }
-        }
-        try {
-            bbt::infra::http::Router candidate;
-            for (const auto& desc : descs)
-                candidate.Include(desc->options.HttpPrefix(), desc->http_router);
-            if (auto built = candidate.Build(); !built)
-                return result<void>::err(std::move(built.error()));
-        } catch (const std::exception& ex) {
-            return result<void>::err(MakeError(
-                ErrorCode::InternalError, std::string("start: HTTP route precheck failed: ") + ex.what()));
-        } catch (...) {
-            return result<void>::err(MakeError(
-                ErrorCode::InternalError, "start: HTTP route precheck threw non-standard exception"));
-        }
     }
 
     /* 收集所属私有组件并按依赖拓扑序排序。 */
@@ -1120,7 +1075,6 @@ bbt_co_async result<void> CoApp::_FinishObjectStart(const ObjectHandle& handle, 
     const auto& id = handle.Id();
     const bool on_start_succeeded = static_cast<bool>(outcome);
     if (kind == ObjectKind::Service) {
-        bool has_http = false;
         bool rpc_published = false;
         std::string service_address;
         if (on_start_succeeded) {
@@ -1131,11 +1085,7 @@ bbt_co_async result<void> CoApp::_FinishObjectStart(const ObjectHandle& handle, 
                 outcome = _PublishServiceLocked(id, *dispatcher);
                 rpc_published = static_cast<bool>(outcome);
             }
-            auto desc_it = m_net->service_descriptions.find(id);
-            has_http = desc_it != m_net->service_descriptions.end() && desc_it->second->has_http_routes;
         }
-        if (outcome && has_http)
-            outcome = _PublishHttp(id);
         if (!outcome) {
             if (rpc_published && !service_address.empty())
                 m_net->runtime->RemoveDispatch(service_address);
@@ -1298,12 +1248,6 @@ bbt_co_async result<void> CoApp::CoStart(const LifecycleOptions& life) {
         bbt_co_await _RollbackStart(startup.started, deadline);
         return r;
     }
-    if (m_options.ListenHttpUri().has_value()) {
-        if (auto r = _PublishHttp(); !r) {
-            bbt_co_await _RollbackStart(startup.started, deadline);
-            return r;
-        }
-    }
     if (!activation) {
         _SetAppState(AppState::Running);
         return activation;
@@ -1390,6 +1334,7 @@ bbt_co_async result<void> CoApp::_StopImpl(const LifecycleOptions& life) {
     if (m_net->host != nullptr) {
         if (m_net->host->CloseReason() || (s == AppState::StopIncomplete && !m_net->network_published.load(std::memory_order_acquire))) {
             m_net->runtime->Release();
+            _ReleaseIngresses();
             if (!(bbt_co_await _CloseNetwork(deadline, reason))) {
                 _SetAppState(AppState::StopIncomplete);
                 return result<void>::ok();
@@ -1399,23 +1344,24 @@ bbt_co_async result<void> CoApp::_StopImpl(const LifecycleOptions& life) {
             m_net->host->StopAccepting();
 
             /**
-             * P1-4：先限时排空 HTTP 入站（期间保持 RPC Client 出站可用，避免 Gateway
-             * 在途 HTTP handler 的出站 RPC 被提前切断），再排空 RPC 入站。
+             * 先限时排空协议扩展入站（期间保持 RPC Client 出站可用，避免网关
+             * 在途请求发起的出站 RPC 被提前切断），再排空 RPC 入站。
              */
-            if (auto http_drained = bbt_co_await m_net->host->WaitHttpHandlersDone(deadline); !http_drained) {
+            if (auto ingress_drained = bbt_co_await m_net->host->WaitIngressHandlersDone(deadline); !ingress_drained) {
                 LifecycleFailure f;
                 f.object_id = Handle().Id();
                 f.operation = "stop";
-                f.phase = "wait_http_handlers_done";
-                f.code = http_drained.error().code;
+                f.phase = "wait_ingress_handlers_done";
+                f.code = ingress_drained.error().code;
                 f.at = std::chrono::system_clock::now();
-                f.message = http_drained.error().message;
+                f.message = ingress_drained.error().message;
                 {
                     std::lock_guard<std::mutex> lk(m_registry->Mutex());
                     m_registry->RecordFailure(std::move(f));
                 }
                 m_net->runtime->Release();
-                m_net->host->Close(std::move(http_drained.error()));
+                _ReleaseIngresses();
+                m_net->host->Close(std::move(ingress_drained.error()));
                 _SetAppState(AppState::StopIncomplete);
                 return result<void>::ok();
             }
@@ -1432,6 +1378,7 @@ bbt_co_async result<void> CoApp::_StopImpl(const LifecycleOptions& life) {
                     m_registry->RecordFailure(std::move(f));
                 }
                 m_net->runtime->Release();
+                _ReleaseIngresses();
                 m_net->host->Close(std::move(drained.error()));
                 _SetAppState(AppState::StopIncomplete);
                 return result<void>::ok();
@@ -1440,6 +1387,7 @@ bbt_co_async result<void> CoApp::_StopImpl(const LifecycleOptions& life) {
     }
 
     m_net->runtime->Release();
+    _ReleaseIngresses();
     bbt_co_await _StopAll(deadline);
     network_closed = network_closed || (bbt_co_await _CloseNetwork(deadline, reason));
     const bool incomplete = !network_closed || !m_registry->PendingCleanup().empty() || m_registry->HasLiveNonAppObjects();
@@ -1743,6 +1691,7 @@ bbt_co_async void CoApp::_RollbackStart(const std::vector<ObjectId>& started,
         }
         m_registry->RequestAllTaskStops();
         m_net->runtime->Release();
+        _ReleaseIngresses();
         const bool network_closed = bbt_co_await _CloseNetwork(deadline, MakeError(ErrorCode::Closed, "framework start rolled back"));
         m_net->network_published.store(false, std::memory_order_release);
         if (!network_closed) {
@@ -2521,7 +2470,6 @@ bbt_co_async result<ObjectHandle> CoApp::_InstallServicePlan(detail::ServiceAsse
     const auto rollback_deadline = m_registry->ResolveShutdownDeadline(description->options.Life());
     const auto topo = PlanTopoOrder(plan.components, plan.component_bindings);
     std::unordered_set<ObjectId> installed_components;
-    bool service_installed = false;
     for (std::size_t idx : topo) {
         auto r = _RunHook(comp_ids[idx], &ObjectBase::OnInstall, "install");
         if (!r) {
@@ -2539,73 +2487,10 @@ bbt_co_async result<ObjectHandle> CoApp::_InstallServicePlan(detail::ServiceAsse
             _RecordLifecycleFailure(service_id, svc_handle.Generation(), "install_rollback", "rollback", rb.error());
         return Installed::err(std::move(r.error()));
     }
-    service_installed = true;
-
-    /* Install 期恰好调用一次 OnConfigureHttp，持有 owner 与 hooks_in_flight 护卫。 */
-    bbt::infra::http::Router http_router;
-    bool has_http = false;
-    {
-        CoServiceBase* service_ptr = nullptr;
-        std::shared_ptr<void> service_owner;
-        {
-            std::lock_guard<std::mutex> lk(m_registry->Mutex());
-            if (auto* se = m_registry->FindEntryLocked(service_id)) {
-                service_ptr = static_cast<CoServiceBase*>(se->object.get());
-                service_owner = se->object;
-                ++se->hooks_in_flight;
-            }
-        }
-        std::optional<Error> http_err;
-        if (service_ptr) {
-            auto settled = boost::scope::make_scope_exit([&]() noexcept {
-                service_owner.reset();
-                m_registry->NoteHookSettled(service_id);
-            });
-            service_ptr->m_default_http_config = false;
-            try {
-                service_ptr->OnConfigureHttp(http_router);
-                has_http = !service_ptr->m_default_http_config;
-            } catch (const std::exception& e) {
-                http_err = MakeError(ErrorCode::InternalError, std::string("OnConfigureHttp threw: ") + e.what());
-            } catch (...) {
-                http_err = MakeError(ErrorCode::InternalError, "OnConfigureHttp threw (non-std)");
-            }
-        }
-        if (!http_err && !has_http && !description->options.HttpPrefix().empty()) {
-            http_err = MakeError(ErrorCode::InvalidArgument,
-                                 "InstallService: http prefix configured but service registered no HTTP routes");
-        }
-        if (!http_err && has_http) {
-            if (!m_options.ListenHttpUri().has_value()) {
-                http_err = MakeError(ErrorCode::InvalidArgument,
-                                     "InstallService: service registered HTTP routes but AppOptions::ListenHttp is not configured");
-            } else if (description->options.Execution() == ExecutionPolicy::SerialByKey) {
-                http_err = MakeError(ErrorCode::InvalidArgument,
-                                     "InstallService: ExecutionPolicy::SerialByKey cannot be combined with HTTP routes");
-            } else {
-                bbt::infra::http::Router prefix_probe;
-                prefix_probe.Include(description->options.HttpPrefix(), http_router);
-                if (auto probe = prefix_probe.Build(); !probe)
-                    http_err = std::move(probe.error());
-            }
-        }
-        if (http_err) {
-            _RecordLifecycleFailure(service_id, svc_handle.Generation(), "install", "http_configure", *http_err);
-            auto rb = bbt_co_await _RollbackInstall(comp_ids, installed_components, service_id, service_installed, rollback_deadline);
-            if (!rb)
-                _RecordLifecycleFailure(service_id, svc_handle.Generation(), "install_rollback", "rollback", rb.error());
-            return Installed::err(std::move(*http_err));
-        }
-    }
 
     detail::ObserverEvents installed_events;
     {
         std::unique_lock lk(m_registry->Mutex());
-        if (has_http) {
-            auto next_desc = std::make_shared<const InboundDispatcher::ServiceDescription>(
-                description->options, description->table, true, std::move(http_router));
-            m_net->service_descriptions[service_id] = std::move(next_desc);
-        }
         for (const auto& cid : comp_ids) {
             if (auto* ce = m_registry->FindEntryLocked(cid)) {
                 m_registry->EndOpLocked(*ce);
@@ -2653,7 +2538,6 @@ bbt_co_async result<void> CoApp::_StopServicePhase(const ObjectId& id, bbt::co::
         if (acquired)
             ReleaseInterruptedClose(*m_registry, id, incomplete);
     });
-    bool has_http = false;
     {
         std::unique_lock<std::mutex> lk(m_registry->Mutex());
         auto r = m_registry->BeginDestroyLocked(id, retain);
@@ -2673,23 +2557,8 @@ bbt_co_async result<void> CoApp::_StopServicePhase(const ObjectId& id, bbt::co::
         m_registry->RevokeObserversOfLocked(id);
         auto ev = m_registry->SetStateLocked(*e, uninstall ? ObjectState::Uninstalling : ObjectState::Stopping);
         m_net->runtime->RemoveDispatch(service_address);
-        auto desc_it = m_net->service_descriptions.find(id);
-        has_http = desc_it != m_net->service_descriptions.end() && desc_it->second->has_http_routes;
-        if (e->http_published) {
-            e->http_published = false;
-            if (has_http)
-                ++m_net->http_route_version;
-        }
         lk.unlock();
         bbt_co_await m_registry->CoDispatchEvents(std::move(ev), deadline);
-    }
-
-    if (has_http && !IsStopState(m_state.load())) {
-        if (auto pub = _PublishHttp(); !pub) {
-            bbt_co_await _AbortDestroy(id, operation, "publish_http", pub.error(), incomplete);
-            acquired = false;
-            return pub;
-        }
     }
 
     if (auto r = bbt_co_await _DrainObject(id, deadline, operation, incomplete); !r) {
@@ -2863,14 +2732,6 @@ result<std::vector<PublishedMethodInfo>> CoApp::PublishedMethods(const ObjectHan
 
 bbt_co_domain_only std::shared_ptr<detail::Registry> RegistryForTest(const CoApp& app) {
     return detail::CoAppTestAccess::GetRegistry(app);
-}
-
-bbt_co_domain_only std::shared_ptr<const bbt::infra::http::ServerHandler> HttpHandlerForTest(const CoApp& app) {
-    return detail::CoAppTestAccess::GetHttpHandler(app);
-}
-
-bbt_co_domain_only void SetHttpPublishBuildHookForTest(CoApp& app, std::function<void()> hook) {
-    detail::CoAppTestAccess::SetHttpPublishBuildHook(app, std::move(hook));
 }
 
 }

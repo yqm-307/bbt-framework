@@ -53,7 +53,7 @@ protected:
      * @brief 不获取 Registry 全局锁读取冻结绑定快照中的依赖组件指针。
      *
      * 成功命中路径不获取 Registry 全局锁、不做堆分配；返回的非拥有指针仅在本组件
-     * 处于受保护的生命周期 hook、RPC/HTTP 请求或受管任务执行期间有效。控制面应使用
+     * 处于受保护的生命周期 hook、入站请求或受管任务执行期间有效。控制面应使用
      * CoApp::GetServiceComponent<C>。
      *
      * @tparam C 依赖组件类型。

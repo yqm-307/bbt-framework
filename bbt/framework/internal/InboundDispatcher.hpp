@@ -35,7 +35,6 @@
 #include <utility>
 
 #include <bbt/infra/common/NetworkTypes.hpp>
-#include <bbt/infra/http/Router.hpp>
 #include <bbt/infra/rpc/Request.hpp>
 #include <bbt/infra/rpc/Response.hpp>
 
@@ -94,19 +93,12 @@ public:
      */
     struct ServiceDescription : public bbt::co::CoRuntimeOnly {
         ServiceDescription() = default;
-        ServiceDescription(ServiceOptions opts, std::shared_ptr<const RpcMethodTable> methods,
-                           bool has_http = false, bbt::infra::http::Router router = {})
+        ServiceDescription(ServiceOptions opts, std::shared_ptr<const RpcMethodTable> methods)
             : options(std::move(opts)),
-              table(std::move(methods)),
-              has_http_routes(has_http),
-              http_router(std::move(router)),
-              http_inflight(std::make_shared<std::atomic_size_t>(0)) {}
+              table(std::move(methods)) {}
 
         ServiceOptions options;
         std::shared_ptr<const RpcMethodTable> table;
-        bool has_http_routes{false};
-        bbt::infra::http::Router http_router;
-        std::shared_ptr<std::atomic_size_t> http_inflight{std::make_shared<std::atomic_size_t>(0)};
     };
 
     /**

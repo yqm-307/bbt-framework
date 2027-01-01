@@ -17,6 +17,8 @@
 
 namespace bbt::framework {
 
+class IProtocolIngress;
+
 /**
  * @brief 显式配置的静态出站路由（服务名 → "host:port" endpoint）。
  */
@@ -49,10 +51,9 @@ public:
     AppOptions& Listen(std::string uri);
 
     /**
-     * @brief 配置 HTTP/1.1 入站监听地址："host:port"（port 0 = 随机端口）。
-     *        单 Engine 与 Listen(RPC) 互斥，同时设置时 CoStart 返回 InvalidArgument。
+     * @brief 注册协议入站扩展（如 HTTP 扩展）。
      */
-    AppOptions& ListenHttp(std::string uri);
+    AppOptions& AddIngress(std::shared_ptr<IProtocolIngress> ingress);
 
     /**
      * @brief 设置 App 额度；对象额度包含 App 本身且必须为正。
@@ -122,15 +123,10 @@ public:
     }
 
     /**
-     * @brief HTTP 入站监听地址串（未设为空）。
+     * @brief 已注册的协议入站扩展列表。
      */
-    const std::optional<std::string>& ListenHttpUri() const noexcept { return m_listen_http; }
-
-    /**
-     * @brief 解析后的 HTTP 入站监听地址（host 非空即合法；port 0 = 随机端口）。
-     */
-    const bbt::infra::ListenAddress& ListenHttpAddr() const noexcept {
-        return m_listen_http_addr;
+    const std::vector<std::shared_ptr<IProtocolIngress>>& Ingresses() const noexcept {
+        return m_ingresses;
     }
     /**
      * @brief 最大受管对象数。
@@ -196,8 +192,7 @@ public:
 private:
     std::optional<std::string> m_listen;
     bbt::infra::ListenAddress m_listen_addr{};
-    std::optional<std::string> m_listen_http;
-    bbt::infra::ListenAddress m_listen_http_addr{};
+    std::vector<std::shared_ptr<IProtocolIngress>> m_ingresses;
     std::vector<StaticRoute> m_static_routes;
     std::string m_local_identity;
     std::shared_ptr<RpcPolicy> m_rpc_policy;

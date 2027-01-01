@@ -147,7 +147,7 @@ public:
     bbt_co_async result<void> CoStartObject(const ObjectHandle& handle, const LifecycleOptions& life = {});
 
     /**
-     * @brief 停止单个服务（先撤分发与 HTTP 路由，排空租约与任务），再逆拓扑停止其私有组件。
+     * @brief 停止单个服务（先撤分发与协议扩展路由，排空租约与任务），再逆拓扑停止其私有组件。
      *        直接传 Component 句柄返回 InvalidArgument。
      */
     bbt_co_async result<void> CoStopObject(const ObjectHandle& handle, const LifecycleOptions& life = {});
@@ -421,8 +421,8 @@ private:
     bbt_co_async result<std::shared_ptr<bbt::infra::net::ISource>>
     _BorrowNetworkSource(bbt::co::Deadline deadline);
     bool _NeedsNetwork() const noexcept;
+    void _ReleaseIngresses() noexcept;
     result<void> _PublishDispatch();
-    result<void> _PublishHttp(const std::optional<ObjectId>& publish_service_id = std::nullopt);
     bbt_co_async result<void> _StartNetworkPhase(bbt::co::Deadline deadline);
     result<void> _PublishServiceLocked(const ObjectId& id, InboundDispatcher& dispatcher);
     result<void> _ValidateRoleTypeLocked(const CoServiceBase& service, const TypeInfo* type_info,

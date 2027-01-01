@@ -86,7 +86,7 @@ public:
     ServiceSpec& operator=(ServiceSpec&&) noexcept = default;
 
     /**
-     * @brief 设置服务运行选项（执行策略、并发上限、逻辑地址、HTTP 前缀与构造配置）。
+     * @brief 设置服务运行选项（执行策略、并发上限、逻辑地址与构造配置）。
      */
     ServiceSpec& SetOptions(ServiceOptions options);
 

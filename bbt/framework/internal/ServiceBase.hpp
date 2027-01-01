@@ -20,10 +20,6 @@
 #include <bbt/framework/ServiceCaller.hpp>
 #include <bbt/framework/internal/ObjectBase.hpp>
 
-namespace bbt::infra::http {
-class Router;
-}
-
 namespace bbt::framework {
 
 /**
@@ -95,17 +91,6 @@ protected:
         const CallOptions& options = {});
 
     /**
-     * @brief 在安装期注册本服务的 HTTP 路由（仅调用一次，绑定已就绪且锁外执行）。
-     *
-     * 路由随后冻结；Start 期统一预合成并校验全局冲突。非空路由要求 AppOptions::ListenHttp
-     * 已配置，且当前服务执行策略不得为 SerialByKey。抛出的异常映射为 InternalError。
-     */
-    virtual void OnConfigureHttp(bbt::infra::http::Router& router) {
-        (void)router;
-        m_default_http_config = true;
-    }
-
-    /**
      * @brief 判定类型是否属于派生模板声明的组件能力集合。
      *
      * 由 CoService<Components...> 展开 typeid 列表实现。
@@ -120,7 +105,6 @@ private:
 
     /* Registry 锁内读写；单次调用取强引用后释放锁。 */
     std::weak_ptr<AppRuntimeState> m_egress;
-    bool m_default_http_config = false;
 
     friend class detail::Registry;
     friend class CoApp;

@@ -82,7 +82,7 @@ return stopped ? waited : stopped;
   `std::logic_error`。合法调用在当前协程中执行，等待时可挂起，不另起任务。
 - **新增服务**：参照上面的 `kRpcMethods` 和 `CoInstallService` 注册，完整宿主见 [`getvalue`](examples/getvalue/README.md)。
 - **使用私有组件**：经 `ServiceSpec<S>`（或 `DynamicServiceSpec`）的 `AddComponent` / `AddSupportComponent` / `BindComponent` 装配后随服务原子安装，在服务内用 `GetComponent<C>(role)` 无锁取得 `C*`；控制面经 `CoApp::GetServiceComponent<C>(service, role)` 取得 `shared_ptr<C>` 触发 `CoReload`，见 [`component_services`](examples/component_services/README.md)。
-- **HTTP/1.1 入站**：经 `AppOptions::ListenHttp`、`ServiceOptions::SetHttpPrefix` 与 `CoServiceBase::OnConfigureHttp` 开启 HTTP-only 或 HTTP Gateway，见 [`http_test.cc`](examples/http_test.cc) 与 [网络宿主指南](docs/guides/http-host.md)。
+- **HTTP/1.1 入站（可选扩展）**：核心仅驱动生命周期与传输排空，不绑定具体协议；应用链接 `bbt::framework_http` 后，通过 `AppOptions::AddIngress(HttpIngress::Create(...))` 挂载扩展，业务服务在 `OnStart()` / `OnStop()` 主动调用 `Publish` / `Unpublish`，见 [`http_test.cc`](examples/http_test.cc) 与 [网络宿主指南](docs/guides/http-host.md)。
 - **跨进程调用**：用 `AppOptions::AddRoute` 指向远端，在调用方 Service 内调用 `call`，见 [`two_service`](examples/two_service/README.md)。
 - 可选的 Redis / Mongo 组件随对应 infra 目标构建和安装，使用方同时链接对应 infra 库。装配见 [`dual_service`](examples/dual_service/README.md)。
 
