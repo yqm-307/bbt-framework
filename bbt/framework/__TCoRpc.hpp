@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/framework/CoRpc.hpp>
+
 namespace bbt::framework {
 
 namespace rpc_detail {

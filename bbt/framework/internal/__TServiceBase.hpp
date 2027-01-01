@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/framework/internal/ServiceBase.hpp>
+
 namespace bbt::framework {
 
 template <class Req, class Resp>

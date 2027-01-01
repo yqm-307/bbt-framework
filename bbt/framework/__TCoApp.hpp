@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/framework/CoApp.hpp>
+
 namespace bbt::framework {
 
 namespace detail {
