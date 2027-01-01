@@ -14,6 +14,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
@@ -98,6 +99,14 @@ public:
      * 注入协议无关入站运行时句柄，供宿主在启动协议扩展时移交。
      */
     virtual void SetIngressRuntime(IngressRuntime runtime) { (void)runtime; }
+
+    /**
+     * @brief 仅保留已完成当前 CoApp 绑定校验的入站实例，防止失败回滚误关闭他宿主资源。
+     */
+    virtual void RetainOwnedIngresses(
+        const std::vector<std::shared_ptr<IProtocolIngress>>& owned) {
+        (void)owned;
+    }
 
     /**
      * 经宿主唯一会话 owner 发起出站 RPC 调用。

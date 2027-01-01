@@ -50,6 +50,8 @@ public:
 
     void InstallRpcHandler(RpcDispatch handler) override;
     void SetIngressRuntime(IngressRuntime runtime) override;
+    void RetainOwnedIngresses(
+        const std::vector<std::shared_ptr<IProtocolIngress>>& owned) override;
 
     bool has_rpc_client() const;
     bool has_rpc_server() const;
@@ -103,15 +105,16 @@ private:
 
     struct HandlerState {
         explicit HandlerState(std::vector<std::shared_ptr<IProtocolIngress>> ext_ingresses)
-            : ingresses(std::move(ext_ingresses)) {}
+            : ingresses(std::make_shared<const std::vector<std::shared_ptr<IProtocolIngress>>>(
+                  std::move(ext_ingresses))) {}
 
         std::mutex mtx;
 
         /* 只串行同步派发与 Actor 入队；业务进入可挂起阶段前解锁。 */
         std::mutex dispatch_mtx;
 
-        /* 构造期写入、此后只读的协议入站扩展列表。 */
-        const std::vector<std::shared_ptr<IProtocolIngress>> ingresses;
+        /* 受 mtx 保护；通过不可变快照共享，支持 Create/Start 前收敛且 Close 无分配。 */
+        std::shared_ptr<const std::vector<std::shared_ptr<IProtocolIngress>>> ingresses;
 
         /* CoApp 串行化生命周期转换；waiter 仅需单等待槽位。 */
         bbt::co::sync::CoWaiter drain_waiter;

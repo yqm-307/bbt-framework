@@ -72,6 +72,29 @@ void InfraHttpHost::SetIngressRuntime(IngressRuntime runtime) {
     m_ingress_runtime = std::move(runtime);
 }
 
+void InfraHttpHost::RetainOwnedIngresses(
+    const std::vector<std::shared_ptr<IProtocolIngress>>& owned) {
+    std::shared_ptr<const std::vector<std::shared_ptr<IProtocolIngress>>> dropped;
+    {
+        std::lock_guard<std::mutex> lock(m_state->mtx);
+        if (m_started || m_dialer || m_state->close_reason || !m_state->ingresses)
+            return;
+        std::vector<std::shared_ptr<IProtocolIngress>> kept;
+        kept.reserve(m_state->ingresses->size());
+        for (const auto& ingress : *m_state->ingresses) {
+            const bool is_owned =
+                ingress &&
+                std::any_of(owned.begin(), owned.end(),
+                            [&](const auto& item) { return item.get() == ingress.get(); });
+            if (is_owned)
+                kept.push_back(ingress);
+        }
+        dropped = std::exchange(
+            m_state->ingresses,
+            std::make_shared<const std::vector<std::shared_ptr<IProtocolIngress>>>(std::move(kept)));
+    }
+}
+
 result<void> InfraHttpHost::Create() {
     namespace rpc = bbt::infra::rpc;
     if (!bbt::co::IsInCoroutineContext())
@@ -86,7 +109,8 @@ result<void> InfraHttpHost::Create() {
     std::shared_ptr<IProtocolIngress> listening_ingress;
     std::optional<bbt::infra::ListenAddress> ingress_listen;
     std::size_t listen_count = has_rpc_listen ? 1 : 0;
-    for (const auto& ingress : m_state->ingresses) {
+    const auto ingresses = m_state->ingresses;
+    for (const auto& ingress : *ingresses) {
         if (!ingress)
             return result<void>::err(MakeError(ErrorCode::InvalidArgument, "network host ingress must not be null"));
         if (auto addr = ingress->ListenAddress()) {
@@ -100,13 +124,13 @@ result<void> InfraHttpHost::Create() {
     if (listen_count > 1)
         return result<void>::err(MakeError(ErrorCode::InvalidArgument, "cannot configure multiple listeners on a single Engine"));
 
-    const bool has_ingresses = !m_state->ingresses.empty();
+    const bool has_ingresses = !ingresses->empty();
     const bool rpc_protocol_enabled = m_enable_rpc_client || has_rpc_listen || !m_local_identity.empty();
     if (rpc_protocol_enabled || has_ingresses) {
         if (auto valid = bbt::infra::ValidateNetworkLimits(m_limits); !valid)
             return valid;
     }
-    for (const auto& ingress : m_state->ingresses) {
+    for (const auto& ingress : *ingresses) {
         if (auto valid = ingress->ValidateConfig(m_limits); !valid)
             return valid;
     }
@@ -471,13 +495,15 @@ bbt_co_async result<void> InfraHttpHost::_Start(bbt::co::Deadline deadline) {
 
     /* 先确保 RPC 出站就绪，再按序启动所有协议入站扩展。 */
     IngressRuntime ingress_runtime;
+    std::shared_ptr<const std::vector<std::shared_ptr<IProtocolIngress>>> ingresses;
     {
         std::lock_guard<std::mutex> lock(m_state->mtx);
         if (m_state->close_reason)
             return result<void>::err(*m_state->close_reason);
         ingress_runtime = m_ingress_runtime;
+        ingresses = m_state->ingresses;
     }
-    for (const auto& ingress : m_state->ingresses) {
+    for (const auto& ingress : *ingresses) {
         if (!ingress)
             continue;
         {
@@ -517,12 +543,14 @@ bbt_co_async result<void> InfraHttpHost::_Start(bbt::co::Deadline deadline) {
 }
 
 void InfraHttpHost::StopAccepting() noexcept {
+    std::shared_ptr<const std::vector<std::shared_ptr<IProtocolIngress>>> ingresses;
     {
         std::lock_guard<std::mutex> lock(m_state->mtx);
         m_state->open = false;
+        ingresses = m_state->ingresses;
     }
     m_state->rpc_work.Notify();
-    for (const auto& ingress : m_state->ingresses) {
+    for (const auto& ingress : *ingresses) {
         if (ingress)
             ingress->StopAccepting();
     }
@@ -531,12 +559,14 @@ void InfraHttpHost::StopAccepting() noexcept {
 bbt_co_async result<void> InfraHttpHost::WaitIngressHandlersDone(bbt::co::Deadline deadline) {
     if (!bbt::co::IsInCoroutineContext())
         return result<void>::err(MakeError(ErrorCode::InvalidContext, "ingress handler drain requires a coroutine"));
+    std::shared_ptr<const std::vector<std::shared_ptr<IProtocolIngress>>> ingresses;
     {
         std::lock_guard<std::mutex> lock(m_state->mtx);
         if (m_state->close_reason)
             return result<void>::err(*m_state->close_reason);
+        ingresses = m_state->ingresses;
     }
-    for (const auto& ingress : m_state->ingresses) {
+    for (const auto& ingress : *ingresses) {
         if (!ingress)
             continue;
         auto drained = bbt_co_await ingress->CoDrain(deadline);
@@ -588,7 +618,12 @@ void InfraHttpHost::_NotifyAllOwners(const std::shared_ptr<HandlerState>& state)
 
 void InfraHttpHost::_CloseIngresses(const std::shared_ptr<HandlerState>& state,
                                     const Error& reason) noexcept {
-    for (const auto& ingress : state->ingresses) {
+    std::shared_ptr<const std::vector<std::shared_ptr<IProtocolIngress>>> ingresses;
+    {
+        std::lock_guard<std::mutex> lock(state->mtx);
+        ingresses = state->ingresses;
+    }
+    for (const auto& ingress : *ingresses) {
         if (ingress)
             ingress->Close(reason);
     }
@@ -630,7 +665,12 @@ bbt_co_async result<void> InfraHttpHost::CoWaitOwnersReleased(bbt::co::Deadline 
         "protocol owners or inbound handlers have not settled");
     if (!settled)
         return settled;
-    for (const auto& ingress : m_state->ingresses) {
+    std::shared_ptr<const std::vector<std::shared_ptr<IProtocolIngress>>> ingresses;
+    {
+        std::lock_guard<std::mutex> lock(m_state->mtx);
+        ingresses = m_state->ingresses;
+    }
+    for (const auto& ingress : *ingresses) {
         if (!ingress)
             continue;
         auto released = bbt_co_await ingress->CoWaitReleased(deadline);

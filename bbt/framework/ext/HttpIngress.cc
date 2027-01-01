@@ -338,17 +338,20 @@ struct HttpIngress::Impl {
                                 const std::shared_ptr<bbt::infra::net::IAcceptor>& acceptor,
                                 const inf_http::ServerOptions& server_options,
                                 const IngressRuntime& rt) {
-        const auto publish_released = [impl](result<void> done) {
+        const auto publish_released = [impl](result<void> done) noexcept {
             {
                 std::lock_guard<std::mutex> lock(impl->mtx);
-                if (!impl->start_result)
-                    impl->start_result = done;
-                if (!impl->drained && !impl->drain_result)
-                    impl->drain_result = done;
-                impl->done_result = std::move(done);
                 impl->owner_pending = false;
                 impl->server_ready = false;
                 impl->server_sealed = true;
+                try {
+                    if (!impl->start_result)
+                        impl->start_result = done;
+                    if (!impl->drained && !impl->drain_result)
+                        impl->drain_result = done;
+                    impl->done_result = std::move(done);
+                } catch (...) {
+                }
             }
             impl->wait_state.Notify();
         };
@@ -362,20 +365,28 @@ struct HttpIngress::Impl {
                 [impl, acceptor_box, server_options, rt, publish_released] {
                     bool published = false;
                     auto ensure_released = boost::scope::make_scope_exit([&]() noexcept {
-                        acceptor_box->reset();
+                        if (acceptor_box)
+                            acceptor_box->reset();
                         if (!published) {
                             published = true;
                             try {
                                 publish_released(result<void>::err(
                                     MakeError(ErrorCode::InternalError, "HTTP owner exited abnormally")));
                             } catch (...) {
+                                {
+                                    std::lock_guard<std::mutex> lock(impl->mtx);
+                                    impl->owner_pending = false;
+                                    impl->server_ready = false;
+                                    impl->server_sealed = true;
+                                }
+                                impl->wait_state.Notify();
                             }
                         }
                     });
                     auto done = bbt_co_await ServeHttp(impl, *acceptor_box, server_options, rt);
                     acceptor_box->reset();
-                    published = true;
                     publish_released(std::move(done));
+                    published = true;
                 },
                 submitted);
             if (submitted)

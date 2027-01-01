@@ -333,6 +333,10 @@ public:
     std::optional<bbt::infra::Error> CloseReason() const noexcept override { return m_inner->CloseReason(); }
     void InstallRpcHandler(RpcDispatch handler) override { m_inner->InstallRpcHandler(std::move(handler)); }
     void SetIngressRuntime(IngressRuntime runtime) override { m_inner->SetIngressRuntime(std::move(runtime)); }
+    void RetainOwnedIngresses(
+        const std::vector<std::shared_ptr<IProtocolIngress>>& owned) override {
+        m_inner->RetainOwnedIngresses(owned);
+    }
     bbt_co_async result<bbt::infra::rpc::Response> RpcCall(
         std::string_view target, const bbt::infra::rpc::Request& request,
         const bbt::infra::CallOptions& options) override {
@@ -462,6 +466,8 @@ CoApp::CoApp(AppOptions options, CoAppSeam seam)
         }
         m_net->owned_ingresses.push_back(ingress);
     }
+    if (m_net->host)
+        m_net->host->RetainOwnedIngresses(m_net->owned_ingresses);
 }
 
 bbt_co_domain_only std::shared_ptr<CoApp> MakeCoAppForTest(AppOptions options, CoAppSeam seam) {
@@ -486,6 +492,7 @@ bbt_co_async result<bbt::infra::rpc::Response> DispatchInboundForTest(
 
 CoApp::~CoApp() {
     m_net->runtime->Release();
+    _ReleaseIngresses();
 }
 
 result<TypeId> CoApp::_RegisterType(detail::RegisteredType type) {

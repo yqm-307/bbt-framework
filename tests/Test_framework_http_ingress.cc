@@ -1534,6 +1534,21 @@ BOOST_AUTO_TEST_CASE(ac2_6_cross_app_attach_and_duplicate_ingress_isolation) {
         auto started = bbt_co_await app2->CoStart();
         BOOST_CHECK(!started && started.error().code == ErrorCode::InvalidArgument);
         ExpectOkVoid(bbt_co_await app2->CoStop(), "stop app2");
+
+        auto seam_opts = BaseOptions().AddIngress(shared);
+        auto seam_host = std::make_shared<fw::InfraHttpHost>(
+            seam_opts.NetworkLimits(),
+            bbt::infra::ListenAddress{},
+            seam_opts.LocalIdentity(),
+            fw::detail::HostGate::OnRunFailure{},
+            nullptr,
+            fix.Gate(),
+            seam_opts.Ingresses(),
+            false);
+        auto app2_seam = fw::MakeCoAppForTest(seam_opts, fw::CoAppSeam{seam_host, {}, {}});
+        auto seam_started = bbt_co_await app2_seam->CoStart();
+        BOOST_CHECK(!seam_started && seam_started.error().code == ErrorCode::InvalidArgument);
+        ExpectOkVoid(bbt_co_await app2_seam->CoStop(), "stop app2_seam");
     });
 
     const auto after = client.Request(endpoint, "GET", "/shared/ping");
