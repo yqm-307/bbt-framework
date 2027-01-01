@@ -119,25 +119,28 @@ private:
  */
 struct HttpClientBox {
     framework_test::TestEngineFixture fixture;
-    std::shared_ptr<fw::CoApp> app;
+    CoAppHolder app;
     std::shared_ptr<net::ISource> source;
 
     HttpClientBox() {
         auto opts = BaseOptions().SetLocalIdentity("http-test-client");
         framework_test::RunNetworkCo([&] {
-            app = fw::MakeCoAppWithHostGateForTest(opts, "http_client", fixture.Gate());
+            app.Ref() = fw::MakeCoAppWithHostGateForTest(opts, "http_client", fixture.Gate());
             ExpectOkVoid(bbt_co_await app->CoStart(), "client CoStart");
             source = ExpectOk(bbt_co_await app->BorrowNetworkSource(), "client BorrowNetworkSource");
         });
     }
 
     ~HttpClientBox() {
+        fw::result<void> stop_r = fw::result<void>::ok();
         if (app) {
             framework_test::RunNetworkCo([&] {
-                ExpectOkVoid(bbt_co_await app->CoStop(), "client CoStop");
-                app.reset();
+                stop_r = bbt_co_await app->CoStop();
+                app.Ref().reset();
             });
         }
+        BOOST_CHECK_MESSAGE(static_cast<bool>(stop_r),
+                            "client CoStop error: " << (stop_r ? std::string{} : stop_r.error().message));
         source.reset();
         const auto err = fixture.Finish();
         BOOST_CHECK_MESSAGE(!err, "client engine finish error: " << err.message());
