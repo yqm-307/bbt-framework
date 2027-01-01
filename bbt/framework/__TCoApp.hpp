@@ -102,70 +102,43 @@ bbt_co_domain_only result<TypeId> CoApp::RegisterComponentType(std::string type_
     return _RegisterType(std::move(type.value()));
 }
 
-template <class C>
-bbt_co_async result<ObjectHandle> CoApp::CoInstallComponent(
-    std::string name, typename C::Options options,
-    const ComponentOptions& placement) {
-    if (auto ctx = _CheckCoContext(); !ctx)
-        return result<ObjectHandle>::err(std::move(ctx.error()));
-    static_assert(std::is_base_of_v<CoComponent, C>,
-                  "CoInstallComponent: C must derive from CoComponent");
-    static_assert(!std::is_default_constructible_v<C>,
-                  "CoInstallComponent: C constructor must accept only ConstructKey");
-    static_assert(!std::is_destructible_v<C>,
-                  "CoInstallComponent: C destructor must be protected or private");
-    static_assert(!std::is_pointer_v<typename C::Options>, "raw pointers are not construction options");
-    return bbt_co_await _InstallComponentImpl(
-        typeid(C), std::move(name), placement,
-        [&options](detail::ConstructKey k) {
-            return result<CoComponent*>::ok(detail::Registry::NewManaged<C>(k, std::move(options)));
-        },
-        [](CoComponent* p) { detail::Registry::DeleteManaged<C>(
-                                 static_cast<C*>(p)); });
-}
-
 template <class S>
 bbt_co_async result<ObjectHandle> CoApp::CoInstallService(ServiceOptions options) {
-    return CoInstallService<S>(CoServiceStaticName<S>::Get(), std::move(options));
+    return bbt_co_await CoInstallService<S>(CoServiceStaticName<S>::Get(), std::move(options));
 }
 
 template <class S>
 bbt_co_async result<ObjectHandle> CoApp::CoInstallService(std::string instance_name, ServiceOptions options) {
+    ServiceSpec<S> spec(std::move(instance_name));
+    spec.SetOptions(std::move(options));
+    return bbt_co_await CoInstallService(std::move(spec));
+}
+
+template <class S>
+bbt_co_async result<ObjectHandle> CoApp::CoInstallService(ServiceSpec<S> spec) {
     if (auto ctx = _CheckCoContext(); !ctx)
         return result<ObjectHandle>::err(std::move(ctx.error()));
-    const auto registered = _FindRegisteredType(typeid(S));
-    if (registered)
-        return bbt_co_await _InstallServiceImpl(*registered, std::move(instance_name), std::move(options));
-    auto type = _MakeType<S, CoServiceBase>(CoServiceStaticName<S>::Get(), ServiceTypeSpec{});
-    if (!type)
-        return result<ObjectHandle>::err(std::move(type.error()));
-    return bbt_co_await _InstallServiceImpl(type.value(), std::move(instance_name), std::move(options));
+    if (spec._Consumed()) {
+        return result<ObjectHandle>::err(MakeError(
+            ErrorCode::InvalidArgument, "CoInstallService: ServiceSpec already consumed"));
+    }
+    return bbt_co_await _InstallServicePlan(spec._TakePlan());
 }
 
 template <class C>
-result<ObjectHandle> CoApp::FindComponent(
-    std::string_view name, const ComponentOptions& placement) const {
+result<ObjectHandle> CoApp::FindServiceComponent(
+    const ObjectHandle& service, std::string_view role) const {
     static_assert(std::is_base_of_v<CoComponent, C>,
-                  "FindComponent: C must derive from CoComponent");
-    return _FindComponentImpl(&typeid(C), name, placement);
+                  "FindServiceComponent: C must derive from CoComponent");
+    return _FindServiceComponentImpl(service, &typeid(C), role);
 }
 
 template <class C>
-result<std::shared_ptr<C>> CoApp::GetComponent(
-    std::string_view name, const ComponentOptions& placement) const {
+result<std::shared_ptr<C>> CoApp::GetServiceComponent(
+    const ObjectHandle& service, std::string_view role) const {
     static_assert(std::is_base_of_v<CoComponent, C>,
-                  "GetComponent: C must derive from CoComponent");
-    auto r = _GetComponentByNameImpl(typeid(C), name, placement);
-    if (!r)
-        return result<std::shared_ptr<C>>::err(std::move(r.error()));
-    return result<std::shared_ptr<C>>::ok(std::static_pointer_cast<C>(std::move(r.value())));
-}
-
-template <class C>
-result<std::shared_ptr<C>> CoApp::GetComponent(const ObjectHandle& handle) const {
-    static_assert(std::is_base_of_v<CoComponent, C>,
-                  "GetComponent: C must derive from CoComponent");
-    auto r = _GetComponentByHandleImpl(typeid(C), handle);
+                  "GetServiceComponent: C must derive from CoComponent");
+    auto r = _GetServiceComponentImpl(service, typeid(C), role);
     if (!r)
         return result<std::shared_ptr<C>>::err(std::move(r.error()));
     return result<std::shared_ptr<C>>::ok(std::static_pointer_cast<C>(std::move(r.value())));

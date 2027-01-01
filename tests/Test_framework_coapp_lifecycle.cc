@@ -730,33 +730,26 @@ CO_TEST_CASE(install_registers_and_rejects_duplicate) {
     auto host = std::make_shared<StubNetHost>();
     auto app = MakeApp(AppOpts(), host);
 
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<ResSvc>(ConcurrentOpts()));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<KeyedSvc>(ActorOpts()));
-
-    /**
-     * 三个同类型不同名组件（资源对应物）；显式绑定逐个建立。
+    /*
+     * 三个同类型不同名私有组件随 ResSvc 一起装配。
      */
     auto res = std::make_shared<ResShared>(7);
     auto primary = std::make_shared<ResShared>(11);
     auto replica = std::make_shared<ResShared>(22);
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<DummyComponent>(
-        "res-default", DummyComponent::Options{res}));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<DummyComponent>(
-        "primary", DummyComponent::Options{primary}));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<DummyComponent>(
-        "replica", DummyComponent::Options{replica}));
+    fw::ServiceSpec<ResSvc> res_spec;
+    res_spec.SetOptions(ConcurrentOpts())
+        .AddComponent<DummyComponent>("res-default", DummyComponent::Options{res})
+        .AddComponent<DummyComponent>("primary", DummyComponent::Options{primary})
+        .AddComponent<DummyComponent>("replica", DummyComponent::Options{replica});
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService(std::move(res_spec)));
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService<KeyedSvc>(ActorOpts()));
 
     auto svc_handle = app->FindService("res");
-    auto h_default = app->FindComponent<DummyComponent>("res-default");
-    auto h_primary = app->FindComponent<DummyComponent>("primary");
-    auto h_replica = app->FindComponent<DummyComponent>("replica");
-    BOOST_REQUIRE(svc_handle && h_default && h_primary && h_replica);
-    auto bound = app->CoBindRole(svc_handle.value(), "res-default", h_default.value());
-    BOOST_REQUIRE(bound);
-    bound = app->CoBindRole(svc_handle.value(), "primary", h_primary.value());
-    BOOST_REQUIRE(bound);
-    bound = app->CoBindRole(svc_handle.value(), "replica", h_replica.value());
-    BOOST_REQUIRE(bound);
+    BOOST_REQUIRE(svc_handle);
+    auto h_default = app->FindServiceComponent<DummyComponent>(svc_handle.value(), "res-default");
+    auto h_primary = app->FindServiceComponent<DummyComponent>(svc_handle.value(), "primary");
+    auto h_replica = app->FindServiceComponent<DummyComponent>(svc_handle.value(), "replica");
+    BOOST_REQUIRE(h_default && h_primary && h_replica);
 
     /**
      * 同名重复注册被明确拒绝（EchoSvc 与 EchoDupSvc 的 kServiceName 同为

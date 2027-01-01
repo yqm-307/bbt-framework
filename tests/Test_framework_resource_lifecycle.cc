@@ -345,6 +345,7 @@ bool RunInManagedCoroutine(F&& fn,
      */
     if (!g_scheduler->IsInitialized()) {
         g_bbt_coroutine_config->m_cfg_static_thread_num = 3;
+        g_bbt_coroutine_config->m_cfg_stack_size = 256 * 1024;
         g_scheduler->Start();
     }
     struct Slot {
@@ -413,19 +414,6 @@ CO_TEST_CASE(factory_resources_start_and_close_in_order) {
                                     !host->Saw("net.close"));
     };
 
-    /**
-     * 资源（组件）先安装，服务在安装选项中声明式绑定，验证双服务共享同名实例与不同名隔离。
-     */
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<StubResource>("cache",
-        StubResource::Options{cache_s}));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<StubResource>("session",
-        StubResource::Options{session_s}));
-    /**
-     * 预创建资源与工厂共存（旧 plain 预创建共享资源：非可关闭形态）。
-     */
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<PlainResource>("plain",
-        PlainResource::Options{42}));
-
     CacheSvc::s_cache_addr.store(0, std::memory_order_release);
     CacheSvc::s_session_addr.store(0, std::memory_order_release);
     CacheSvc::s_plain_addr.store(0, std::memory_order_release);
@@ -433,18 +421,22 @@ CO_TEST_CASE(factory_resources_start_and_close_in_order) {
     CacheSvc::s_missing_not_found.store(false, std::memory_order_release);
     SecondSvc::s_cache_addr.store(0, std::memory_order_release);
 
-    auto cache_svc = bbt_co_await app->CoInstallService<CacheSvc>(ServiceOpts());
+    /*
+     * 每个 Service 持有自己的私有组件实例，不再跨 Service 共享运行期实例。
+     */
+    fw::ServiceSpec<CacheSvc> cache_spec;
+    cache_spec.SetOptions(ServiceOpts())
+        .AddComponent<StubResource>("cache", StubResource::Options{cache_s})
+        .AddComponent<StubResource>("session", StubResource::Options{session_s})
+        .AddComponent<PlainResource>("plain", PlainResource::Options{42});
+    auto cache_svc = bbt_co_await app->CoInstallService(std::move(cache_spec));
     BOOST_REQUIRE(cache_svc);
-    auto cache_h = app->FindComponent<StubResource>("cache");
-    auto session_h = app->FindComponent<StubResource>("session");
-    auto plain_h_bind = app->FindComponent<PlainResource>("plain");
-    BOOST_REQUIRE(cache_h && session_h && plain_h_bind);
-    BOOST_REQUIRE(app->CoBindRole(cache_svc.value(), "cache", cache_h.value()));
-    BOOST_REQUIRE(app->CoBindRole(cache_svc.value(), "session", session_h.value()));
-    BOOST_REQUIRE(app->CoBindRole(cache_svc.value(), "plain", plain_h_bind.value()));
-    auto second_svc = bbt_co_await app->CoInstallService<SecondSvc>(ServiceOpts());
+    auto second_s = std::make_shared<ResourceShared>();
+    fw::ServiceSpec<SecondSvc> second_spec;
+    second_spec.SetOptions(ServiceOpts())
+        .AddComponent<StubResource>("cache", StubResource::Options{second_s});
+    auto second_svc = bbt_co_await app->CoInstallService(std::move(second_spec));
     BOOST_REQUIRE(second_svc);
-    BOOST_REQUIRE(app->CoBindRole(second_svc.value(), "cache", cache_h.value()));
 
     auto started = bbt_co_await app->CoStart();
     BOOST_REQUIRE(started);
@@ -457,27 +449,32 @@ CO_TEST_CASE(factory_resources_start_and_close_in_order) {
     BOOST_TEST(cache_s->created_after_scheduler.load());
     BOOST_TEST(session_s->create_calls.load() == 1);
     BOOST_TEST(session_s->start_calls.load() == 1);
+    BOOST_TEST(second_s->create_calls.load() == 1);
+    BOOST_TEST(second_s->start_calls.load() == 1);
 
     /**
-     * 两个服务绑定同名资源得到同一托管实例；不同名隔离。
+     * 两个服务同名角色各自独立实例；不同名隔离。
      */
     {
-        auto cache1 = app->GetComponent<StubResource>("cache");
-        auto sess1 = app->GetComponent<StubResource>("session");
-        BOOST_REQUIRE(cache1 && sess1);
+        auto cache1 = app->GetServiceComponent<StubResource>(cache_svc.value(), "cache");
+        auto sess1 = app->GetServiceComponent<StubResource>(cache_svc.value(), "session");
+        auto cache2 = app->GetServiceComponent<StubResource>(second_svc.value(), "cache");
+        BOOST_REQUIRE(cache1 && sess1 && cache2);
         BOOST_CHECK(cache1.value().get() != sess1.value().get());
-        BOOST_CHECK(CacheSvc::s_cache_addr.load(std::memory_order_acquire) == SecondSvc::s_cache_addr.load(std::memory_order_acquire));
+        BOOST_CHECK(cache1.value().get() != cache2.value().get());
+        BOOST_CHECK(CacheSvc::s_cache_addr.load(std::memory_order_acquire) != SecondSvc::s_cache_addr.load(std::memory_order_acquire));
         BOOST_CHECK(CacheSvc::s_cache_addr.load(std::memory_order_acquire) == reinterpret_cast<std::uintptr_t>(cache1.value().get()));
+        BOOST_CHECK(SecondSvc::s_cache_addr.load(std::memory_order_acquire) == reinterpret_cast<std::uintptr_t>(cache2.value().get()));
         BOOST_CHECK(CacheSvc::s_session_addr.load(std::memory_order_acquire) == reinterpret_cast<std::uintptr_t>(sess1.value().get()));
         BOOST_CHECK(CacheSvc::s_cache_addr.load(std::memory_order_acquire) != CacheSvc::s_session_addr.load(std::memory_order_acquire));
         BOOST_CHECK(CacheSvc::s_plain_addr.load(std::memory_order_acquire) != 0);
         BOOST_TEST(CacheSvc::s_plain_value.load(std::memory_order_acquire) == 42);
         BOOST_CHECK(CacheSvc::s_missing_not_found.load(std::memory_order_acquire));
 
-        auto missing = app->GetComponent<StubResource>("missing");
+        auto missing = app->GetServiceComponent<StubResource>(cache_svc.value(), "missing");
         BOOST_CHECK(!missing && missing.error().code == ErrorCode::NotFound);
 
-        auto plain_h = app->GetComponent<PlainResource>("plain");
+        auto plain_h = app->GetServiceComponent<PlainResource>(cache_svc.value(), "plain");
         BOOST_REQUIRE(plain_h);
         BOOST_TEST(plain_h.value()->Value() == 42);
     }
@@ -521,37 +518,23 @@ CO_TEST_CASE(factory_create_failure_rolls_back) {
      * 下一次 Create 失败
      */
     fail_s->fail_create.store(true);
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<StubResource>("ok-res",
-        StubResource::Options{ok_s}));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<StubResource>("fail-res",
-        StubResource::Options{fail_s}));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<CacheSvc>(ServiceOpts()));
+    fw::ServiceSpec<CacheSvc> spec;
+    spec.SetOptions(ServiceOpts())
+        .AddComponent<StubResource>("ok-res", StubResource::Options{ok_s})
+        .AddComponent<StubResource>("fail-res", StubResource::Options{fail_s});
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService(std::move(spec)));
 
     auto started = bbt_co_await app->CoStart();
     BOOST_CHECK(!started);
     BOOST_CHECK(started.error().code == ErrorCode::Unavailable);
-    /**
-     * 冻结契约：首个 hook 失败原错误透出、失败对象记 Failed，App 仍置
-     * Running（部分启动诚实反映）；已启动对象保留，不虚报事务回滚。
-     */
     BOOST_CHECK(app->State() == fw::AppState::Running);
-    /**
-     * 已启动资源保留（不被本次失败收口）；失败对象 owner 保留（Failed，
-     * 仍可 Find/卸载）。创建失败的资源未进入 Start 相位。
-     */
-    if (ok_s->create_calls.load() > 0) {
-        BOOST_TEST(ok_s->close_calls.load() == 0);
-        BOOST_TEST(!ok_s->closed.load());
+    if (ok_s->create_calls.load() > 0 && fail_s->create_calls.load() > 0) {
+        BOOST_TEST(ok_s->close_calls.load() == 1);
+        BOOST_TEST(ok_s->closed.load());
     }
     if (fail_s->create_calls.load() > 0) {
-        /**
-         * Create 失败：Start 相位未执行。
-         */
         BOOST_TEST(fail_s->start_calls.load() == 0);
     }
-    /**
-     * 未启动任何网络组件；服务未进入 Running。
-     */
     CheckNetworkNeverStarted(*host);
     auto svc_h = app->FindService("cache-svc");
     BOOST_REQUIRE(svc_h);
@@ -559,10 +542,6 @@ CO_TEST_CASE(factory_create_failure_rolls_back) {
     BOOST_REQUIRE(info);
     BOOST_CHECK(info.value().state == fw::ObjectState::Installed);
     BOOST_TEST(!app->LifecycleFailures().empty());
-    /**
-     * 已启动资源不留活跃状态的收尾由显式 CoStop 完成：OnStop 同步 Close
-     * 到 closed 终态。
-     */
     BOOST_REQUIRE(bbt_co_await app->CoStop());
     BOOST_CHECK(app->State() == fw::AppState::Stopped);
     if (ok_s->create_calls.load() > 0) {
@@ -581,28 +560,22 @@ CO_TEST_CASE(factory_start_failure_rolls_back) {
 
     auto fail_s = std::make_shared<ResourceShared>();
     fail_s->fail_start.store(true);
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<StubResource>("bad",
-        StubResource::Options{fail_s}));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<CacheSvc>(ServiceOpts()));
+    fw::ServiceSpec<CacheSvc> spec;
+    spec.SetOptions(ServiceOpts())
+        .AddComponent<StubResource>("bad", StubResource::Options{fail_s});
+    auto svc_h = bbt_co_await app->CoInstallService(std::move(spec));
+    BOOST_REQUIRE(svc_h);
 
     auto started = bbt_co_await app->CoStart();
     BOOST_CHECK(!started);
     BOOST_CHECK(started.error().code == ErrorCode::Unavailable);
-    /**
-     * 冻结契约：首个 hook 失败原错误透出、失败对象记 Failed，App 仍置
-     * Running（部分启动诚实反映）；已启动对象保留，不回退。
-     */
     BOOST_CHECK(app->State() == fw::AppState::Running);
-    /**
-     * 失败对象保留 owner（Failed，仍可 Find/卸载）。「半装配资源不留
-     * 活跃状态」由显式卸载收口完成：OnStop 同步 Close 到 closed 终态。
-     */
-    auto bad_h = app->FindComponent<StubResource>("bad");
+    auto bad_h = app->FindServiceComponent<StubResource>(svc_h.value(), "bad");
     BOOST_REQUIRE(bad_h);
     auto bad_info = bad_h.value().Info();
     BOOST_REQUIRE(bad_info);
     BOOST_CHECK(bad_info.value().state == fw::ObjectState::Failed);
-    BOOST_REQUIRE(bbt_co_await app->CoUninstall(bad_h.value()));
+    BOOST_REQUIRE(bbt_co_await app->CoUninstall(svc_h.value()));
     BOOST_TEST(fail_s->close_calls.load() >= 1);
     BOOST_TEST(fail_s->closed.load());
     CheckNetworkNeverStarted(*host);
@@ -619,25 +592,25 @@ CO_TEST_CASE(resource_registration_validation) {
     auto app = MakeApp(AppOpts(), host);
     auto s = std::make_shared<ResourceShared>();
 
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<StubResource>("a",
-        StubResource::Options{s}));
-    /**
-     * 同名重复登记失败。
-     */
-    auto dup = bbt_co_await app->CoInstallComponent<StubResource>("a",
-                                                                  StubResource::Options{s});
+    fw::ServiceSpec<CacheSvc> dup_spec;
+    dup_spec.SetOptions(ServiceOpts())
+        .AddComponent<StubResource>("a", StubResource::Options{s})
+        .AddComponent<StubResource>("a", StubResource::Options{s});
+    auto dup = bbt_co_await app->CoInstallService(std::move(dup_spec));
     BOOST_REQUIRE(!dup);
     BOOST_CHECK(dup.error().code == ErrorCode::InvalidArgument);
 
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<CacheSvc>(ServiceOpts()));
+    fw::ServiceSpec<CacheSvc> ok_spec;
+    ok_spec.SetOptions(ServiceOpts())
+        .AddComponent<StubResource>("a", StubResource::Options{s});
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService(std::move(ok_spec)));
     BOOST_REQUIRE(bbt_co_await app->CoStart());
     BOOST_CHECK(app->State() == fw::AppState::Running);
     BOOST_REQUIRE(bbt_co_await app->CoStop());
-    /**
-     * App 已 Stopped：登记返回 Closed。
-     */
-    auto late = bbt_co_await app->CoInstallComponent<StubResource>("late",
-                                                                   StubResource::Options{s});
+    fw::ServiceSpec<CacheSvc> late_spec("late-svc");
+    late_spec.SetOptions(ServiceOpts())
+        .AddComponent<StubResource>("late", StubResource::Options{s});
+    auto late = bbt_co_await app->CoInstallService(std::move(late_spec));
     BOOST_REQUIRE(!late);
     BOOST_CHECK(late.error().code == ErrorCode::Closed);
 }
@@ -658,9 +631,10 @@ CO_TEST_CASE(resource_close_after_handler_drain) {
     s->on_close = [host, &drained]() {
         drained.store(host->Saw("net.wait_handlers") && !host->Saw("net.close"));
     };
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<StubResource>("r",
-        StubResource::Options{s}));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<CacheSvc>(ServiceOpts()));
+    fw::ServiceSpec<CacheSvc> r_spec;
+    r_spec.SetOptions(ServiceOpts())
+        .AddComponent<StubResource>("r", StubResource::Options{s});
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService(std::move(r_spec)));
 
     BOOST_REQUIRE(bbt_co_await app->CoStart());
     std::thread req([&app] { app->RequestShutdown(); });
@@ -686,9 +660,10 @@ CO_TEST_CASE(resource_close_synchronous_and_idempotent) {
     auto app = MakeApp(AppOpts(), host);
 
     auto s = std::make_shared<ResourceShared>();
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<StubResource>("r",
-        StubResource::Options{s}));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<CacheSvc>(ServiceOpts()));
+    fw::ServiceSpec<CacheSvc> r_spec;
+    r_spec.SetOptions(ServiceOpts())
+        .AddComponent<StubResource>("r", StubResource::Options{s});
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService(std::move(r_spec)));
 
     BOOST_REQUIRE(bbt_co_await app->CoStart());
     std::thread req([&app] { app->RequestShutdown(); });
@@ -738,30 +713,17 @@ CO_TEST_CASE(factory_throw_rolls_back_via_exception_boundary) {
     auto app = MakeApp(AppOpts(), host);
 
     auto ok_s = std::make_shared<ResourceShared>();
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<StubResource>("ok",
-        StubResource::Options{ok_s}));
-    /**
-     * 抛异常的工厂：创建时 throw，不返回 err。
-     */
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<ThrowingResource>("bad",
-        ThrowingResource::Options{}));
+    fw::ServiceSpec<CacheSvc> spec;
+    spec.SetOptions(ServiceOpts())
+        .AddComponent<StubResource>("ok", StubResource::Options{ok_s})
+        .AddSupportComponent<ThrowingResource>("bad", ThrowingResource::Options{});
+    BOOST_REQUIRE(bbt_co_await app->CoInstallService(std::move(spec)));
 
     auto started = bbt_co_await app->CoStart();
     BOOST_CHECK(!started);
     BOOST_CHECK(started.error().code == ErrorCode::InternalError);
-    /**
-     * 冻结契约：hook 失败对象记 Failed、App 仍置 Running；已启动资源
-     * 保留（不被本次失败收口）。
-     */
     BOOST_CHECK(app->State() == fw::AppState::Running);
-    if (ok_s->create_calls.load() > 0) {
-        BOOST_TEST(ok_s->close_calls.load() == 0);
-        BOOST_TEST(!ok_s->closed.load());
-    }
     CheckNetworkNeverStarted(*host);
-    /**
-     * 失败清单含异常收口记录。
-     */
     const auto failures = app->LifecycleFailures();
     bool saw_threw = false;
     for (const auto& f : failures)
@@ -769,9 +731,6 @@ CO_TEST_CASE(factory_throw_rolls_back_via_exception_boundary) {
             f.message.find("threw") != std::string::npos)
             saw_threw = true;
     BOOST_TEST(saw_threw);
-    /**
-     * 已启动资源最终由显式 CoStop 收口（OnStop 同步 Close 到 closed）。
-     */
     BOOST_REQUIRE(bbt_co_await app->CoStop());
     BOOST_CHECK(app->State() == fw::AppState::Stopped);
     if (ok_s->create_calls.load() > 0) {
@@ -819,25 +778,19 @@ CO_TEST_CASE(resource_start_throw_rolls_back_via_exception_boundary) {
     auto app = MakeApp(AppOpts(), host);
 
     auto s = std::make_shared<ResourceShared>();
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<ThrowingStartResource>(
-        "thrown", ThrowingStartResource::Options{s}));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<CacheSvc>(ServiceOpts()));
+    fw::ServiceSpec<CacheSvc> spec;
+    spec.SetOptions(ServiceOpts())
+        .AddSupportComponent<ThrowingStartResource>("thrown", ThrowingStartResource::Options{s});
+    auto svc_h = bbt_co_await app->CoInstallService(std::move(spec));
+    BOOST_REQUIRE(svc_h);
 
     auto started = bbt_co_await app->CoStart();
     BOOST_CHECK(!started);
     BOOST_CHECK(started.error().code == ErrorCode::InternalError);
-    /**
-     * 冻结契约：hook 失败对象记 Failed、App 仍置 Running；已启动对象
-     * 保留（不回退）。
-     */
     BOOST_CHECK(app->State() == fw::AppState::Running);
-    /**
-     * Start 相位抛异常的对象保留 owner（Failed）；「半装配资源被同步
-     * Close 收束」由显式卸载收口完成（Close 至少一次，closed 终态）。
-     */
-    auto thrown_h = app->FindComponent<ThrowingStartResource>("thrown");
+    auto thrown_h = app->FindServiceComponent<ThrowingStartResource>(svc_h.value(), "thrown");
     BOOST_REQUIRE(thrown_h);
-    BOOST_REQUIRE(bbt_co_await app->CoUninstall(thrown_h.value()));
+    BOOST_REQUIRE(bbt_co_await app->CoUninstall(svc_h.value()));
     BOOST_TEST(s->close_calls.load() >= 1);
     BOOST_TEST(s->closed.load());
     CheckNetworkNeverStarted(*host);

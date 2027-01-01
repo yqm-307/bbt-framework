@@ -178,7 +178,7 @@ void WaitList::NotifyAll(std::unique_lock<std::mutex> lock) {
 
 result<RegistryEntry*> Registry::CreateEntryLocked(
     ObjectKind kind, std::string type_name, std::string name,
-    ComponentScope scope, ObjectId owner_id,
+    ObjectId owner_id,
     const std::type_info& object_type, const std::shared_ptr<void>& object,
     bool cascade_lifecycle, std::shared_ptr<const TypeInfo> type_info) {
     if (CountObjectsLocked() >= m_limits.max_objects)
@@ -191,7 +191,6 @@ result<RegistryEntry*> Registry::CreateEntryLocked(
     e.kind = kind;
     e.type_name = std::move(type_name);
     e.name = std::move(name);
-    e.scope = scope;
     e.owner_id = std::move(owner_id);
     e.state = ObjectState::Created;
     e.object = object;
@@ -247,15 +246,13 @@ const RegistryEntry* Registry::FindEntryByIdLocked(const ObjectId& id) const noe
     return &*it->second;
 }
 
-RegistryEntry* Registry::FindComponentLocked(
-    ComponentScope scope, const ObjectId& owner_id,
+RegistryEntry* Registry::FindServiceComponentLocked(
+    const ObjectId& owner_id,
     const std::type_info& type, std::string_view name) {
     for (auto& e : m_entries) {
         if (e.kind != ObjectKind::Component)
             continue;
-        if (e.scope != scope)
-            continue;
-        if (e.scope != ComponentScope::App && e.owner_id != owner_id)
+        if (e.owner_id != owner_id)
             continue;
         if (*e.object_type != type)
             continue;
@@ -266,20 +263,20 @@ RegistryEntry* Registry::FindComponentLocked(
     return nullptr;
 }
 
-result<RegistryEntry*> Registry::FindUntypedComponentLocked(
-    ComponentScope scope, const ObjectId& owner_id, std::string_view name) {
+result<RegistryEntry*> Registry::FindUntypedServiceComponentLocked(
+    const ObjectId& owner_id, std::string_view name) {
     RegistryEntry* match = nullptr;
     for (auto& e : m_entries) {
-        if (e.kind != ObjectKind::Component || e.scope != scope || e.owner_id != owner_id || e.name != name)
+        if (e.kind != ObjectKind::Component || e.owner_id != owner_id || e.name != name)
             continue;
         if (match)
             return result<RegistryEntry*>::err(MakeError(ErrorCode::InvalidArgument,
-                                                         "FindComponent: ambiguous instance '" + std::string(name) + "' (" + match->type_name + ", " + e.type_name + ")"));
+                                                         "FindServiceComponent: ambiguous instance '" + std::string(name) + "' (" + match->type_name + ", " + e.type_name + ")"));
         match = &e;
     }
     if (!match)
         return result<RegistryEntry*>::err(MakeError(ErrorCode::NotFound,
-                                                     "FindComponent: instance not found: '" + std::string(name) + "'"));
+                                                     "FindServiceComponent: instance not found: '" + std::string(name) + "'"));
     return result<RegistryEntry*>::ok(match);
 }
 
@@ -818,7 +815,7 @@ result<ObjectInfo> Registry::Info(const ObjectHandle& h) const {
         return result<ObjectInfo>::err(MakeError(ErrorCode::InvalidArgument,
                                                  "ObjectHandle: generation stale"));
     return result<ObjectInfo>::ok(ObjectInfo{
-        e->id, e->generation, e->kind, e->type_name, e->name, e->scope,
+        e->id, e->generation, e->kind, e->type_name, e->name,
         e->owner_id, e->state, e->last_error,
         std::chrono::system_clock::now()});
 }
@@ -851,12 +848,9 @@ bool IsSubjectActiveForStop(ObjectState state) noexcept {
 
 std::pair<RegistryEntry*, Binding*> Registry::FindBindingLocked(
     const ObjectId& subject_id, const std::type_info* type,
-    std::string_view slot, const ComponentOptions* placement) {
+    std::string_view slot) {
     for (auto& entry : m_entries) {
         if (entry.kind != ObjectKind::Component || (type && *entry.object_type != *type))
-            continue;
-        if (placement && (entry.scope != placement->Scope() ||
-                          (placement->Owner() && entry.owner_id != placement->Owner()->Id())))
             continue;
         for (auto& binding : entry.bindings) {
             if (binding.subject_id == subject_id && binding.slot == slot)
@@ -1103,16 +1097,18 @@ void Registry::_NoteExecutionSettled(const ObjectId& id, bool stop_completed,
     }
 }
 
-bool Registry::CanDispatch(const ObjectId& id, std::uint64_t epoch) {
+bool Registry::CanDispatch(const ObjectId& id, std::uint64_t epoch, std::uint64_t expected_generation) {
     std::lock_guard lock(m_mtx);
     const auto* e = FindEntryLocked(id);
-    return e && e->dispatch_epoch == epoch && !e->gate_closed && e->state == ObjectState::Running;
+    return e && (expected_generation == 0 || e->generation == expected_generation) &&
+           e->dispatch_epoch == epoch && !e->gate_closed && e->state == ObjectState::Running;
 }
 
-bool Registry::AcquireDispatchLease(const ObjectId& id, std::uint64_t epoch) {
+bool Registry::AcquireDispatchLease(const ObjectId& id, std::uint64_t epoch, std::uint64_t expected_generation) {
     std::lock_guard<std::mutex> lk(m_mtx);
     auto* e = FindEntryLocked(id);
-    if (!e || e->dispatch_epoch != epoch || e->gate_closed || e->state != ObjectState::Running) {
+    if (!e || (expected_generation != 0 && e->generation != expected_generation) ||
+        e->dispatch_epoch != epoch || e->gate_closed || e->state != ObjectState::Running) {
         ++m_cumulative_stats.exec_leases_rejected_total;
         return false;
     }
@@ -1233,10 +1229,11 @@ result<RegistryEntry*> Registry::BeginDestroyLocked(std::string_view id, bool re
     if (e->kind == ObjectKind::Component) {
         if (!retain) {
             if (!e->bindings.empty()) {
-                const auto* owner = (cascade_owner_id && e->scope == ComponentScope::Service && e->owner_id == *cascade_owner_id)
+                const auto* owner = (cascade_owner_id && e->owner_id == *cascade_owner_id)
                                         ? FindEntryLocked(*cascade_owner_id)
                                         : nullptr;
-                const bool owner_ready = owner && owner->stop_hook_done &&
+                const bool owner_ready = owner &&
+                                         (owner->stop_hook_done || owner->state == ObjectState::Created || owner->state == ObjectState::Installing || owner->state == ObjectState::InstallFailed) &&
                                          owner->hooks_in_flight == 0 && owner->managed_tasks_in_flight == 0;
                 const bool all_owned_by_cascade =
                     owner_ready &&
@@ -1308,7 +1305,7 @@ Registry::_CollectRuntimeActivityLocked(const RegistryEntry* only, bool include_
                                                  binding.generation});
             }
         }
-        if (target.kind == ObjectKind::Component && target.scope == ComponentScope::Service && target.cascade_lifecycle) {
+        if (target.kind == ObjectKind::Component && target.cascade_lifecycle) {
             if (const auto* owner = FindEntryLocked(target.owner_id);
                 owner && ((owner->stop_hook_done && !owner->destroy_phase.empty()) ||
                           target.state != ObjectState::Stopped)) {

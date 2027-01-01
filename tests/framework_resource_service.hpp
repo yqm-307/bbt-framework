@@ -12,7 +12,7 @@
  * 不得以「同一 TU 先 include 公共头」替代隔离证据。
  *
  * 业务实现只经 GetComponent<R>(name)（冻结绑定表只读指针）与 RedisNetResource::Client()
- * 取用命名资源（服务经 `CoBindRole` 绑定 "cache"/"docs"，
+ * 取用命名资源（服务在 ServiceSpec 中装配 "cache"/"docs"，
  * 由宿主安装时展开）与 CurrentRequestContext() 读请求上下文；不接触连接/线程/连接池，
  * 也不持有全局测试状态。
  */

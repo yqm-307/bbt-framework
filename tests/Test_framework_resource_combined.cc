@@ -373,14 +373,14 @@ struct CombinedBox {
  * 资源装配（受管协程内调用）：Redis 数值 IP（不解析主机名，含主机名
  * 如实 InvalidArgument）+ Mongo 独占库 bbt_f8_combined 沿用旧口径。
  */
-void RegisterResources(const std::shared_ptr<fw::CoApp>& app) {
+void RegisterResources(fw::ServiceSpec<KvSvc>& spec) {
     const auto [rhost, rport] = SplitAddr(EnvOr("BBT_TEST_REDIS_ADDR"));
     std::error_code addr_ec;
     auto address = inf::net::Address::Ip(rhost, rport, addr_ec);
     BOOST_REQUIRE_MESSAGE(!addr_ec,
                           "BBT_TEST_REDIS_ADDR 需为数值 IPv4/IPv6: " << addr_ec.message());
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<fw::RedisNetResource>(
-        "cache", fw::RedisNetResource::Options{}.SetAddress(address)));
+    spec.AddComponent<fw::RedisNetResource>(
+        "cache", fw::RedisNetResource::Options{}.SetAddress(address));
 
     inf::mongo::MongoClientOptions rcfg;
     rcfg.uri = EnvOr("BBT_TEST_MONGO_URI");
@@ -390,21 +390,21 @@ void RegisterResources(const std::shared_ptr<fw::CoApp>& app) {
     rcfg.connect_timeout = std::chrono::milliseconds{5000};
     rcfg.socket_timeout = std::chrono::milliseconds{5000};
     rcfg.wait_queue_timeout = std::chrono::milliseconds{5000};
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<fw::MongoDbResource>(
+    spec.AddComponent<fw::MongoDbResource>(
         "docs", fw::MongoDbResource::Options{}
                     .SetConfig(rcfg)
                     .SetDatabase("bbt_f8_combined")
-                    .SetCollection("kv")));
+                    .SetCollection("kv"));
 }
 
 /**
  * 通过控制面取得组件强引用（受管协程内调用）。
  */
-void AcquireResources(CombinedBox& box) {
-    auto cr = box.app->GetComponent<fw::RedisNetResource>("cache");
+void AcquireResources(CombinedBox& box, const fw::ObjectHandle& svc_h) {
+    auto cr = box.app->GetServiceComponent<fw::RedisNetResource>(svc_h, "cache");
     BOOST_REQUIRE(cr);
     box.cache = std::move(cr).value();
-    auto dr = box.app->GetComponent<fw::MongoDbResource>("docs");
+    auto dr = box.app->GetServiceComponent<fw::MongoDbResource>(svc_h, "docs");
     BOOST_REQUIRE(dr);
     box.docs = std::move(dr).value();
 }
@@ -420,18 +420,15 @@ CombinedBox StartCombined(std::chrono::milliseconds incoming_timeout,
     BOOST_REQUIRE(RunInManagedCoroutine([&] {
         box.app = fw::MakeCoAppWithHostGateForTest(
             AppOpts(incoming_timeout, shutdown_budget), "combined-server", box.server_engine->Gate());
-        RegisterResources(box.app);
-        auto svc_h = bbt_co_await box.app->CoInstallService<KvSvc>(ConcurrentOpts());
+        fw::ServiceSpec<KvSvc> spec;
+        spec.SetOptions(ConcurrentOpts());
+        RegisterResources(spec);
+        auto svc_h = bbt_co_await box.app->CoInstallService(std::move(spec));
         BOOST_REQUIRE(svc_h);
-        auto cache_h = box.app->FindComponent<fw::RedisNetResource>("cache");
-        auto docs_h = box.app->FindComponent<fw::MongoDbResource>("docs");
-        BOOST_REQUIRE(cache_h && docs_h);
-        BOOST_REQUIRE(box.app->CoBindRole(svc_h.value(), "cache", cache_h.value()));
-        BOOST_REQUIRE(box.app->CoBindRole(svc_h.value(), "docs", docs_h.value()));
         BOOST_REQUIRE(bbt_co_await box.app->CoStart(
             fw::LifecycleOptions{}.SetDeadline(
                 Clock::now() + std::chrono::seconds(30))));
-        AcquireResources(box);
+        AcquireResources(box, svc_h.value());
         /**
          * 显式 Connect（新入口协程上下文契约）：只有 Connected 实例才允许
          * 后续命令面（ready 先于入站接纳）；deadline 有界、无自动重试。
@@ -754,10 +751,8 @@ BOOST_AUTO_TEST_CASE(combined_cache_mongo_business) {
     box.cache.reset();
     box.docs.reset();
     {
-        auto gone = box.app->FindComponent<fw::RedisNetResource>("cache");
+        auto gone = box.app->FindService("kv");
         BOOST_CHECK(!gone);
-        auto gone2 = box.app->FindComponent<fw::MongoDbResource>("docs");
-        BOOST_CHECK(!gone2);
     }
     if (box.client_rt)
         box.client_rt->Close(framework_test::TestCloseReason());

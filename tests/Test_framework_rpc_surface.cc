@@ -445,24 +445,26 @@ CO_TEST_CASE(component_role_publication_and_inflight_dispatch) {
     BOOST_REQUIRE(source);
     auto old_gate = std::make_shared<UserInfoComp::Gate>();
     auto next_gate = std::make_shared<UserInfoComp::Gate>();
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<UserInfoComp>("user.old", UserInfoComp::Options{17, old_gate}));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<UserInfoComp>("user.next", UserInfoComp::Options{29, next_gate}));
-    auto old = app->FindComponent("user.old");
-    auto next = app->FindComponent("user.next");
-    BOOST_REQUIRE(old && next);
+    auto zero_gate = std::make_shared<UserInfoComp::Gate>();
     fw::ServiceTypeSpec spec;
     spec.RequireRole<UserInfoComp>("user_info");
     auto type = app->RegisterServiceType<UserInfoService>("qa.user-info", spec);
     auto declared_type = app->RegisterServiceType<DeclaredUserInfoService>("qa.declared-user-info", spec);
-    BOOST_REQUIRE(type && declared_type);
+    auto comp_type = app->RegisterComponentType<UserInfoComp>("qa.user-info-comp");
+    BOOST_REQUIRE(type && declared_type && comp_type);
     const auto opts = fw::ServiceOptions{}.SetMaxInflight(4);
-    auto target = bbt_co_await app->CoCreateService(type.value(), "user-info", opts);
-    auto zero = bbt_co_await app->CoCreateService(type.value(), "zero", fw::ServiceOptions{}.SetMaxInflight(0));
-    auto declared = bbt_co_await app->CoCreateService(declared_type.value(), "declared-user-info", opts);
+    fw::DynamicServiceSpec target_spec(type.value(), "user-info");
+    target_spec.SetOptions(opts).AddComponent("user_info", comp_type.value(), UserInfoComp::Options{17, old_gate});
+    auto target = bbt_co_await app->CoCreateService(std::move(target_spec));
+    fw::DynamicServiceSpec zero_spec(type.value(), "zero");
+    zero_spec.SetOptions(fw::ServiceOptions{}.SetMaxInflight(0)).AddComponent("user_info", comp_type.value(), UserInfoComp::Options{29, zero_gate});
+    auto zero = bbt_co_await app->CoCreateService(std::move(zero_spec));
+    fw::DynamicServiceSpec declared_spec(declared_type.value(), "declared-user-info");
+    declared_spec.SetOptions(opts).AddComponent("user_info", comp_type.value(), UserInfoComp::Options{29, next_gate});
+    auto declared = bbt_co_await app->CoCreateService(std::move(declared_spec));
     BOOST_REQUIRE(target && zero && declared);
-    BOOST_REQUIRE(app->CoBindRole(target.value(), "user_info", old.value()));
-    BOOST_REQUIRE(app->CoBindRole(declared.value(), "user_info", next.value()));
-    BOOST_REQUIRE(app->CoBindRole(zero.value(), "user_info", next.value()));
+    auto next = app->FindServiceComponent<UserInfoComp>(declared.value(), "user_info");
+    BOOST_REQUIRE(next);
     BOOST_REQUIRE(bbt_co_await app->CoStart());
     BOOST_CHECK(app->BoundEndpoint().empty());
 
@@ -488,8 +490,6 @@ CO_TEST_CASE(component_role_publication_and_inflight_dispatch) {
     };
 
     reject(call("user-info"), Code::NotFound);
-    check_value(call("declared-user-info"), 29);
-    reject(app->CoBindRole(declared.value(), "user_info", old.value()), Code::InvalidArgument);
     check_value(call("declared-user-info"), 29);
     reject(call("user.old"), Code::NotFound);
 
@@ -526,8 +526,8 @@ CO_TEST_CASE(component_role_publication_and_inflight_dispatch) {
     BOOST_REQUIRE(next_gate->entered.load());
     BOOST_CHECK(!held->done.load());
 
-    reject(bbt_co_await app->CoStopObject(next.value()), Code::Overloaded);
-    reject(bbt_co_await app->CoUninstall(next.value()), Code::Overloaded);
+    reject(bbt_co_await app->CoStopObject(next.value()), Code::InvalidArgument);
+    reject(bbt_co_await app->CoUninstall(next.value()), Code::InvalidArgument);
     BOOST_CHECK(!next_gate->destroyed.load());
 
     next_gate->release.store(true);
@@ -550,39 +550,28 @@ CO_TEST_CASE(unregistered_service_rejects_role_type_conflicts) {
     /**
      * 不注册服务类型，静态 RoleMethod 仍校验角色与已绑定组件类型。
      */
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<ConflictingRoleService>(opts));
+    fw::ServiceSpec<ConflictingRoleService> bad_spec;
+    bad_spec.SetOptions(opts).AddComponent<DummyComponent>(role, DummyComponent::Options{});
+    auto bad_install = bbt_co_await app->CoInstallService(std::move(bad_spec));
+    BOOST_REQUIRE(!bad_install);
+    BOOST_CHECK(bad_install.error().code == Code::InvalidArgument);
 
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<UserInfoComp>(
-        "user.a", UserInfoComp::Options{17, std::make_shared<UserInfoComp::Gate>()}));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<DummyComponent>(
-        "dummy.b", DummyComponent::Options{}));
-    const auto service = app->FindService(ConflictingRoleService::kServiceName);
-    const auto a = app->FindComponent("user.a");
-    const auto b = app->FindComponent("dummy.b");
-    BOOST_REQUIRE(service && a && b);
-    const auto bad_bind = app->CoBindRole(service.value(), role, b.value());
-    BOOST_REQUIRE(!bad_bind);
-    BOOST_CHECK(bad_bind.error().code == Code::InvalidArgument);
-    BOOST_REQUIRE(app->CoBindRole(service.value(), role, a.value()));
+    fw::ServiceSpec<ConflictingRoleService> good_spec;
+    good_spec.SetOptions(opts).AddComponent<UserInfoComp>(
+        role, UserInfoComp::Options{17, std::make_shared<UserInfoComp::Gate>()});
+    auto service = bbt_co_await app->CoInstallService(std::move(good_spec));
+    BOOST_REQUIRE(service);
+    auto a = app->FindServiceComponent<UserInfoComp>(service.value(), role);
+    BOOST_REQUIRE(a);
     BOOST_REQUIRE(bbt_co_await app->CoStart());
 
     const auto before = app->InspectObject(service.value().Id());
     BOOST_REQUIRE(before && before.value().bindings.size() == 1);
-    const auto check_preserved = [&] {
-        const auto after = app->InspectObject(service.value().Id());
-        BOOST_REQUIRE(after && after.value().bindings.size() == 1);
-        const auto& binding = after.value().bindings.front();
-        BOOST_CHECK_EQUAL(binding.target_id, a.value().Id());
-        BOOST_CHECK_EQUAL(binding.binding_generation, before.value().bindings.front().binding_generation);
-        const auto published = app->PublishedMethods(service.value());
-        BOOST_REQUIRE(published && published.value().size() == 1);
-        BOOST_CHECK_EQUAL(published.value().front().method_name, method);
-    };
-
-    const auto unbind = app->CoUnbindRole(service.value(), role);
-    BOOST_REQUIRE(!unbind);
-    BOOST_CHECK(unbind.error().code == Code::InvalidArgument);
-    check_preserved();
+    const auto& binding = before.value().bindings.front();
+    BOOST_CHECK_EQUAL(binding.target_id, a.value().Id());
+    const auto published = app->PublishedMethods(service.value());
+    BOOST_REQUIRE(published && published.value().size() == 1);
+    BOOST_CHECK_EQUAL(published.value().front().method_name, method);
 
     std::shared_ptr<void> owner;
     const auto* source = ManagedService<EchoService>(*app, owner);
@@ -848,25 +837,31 @@ CO_TEST_CASE(component_binding_unbound_and_registration) {
     BOOST_CHECK(unbound.error().code == fw::ErrorCode::NotFound);
 
     /**
-     * 旧 add_resource 登记校验的对应物：受管组件同名重复登记 →
-     * InvalidArgument；空名 → InvalidArgument。
+     * ServiceSpec 内同名重复组件 → InvalidArgument；空名 → InvalidArgument。
      */
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<DummyComponent>(
-        "res", DummyComponent::Options{7}));
-    auto duplicate = bbt_co_await app->CoInstallComponent<DummyComponent>(
-        "res", DummyComponent::Options{9});
+    fw::ServiceSpec<EchoService> dup_spec("echo-dup");
+    dup_spec.SetOptions(fw::ServiceOptions{}.SetMaxInflight(8))
+        .AddComponent<DummyComponent>("res", DummyComponent::Options{7})
+        .AddComponent<DummyComponent>("res", DummyComponent::Options{9});
+    auto duplicate = bbt_co_await app->CoInstallService(std::move(dup_spec));
     BOOST_REQUIRE(!duplicate);
     BOOST_CHECK(duplicate.error().code == fw::ErrorCode::InvalidArgument);
-    auto empty_name = bbt_co_await app->CoInstallComponent<DummyComponent>(
-        "", DummyComponent::Options{1});
+    fw::ServiceSpec<EchoService> empty_spec("echo-empty");
+    empty_spec.SetOptions(fw::ServiceOptions{}.SetMaxInflight(8))
+        .AddComponent<DummyComponent>("", DummyComponent::Options{1});
+    auto empty_name = bbt_co_await app->CoInstallService(std::move(empty_spec));
     BOOST_REQUIRE(!empty_name);
     BOOST_CHECK(empty_name.error().code == fw::ErrorCode::InvalidArgument);
 }
 
 CO_TEST_CASE(named_component_registration_and_lookup) {
     auto app = MakeApp();
-    BOOST_REQUIRE(bbt_co_await app->CoInstallService<EchoService>(
-        fw::ServiceOptions{}.SetMaxInflight(8)));
+    fw::ServiceSpec<EchoService> spec;
+    spec.SetOptions(fw::ServiceOptions{}.SetMaxInflight(8))
+        .AddComponent<DummyComponent>("primary", DummyComponent::Options{11})
+        .AddComponent<DummyComponent>("replica", DummyComponent::Options{22});
+    auto svc_h = bbt_co_await app->CoInstallService(std::move(spec));
+    BOOST_REQUIRE(svc_h);
     std::shared_ptr<void> owner;
     auto* svc = ManagedService<EchoService>(*app, owner);
     BOOST_REQUIRE(svc != nullptr);
@@ -875,28 +870,9 @@ CO_TEST_CASE(named_component_registration_and_lookup) {
     BOOST_REQUIRE(!missing);
     BOOST_CHECK(missing.error().code == fw::ErrorCode::NotFound);
 
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<DummyComponent>(
-        "primary", DummyComponent::Options{11}));
-    BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<DummyComponent>(
-        "replica", DummyComponent::Options{22}));
-
-    /**
-     * 同名（类型+名）重复登记失败。
-     */
-    auto duplicate = bbt_co_await app->CoInstallComponent<DummyComponent>(
-        "primary", DummyComponent::Options{33});
-    BOOST_REQUIRE(!duplicate);
-    BOOST_CHECK(duplicate.error().code == fw::ErrorCode::InvalidArgument);
-
-    auto svc_h = app->FindService("echo");
-    auto h1 = app->FindComponent<DummyComponent>("primary");
-    auto h2 = app->FindComponent<DummyComponent>("replica");
-    BOOST_REQUIRE(svc_h && h1 && h2);
-    BOOST_REQUIRE(app->CoBindRole(svc_h.value(), "primary", h1.value()));
-    BOOST_REQUIRE(app->CoBindRole(svc_h.value(), "replica", h2.value()));
     BOOST_REQUIRE(bbt_co_await app->CoStart());
-    auto p1 = app->GetComponent<DummyComponent>("primary");
-    auto p2 = app->GetComponent<DummyComponent>("replica");
+    auto p1 = app->GetServiceComponent<DummyComponent>(svc_h.value(), "primary");
+    auto p2 = app->GetServiceComponent<DummyComponent>(svc_h.value(), "replica");
     BOOST_REQUIRE(p1 && p2);
     BOOST_TEST(p1.value()->Value() == 11);
     BOOST_TEST(p2.value()->Value() == 22);

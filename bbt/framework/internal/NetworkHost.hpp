@@ -18,6 +18,7 @@
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
 #include <bbt/infra/common/NetworkTypes.hpp>
+#include <bbt/infra/http/Server.hpp>
 #include <bbt/infra/rpc/Request.hpp>
 #include <bbt/infra/rpc/Response.hpp>
 
@@ -39,6 +40,7 @@ public:
     using RpcDispatch = std::function<result<bbt::infra::rpc::Response>(
         const bbt::infra::rpc::Request& request, const std::function<void()>& on_dispatched,
         std::uint64_t local_attempt_id)>;
+    using HttpDispatch = bbt::infra::http::ServerHandler;
 
     virtual ~INetworkHost() = default;
 
@@ -65,6 +67,14 @@ public:
         bbt::co::Deadline deadline) = 0;
 
     /**
+     * @brief 等已接纳的 HTTP handler 排空完成；期间保持 RPC 出站 client 可用。
+     */
+    bbt_co_async virtual result<void> WaitHttpHandlersDone(bbt::co::Deadline deadline) {
+        (void)deadline;
+        return result<void>::ok();
+    }
+
+    /**
      * 发布立即关闭请求，不等待在途 handler 排空。
      */
     virtual void Close(bbt::infra::Error reason) noexcept = 0;
@@ -84,6 +94,11 @@ public:
      * 安装入站 RPC 业务入口；仅默认宿主与需要入站测试的桩实现重写。
      */
     virtual void InstallRpcHandler(RpcDispatch handler) { (void)handler; }
+
+    /**
+     * 安装入站 HTTP 业务入口；每次请求经此转发读取最新已发布路由快照。
+     */
+    virtual void InstallHttpHandler(HttpDispatch handler) { (void)handler; }
 
     /**
      * 经宿主唯一会话 owner 发起出站 RPC 调用。

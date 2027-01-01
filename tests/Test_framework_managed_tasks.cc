@@ -165,35 +165,33 @@ bbt_co_async void VerifyPublicStartupTasks(bool fail_first) {
     using Worker = StartupOwner<fw::CoComponent>;
     auto service_trace = std::make_shared<StartupTrace>();
     auto worker_trace = std::make_shared<StartupTrace>();
-    service_trace->fail_first = worker_trace->fail_first = fail_first;
+    service_trace->fail_first = fail_first;
+    worker_trace->fail_first = false;
 
     fw::AppLimits limits;
     limits.max_tasks = 2;
     auto app = fw::CoApp::Create(fw::AppOptions{}.SetAppLimits(limits));
-    REQUIRE_TASK(bbt_co_await app->CoInstallComponent<SharedValue>("old-value", SharedValue::Options{17}));
-    REQUIRE_TASK(bbt_co_await app->CoInstallComponent<SharedValue>("next-value", SharedValue::Options{29}));
-    const auto old = app->FindComponent<SharedValue>("old-value");
-    const auto next = app->FindComponent<SharedValue>("next-value");
-    REQUIRE_TASK(old && next);
     if (fail_first)
         REQUIRE_TASK(bbt_co_await app->CoStart());
 
-    REQUIRE_TASK(bbt_co_await app->CoInstallService<Service>(fw::ServiceOptions{}.SetConfig(Service::Options{service_trace})));
-    REQUIRE_TASK(bbt_co_await app->CoInstallComponent<Worker>("startup-worker", Worker::Options{worker_trace}));
-    const auto service = app->FindService(Service::kServiceName);
-    const auto worker = app->FindComponent<Worker>("startup-worker");
-    REQUIRE_TASK(service && worker);
-    REQUIRE_TASK(app->CoBindRole(worker.value(), "value", old.value()));
+    fw::ServiceSpec<Service> spec;
+    spec.SetOptions(fw::ServiceOptions{}.SetConfig(Service::Options{service_trace}))
+        .AddSupportComponent<SharedValue>("old-value", SharedValue::Options{17})
+        .AddSupportComponent<Worker>("startup-worker", Worker::Options{worker_trace})
+        .BindComponent("startup-worker", "value", "old-value");
+    const auto service = bbt_co_await app->CoInstallService(std::move(spec));
+    REQUIRE_TASK(service);
+    const auto worker = app->FindServiceComponent<Worker>(service.value(), "startup-worker");
+    const auto old = app->FindServiceComponent<SharedValue>(service.value(), "old-value");
+    REQUIRE_TASK(worker && old);
 
     if (fail_first) {
-        for (const auto& object : {service.value(), worker.value()}) {
-            const auto failed = bbt_co_await app->CoStartObject(object);
-            REQUIRE_TASK(!failed && failed.error().code == fw::ErrorCode::InvalidArgument);
-            REQUIRE_TASK(StateOf(object) == fw::ObjectState::Failed);
-            const auto snapshot = app->InspectObject(object.Id());
-            REQUIRE_TASK(snapshot && snapshot.value().active_tasks == 0);
-            REQUIRE_TASK(bbt_co_await app->CoStartObject(object));
-        }
+        const auto failed = bbt_co_await app->CoStartObject(service.value());
+        REQUIRE_TASK(!failed && failed.error().code == fw::ErrorCode::InvalidArgument);
+        REQUIRE_TASK(StateOf(service.value()) == fw::ObjectState::Failed);
+        const auto snapshot = app->InspectObject(service.value().Id());
+        REQUIRE_TASK(snapshot && snapshot.value().active_tasks == 0);
+        REQUIRE_TASK(bbt_co_await app->CoStartObject(service.value()));
     } else {
         REQUIRE_TASK(bbt_co_await app->CoStart());
     }
@@ -203,19 +201,16 @@ bbt_co_async void VerifyPublicStartupTasks(bool fail_first) {
         return service_trace->successful_runs > 0 && worker_trace->first_value != 0;
     }));
     REQUIRE_TASK(worker_trace->first_value == 17);
-    if (!fail_first) {
-        const auto rejected = app->CoBindRole(worker.value(), "value", next.value());
-        REQUIRE_TASK(!rejected && rejected.error().code == fw::ErrorCode::InvalidArgument);
-        REQUIRE_TASK(StateOf(old.value()) == fw::ObjectState::Running);
-    }
     REQUIRE_TASK(bbt_co_await app->CoStop(Deadline(2s)));
-    for (const auto& trace : {service_trace, worker_trace}) {
-        REQUIRE_TASK(trace->attempts == (fail_first ? 2 : 1));
-        REQUIRE_TASK(trace->submissions == trace->attempts);
-        REQUIRE_TASK(trace->successful_runs == 1 && trace->entered_running);
-        REQUIRE_TASK(trace->failed_runs == 0);
-        REQUIRE_TASK(trace->stopped);
-    }
+    REQUIRE_TASK(service_trace->attempts == (fail_first ? 2 : 1));
+    REQUIRE_TASK(service_trace->submissions == service_trace->attempts);
+    REQUIRE_TASK(service_trace->successful_runs == 1 && service_trace->entered_running);
+    REQUIRE_TASK(service_trace->failed_runs == 0);
+    REQUIRE_TASK(service_trace->stopped);
+    REQUIRE_TASK(worker_trace->attempts == (fail_first ? 2 : 1));
+    REQUIRE_TASK(worker_trace->successful_runs >= 1 && worker_trace->entered_running);
+    REQUIRE_TASK(worker_trace->failed_runs == 0);
+    REQUIRE_TASK(worker_trace->stopped);
 }
 
 class RollbackHost final : public framework_test::NetworkHostStub {
@@ -286,14 +281,15 @@ bbt_co_async void VerifyManagedTasks() {
     fw::AppLimits limits;
     limits.max_tasks = 2;
     auto app = fw::CoApp::Create(fw::AppOptions{}.SetAppLimits(limits));
-    REQUIRE_TASK(bbt_co_await app->CoInstallService<LocalService>());
-    REQUIRE_TASK(bbt_co_await app->CoInstallComponent<AutonomousComponent>("worker", AutonomousComponent::Options{}));
-    REQUIRE_TASK(bbt_co_await app->CoInstallComponent<AutonomousComponent>("dependency", AutonomousComponent::Options{}));
-    auto service = app->FindService(LocalService::kServiceName);
-    auto worker = app->FindComponent<AutonomousComponent>("worker");
-    auto dependency = app->FindComponent<AutonomousComponent>("dependency");
-    REQUIRE_TASK(service && worker && dependency);
-    REQUIRE_TASK(app->CoBindRole(worker.value(), "dependency", dependency.value()));
+    fw::ServiceSpec<LocalService> spec;
+    spec.AddSupportComponent<AutonomousComponent>("worker", AutonomousComponent::Options{})
+        .AddSupportComponent<AutonomousComponent>("dependency", AutonomousComponent::Options{})
+        .BindComponent("worker", "dependency", "dependency");
+    auto service = bbt_co_await app->CoInstallService(std::move(spec));
+    REQUIRE_TASK(service);
+    auto worker = app->FindServiceComponent<AutonomousComponent>(service.value(), "worker");
+    auto dependency = app->FindServiceComponent<AutonomousComponent>(service.value(), "dependency");
+    REQUIRE_TASK(worker && dependency);
     REQUIRE_TASK(bbt_co_await app->CoStart());
     REQUIRE_TASK(app->BoundEndpoint().empty());
     auto* local = GetOwner<LocalService>(*app, service.value());
@@ -314,6 +310,12 @@ bbt_co_async void VerifyManagedTasks() {
     auto full = autonomous->SpawnTask("full", rejected);
     REQUIRE_TASK(!full && full.error().code == fw::ErrorCode::Overloaded);
 
+    /* 组件级直调生命周期固定被拒。 */
+    auto comp_stop = bbt_co_await app->CoStopObject(worker.value(), Deadline(50ms));
+    REQUIRE_TASK(!comp_stop && comp_stop.error().code == fw::ErrorCode::InvalidArgument);
+    auto comp_uninst = bbt_co_await app->CoUninstall(dependency.value(), Deadline(50ms));
+    REQUIRE_TASK(!comp_uninst && comp_uninst.error().code == fw::ErrorCode::InvalidArgument);
+
     auto stopping = bbt_co_await app->CoStopObject(service.value(), Deadline(50ms));
     REQUIRE_TASK(!stopping && stopping.error().code == fw::ErrorCode::TimedOut);
     REQUIRE_TASK(StateOf(service.value()) == fw::ObjectState::StopIncomplete);
@@ -322,30 +324,12 @@ bbt_co_async void VerifyManagedTasks() {
     auto closed = local->SpawnTask("closed", rejected);
     REQUIRE_TASK(!closed && closed.error().code == fw::ErrorCode::Closed);
     local_gate->release = true;
-    REQUIRE_TASK(bbt_co_await app->CoStopObject(service.value(), Deadline(2s)));
-    REQUIRE_TASK(local_gate->exited && StateOf(service.value()) == fw::ObjectState::Stopped);
-    REQUIRE_TASK(bbt_co_await app->CoUninstall(service.value(), Deadline(2s)));
-    REQUIRE_TASK(!service.value().IsValid() && *local_destroyed == 1);
-
-    auto accepted = std::make_shared<std::atomic<bool>>(false);
-    REQUIRE_TASK(autonomous->SpawnTask("slot-reused", [accepted](fw::ObjectStopToken token) { *accepted = !token.IsStopRequested(); }));
-    REQUIRE_TASK(bbt_co_await WaitUntil([&] { return accepted->load(); }));
-    auto uninstalling = bbt_co_await app->CoUninstall(worker.value(), Deadline(50ms));
-    REQUIRE_TASK(!uninstalling && uninstalling.error().code == fw::ErrorCode::TimedOut);
-    REQUIRE_TASK(StateOf(worker.value()) == fw::ObjectState::UninstallIncomplete);
-    REQUIRE_TASK(bbt_co_await WaitUntil([&] { return worker_gate->notified.load(); }));
-    REQUIRE_TASK(!worker_gate->exited && *worker_destroyed == 0 && *dep_destroyed == 0);
-    REQUIRE_TASK(StateOf(dependency.value()) == fw::ObjectState::Running);
-    auto busy = bbt_co_await app->CoUninstall(dependency.value(), Deadline(50ms));
-    REQUIRE_TASK(!busy && busy.error().code == fw::ErrorCode::Overloaded);
-    closed = autonomous->SpawnTask("closed", rejected);
-    REQUIRE_TASK(!closed && closed.error().code == fw::ErrorCode::Closed);
     worker_gate->release = true;
-    REQUIRE_TASK(bbt_co_await app->CoUninstall(worker.value(), Deadline(2s)));
-    REQUIRE_TASK(worker_gate->exited && !worker.value().IsValid() && *worker_destroyed == 1 && *dep_destroyed == 0);
+    REQUIRE_TASK(bbt_co_await app->CoStopObject(service.value(), Deadline(2s)));
+    REQUIRE_TASK(local_gate->exited && worker_gate->exited && StateOf(service.value()) == fw::ObjectState::Stopped);
+    REQUIRE_TASK(bbt_co_await app->CoUninstall(service.value(), Deadline(2s)));
+    REQUIRE_TASK(!service.value().IsValid() && *local_destroyed == 1 && *worker_destroyed == 1 && *dep_destroyed == 1);
     REQUIRE_TASK(!*unexpected);
-    REQUIRE_TASK(bbt_co_await app->CoUninstall(dependency.value(), Deadline(2s)));
-    REQUIRE_TASK(*dep_destroyed == 1);
     REQUIRE_TASK(bbt_co_await app->CoStop());
     REQUIRE_TASK(app->State() == fw::AppState::Stopped);
 }

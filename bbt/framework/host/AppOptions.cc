@@ -6,19 +6,32 @@
 
 namespace bbt::framework {
 
-AppOptions& AppOptions::Listen(std::string uri) {
-    m_listen = std::move(uri);
-    m_listen_addr = {};
-    const auto colon = m_listen->rfind(':');
-    if (colon == std::string::npos || colon == 0)
-        return *this;
+namespace {
 
-    const char* first = m_listen->data() + colon + 1;
-    const char* last = m_listen->data() + m_listen->size();
+bbt::infra::ListenAddress ParseListenUri(const std::string& uri) {
+    const auto colon = uri.rfind(':');
+    if (colon == std::string::npos || colon == 0)
+        return {};
+    const char* first = uri.data() + colon + 1;
+    const char* last = uri.data() + uri.size();
     std::uint16_t port = 0;
     const auto parsed = std::from_chars(first, last, port);
     if (parsed.ec == std::errc{} && parsed.ptr == last)
-        m_listen_addr = {m_listen->substr(0, colon), port};
+        return {uri.substr(0, colon), port};
+    return {};
+}
+
+}
+
+AppOptions& AppOptions::Listen(std::string uri) {
+    m_listen = std::move(uri);
+    m_listen_addr = ParseListenUri(*m_listen);
+    return *this;
+}
+
+AppOptions& AppOptions::ListenHttp(std::string uri) {
+    m_listen_http = std::move(uri);
+    m_listen_http_addr = ParseListenUri(*m_listen_http);
     return *this;
 }
 

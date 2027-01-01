@@ -72,7 +72,7 @@ void Journal(const std::string& line) {
 }
 
 /**
- * 关闭序列观测组件（公开 CoInstallComponent 面；examples/two_service 的
+ * 关闭序列观测组件（随 ServiceSpec 装配的私有支撑组件；examples/two_service 的
  * CloseJournal 同款）：OnStop 在 CoStop 收口相位执行，此时网络宿主已
  * StopAccepting 且入站 handler 已排空——journal `event=resource_close` 因此
  * 可断言「handler 排空后同步收口一次」。StopIncomplete 路径下该组件不被
@@ -176,21 +176,6 @@ bbt_co_async int SettleIncompleteStop(const std::shared_ptr<fw::CoApp>& app) {
                      un_svc.error().message.c_str());
         return 4;
     }
-    auto comp_handle = app->FindComponent<CloseJournal>("close-journal");
-    if (!comp_handle) {
-        std::fprintf(stderr, "fixture: FindComponent failed: %s\n",
-                     comp_handle.error().message.c_str());
-        return 4;
-    }
-    auto un_comp = bbt_co_await app->CoUninstall(
-        comp_handle.value(),
-        fw::LifecycleOptions{}.SetDeadline(
-            std::chrono::steady_clock::now() + std::chrono::milliseconds{5000}));
-    if (!un_comp) {
-        std::fprintf(stderr, "fixture: CoUninstall(component) failed: %s\n",
-                     un_comp.error().message.c_str());
-        return 4;
-    }
     return app->PendingCleanup().empty() ? 3 : 4;
 }
 
@@ -263,21 +248,15 @@ int bbtco_main(int argc, char* argv[]) {
         std::fprintf(stderr, "fixture: CoApp::Create failed\n");
         return 4;
     }
-    auto install_svc = bbt_co_await app->CoInstallService<
-        lifecycle::LifecycleGateService>(
-        fw::ServiceOptions{}
-            .SetExecution(fw::ExecutionPolicy::Concurrent)
-            .SetMaxInflight(max_inflight));
+    fw::ServiceSpec<lifecycle::LifecycleGateService> spec;
+    spec.SetOptions(fw::ServiceOptions{}
+                        .SetExecution(fw::ExecutionPolicy::Concurrent)
+                        .SetMaxInflight(max_inflight))
+        .AddSupportComponent<CloseJournal>("close-journal", CloseJournal::Options{});
+    auto install_svc = bbt_co_await app->CoInstallService(std::move(spec));
     if (!install_svc) {
         std::fprintf(stderr, "fixture: CoInstallService failed: %s\n",
                      install_svc.error().message.c_str());
-        return 2;
-    }
-    auto install_comp = bbt_co_await app->CoInstallComponent<CloseJournal>(
-        "close-journal", CloseJournal::Options{});
-    if (!install_comp) {
-        std::fprintf(stderr, "fixture: CoInstallComponent failed: %s\n",
-                     install_comp.error().message.c_str());
         return 2;
     }
     auto started = bbt_co_await app->CoStart(

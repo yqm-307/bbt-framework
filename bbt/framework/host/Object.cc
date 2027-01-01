@@ -25,6 +25,36 @@ result<void> ServiceOptions::Validate() const {
             return result<void>::err(MakeError(ErrorCode::InvalidArgument,
                                                "ServiceOptions: Concurrent must not create serial queues"));
     }
+    if (!m_http_prefix.empty()) {
+        if (m_http_prefix.size() > 8192 || m_http_prefix.front() != '/' || m_http_prefix.back() == '/') {
+            return result<void>::err(MakeError(
+                ErrorCode::InvalidArgument,
+                "ServiceOptions: http prefix must be empty or start with '/' and not end with '/'"));
+        }
+        std::size_t begin = 1;
+        while (begin <= m_http_prefix.size()) {
+            const auto end = m_http_prefix.find('/', begin);
+            const auto part = std::string_view(m_http_prefix).substr(begin, end == std::string::npos ? std::string::npos : end - begin);
+            if (part.empty() || part == "." || part == "..") {
+                return result<void>::err(MakeError(
+                    ErrorCode::InvalidArgument,
+                    "ServiceOptions: http prefix contains invalid path segment"));
+            }
+            for (const unsigned char c : part) {
+                const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                                (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+                                c == '.' || c == '~';
+                if (!ok) {
+                    return result<void>::err(MakeError(
+                        ErrorCode::InvalidArgument,
+                        "ServiceOptions: http prefix contains invalid character"));
+                }
+            }
+            if (end == std::string::npos)
+                break;
+            begin = end + 1;
+        }
+    }
     return result<void>::ok();
 }
 

@@ -19,7 +19,8 @@
  * - 查询失败不刷新新鲜度，也不清空 last-known-good；超过路由表陈旧边界后
  * 由 Resolve 显式失败（RuntimeUnavailable），绝不无限使用陈旧地址；
  * - owner 在退出前关闭并释放协议客户端；watcher 和 owner 各自持有发现状态。
- * CoStop 通过组件 OnStop 等待本轮关闭完成，不关闭借用的网络源。
+ * - 宿主在 CoStart 成功后通过 CoApp::BorrowNetworkSource() 借用出站源并调用 AttachSource；
+ *   退出前显式调用 Close(deadline) 等待 watcher 与 owner 全部收口，不关闭借用的 Engine。
  */
 #pragma once
 
@@ -38,7 +39,6 @@
 #include <bbt/coroutine/syntax/Async.hpp>
 #include <bbt/infra/common/Result.hpp>
 #include <bbt/infra/consul/Client.hpp>
-#include <bbt/framework/Component.hpp>
 
 #include <bbt/framework/DynamicRouteTable.hpp>
 
@@ -64,6 +64,11 @@ public:
 
     ConsulDiscoveryComponent(const ConsulDiscoveryComponent&) = delete;
     ConsulDiscoveryComponent& operator=(const ConsulDiscoveryComponent&) = delete;
+
+    /**
+     * 绑定由 CoApp::BorrowNetworkSource() 借用的已就绪出站源；须在 StartWatching 前调用。
+     */
+    void AttachSource(std::shared_ptr<bbt::infra::net::ISource> source);
 
     /**
      * 在 CoApp::CoStart 成功后拉起 owner 与 watcher，等到每个 watch 的首个
@@ -101,8 +106,6 @@ public:
     std::string LastError() const;
 
 private:
-    friend class ConsulDiscoveryResource;
-
     struct Watch {
         std::string service;
 
@@ -187,25 +190,6 @@ private:
     std::atomic<bool> m_stop{false};
     std::atomic<bool> m_closed{false};
     std::atomic<bool> m_started{false};
-};
-
-/**
- * @brief 把发现状态接入 App 生命周期；共享网络只在 OnStart 借用，拨号留到 CoStart 后。
- */
-class ConsulDiscoveryResource final : public bbt::framework::CoComponent {
-public:
-    using Options = std::shared_ptr<ConsulDiscoveryComponent>;
-
-    ConsulDiscoveryResource(bbt::framework::detail::ConstructKey key, Options discovery);
-
-protected:
-    ~ConsulDiscoveryResource() noexcept override = default;
-    bbt_co_async bbt::framework::result<void> OnStart() override;
-    bbt_co_async bbt::framework::result<void> OnStop(bbt::co::Deadline deadline) override;
-
-private:
-    friend class bbt::framework::detail::Registry;
-    Options m_discovery;
 };
 
 }

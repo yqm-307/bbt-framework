@@ -29,9 +29,10 @@ CASE_TIMEOUT_S = 90
 
 REQUIRED_SHARED_CHECKS = [
     "hot_install_not_started",
-    "catalog_cannot_use_cart_private",
+    "services_own_distinct_price_books",
+    "direct_component_lifecycle_rejected",
     "both_services_running",
-    "running_topology_frozen",
+    "component_instances_isolated",
     "price_reload_observed",
     "stop_cascades_only_to_private",
     "uninstall_releases_private",
@@ -173,8 +174,9 @@ def run_shared_variant(binary, tmpdir, cart_target, expected_seqs, expected_tota
           f"expected={expected_totals} got={totals}")
 
     destroys = [e.get("version") for e in entries if e.get("event") == "component_destroy"]
-    check(set(destroys) == {"1", "2", "3", "4"} and len(destroys) == 4,
-          f"{tag}.all_four_components_destroyed", f"versions={destroys}")
+    expected_versions = {"1", "2", "4"} if cart_target == "cart-private" else {"1", "3", "4"}
+    check(set(destroys) == expected_versions and len(destroys) == 3,
+          f"{tag}.all_three_components_destroyed", f"expected={sorted(expected_versions)} versions={destroys}")
 
     end = [e for e in entries if e.get("event") == "run_end"]
     check(bool(end) and end[-1].get("rc") == "0", f"{tag}.run_end_clean",
@@ -287,8 +289,8 @@ def scenario_nodes(binary, tmpdir):
           "node.distinct_pids", f"pids={pids}")
     check(totals == [2 * p for p in prices], "node.independent_totals",
           f"prices={prices} totals={totals}")
-    check(all(r[1].get("instance_seq") == "1" for r in valid),
-          "node.independent_instance_seq", "each_process_starts_at_1")
+    check(all(r[1].get("instance_seq") == "2" for r in valid),
+          "node.independent_instance_seq", "each_process_isolates_catalog_and_cart")
     return {
         "status": "pass" if len(_FAILURES) == before else "fail",
         "pids": pids,
@@ -321,7 +323,7 @@ def main():
             args.bin, tmpdir, "cart-private", ["2"], ["3000"]
         )
         results["shared_alternate"] = run_shared_variant(
-            args.bin, tmpdir, "warehouse-alternate", ["3"], ["3600"]
+            args.bin, tmpdir, "warehouse-alternate", ["2"], ["3600"]
         )
         scenario_cli_validation(args.bin, tmpdir)
         results["nodes"] = scenario_nodes(args.bin, tmpdir)

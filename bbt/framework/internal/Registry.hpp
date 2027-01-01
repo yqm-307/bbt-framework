@@ -121,9 +121,8 @@ struct RegistryEntry {
     /* 服务或组件的实例名。 */
     std::string name;
     std::string service_address;
-    ComponentScope scope = ComponentScope::App;
 
-    /* Service scope 组件的宿主 id。 */
+    /* Component 所属 Service 的 id。 */
     ObjectId owner_id;
     ObjectState state = ObjectState::Created;
     std::optional<ObjectError> last_error;
@@ -291,7 +290,7 @@ public:
      */
     result<RegistryEntry*> CreateEntryLocked(
         ObjectKind kind, std::string type_name, std::string name,
-        ComponentScope scope, ObjectId owner_id,
+        ObjectId owner_id,
         const std::type_info& object_type, const std::shared_ptr<void>& object,
         bool cascade_lifecycle = false,
         std::shared_ptr<const TypeInfo> type_info = {});
@@ -304,16 +303,14 @@ public:
     const RegistryEntry* FindEntryByIdLocked(const ObjectId& id) const noexcept;
 
     /**
-     * 按 (scope, owner_id, type, name) 查找组件。
+     * 按 (owner_id, type, name) 查找所属 Service 的私有组件。
      */
-    RegistryEntry* FindComponentLocked(ComponentScope scope,
-                                       const ObjectId& owner_id,
-                                       const std::type_info& type,
-                                       std::string_view name);
+    RegistryEntry* FindServiceComponentLocked(const ObjectId& owner_id,
+                                              const std::type_info& type,
+                                              std::string_view name);
     RegistryEntry* FindServiceLocked(std::string_view name);
-    result<RegistryEntry*> FindUntypedComponentLocked(ComponentScope scope,
-                                                      const ObjectId& owner_id,
-                                                      std::string_view name);
+    result<RegistryEntry*> FindUntypedServiceComponentLocked(const ObjectId& owner_id,
+                                                             std::string_view name);
     result<RegistryEntry*> ResolveHandleLocked(const ObjectHandle& handle);
 
     /**
@@ -411,7 +408,7 @@ public:
      */
     std::pair<RegistryEntry*, Binding*> FindBindingLocked(
         const ObjectId& subject_id, const std::type_info* type,
-        std::string_view slot, const ComponentOptions* placement = nullptr);
+        std::string_view slot);
     const DependencySpec* FindDependencyLocked(const RegistryEntry& subject, std::string_view role) const;
     result<void> ValidateActivationLocked(const RegistryEntry& subject);
     bbt_co_domain_only result<void> BindLocked(RegistryEntry& target,
@@ -455,8 +452,8 @@ public:
      * 收口等待（对象销毁路径经「等前序 hook 归零」自动覆盖在途分发）。
      * 条目不存在或 gate 已封（销毁中）→ false，调用方按 Closed 拒绝。
      */
-    bool AcquireDispatchLease(const ObjectId& id, std::uint64_t epoch);
-    bool CanDispatch(const ObjectId& id, std::uint64_t epoch);
+    bool AcquireDispatchLease(const ObjectId& id, std::uint64_t epoch, std::uint64_t expected_generation = 0);
+    bool CanDispatch(const ObjectId& id, std::uint64_t epoch, std::uint64_t expected_generation = 0);
 
     /**
      * 归还成功取得的分发租约，同时释放共用的在途责任。

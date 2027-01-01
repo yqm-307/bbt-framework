@@ -40,15 +40,20 @@ public:
     InfraHttpHost(bbt::infra::NetworkLimits limits, bbt::infra::ListenAddress listen,
                   std::string local_identity, detail::HostGate::OnRunFailure on_failure = {},
                   std::shared_ptr<bbt::infra::net::Engine> engine = {},
-                  std::shared_ptr<detail::HostGate> host_gate = {});
+                  std::shared_ptr<detail::HostGate> host_gate = {},
+                  bbt::infra::ListenAddress listen_http = {},
+                  bool enable_rpc_client = true);
     ~InfraHttpHost() noexcept override;
 
     void InstallRpcHandler(RpcDispatch handler) override;
+    void InstallHttpHandler(HttpDispatch handler) override;
 
     bool has_rpc_client() const;
     bool has_rpc_server() const;
+    bool has_http_server() const;
     bool rpc_server_closed() const;
     bool rpc_owner_released() const;
+    bool http_owner_released() const;
 
     /**
      * 只在协程内经非拥有句柄转发；关闭时 owner 等待已接纳的调用退出。
@@ -64,6 +69,7 @@ public:
     bbt_co_async result<void> Start(bbt::co::Deadline deadline) override;
     void StopAccepting() noexcept override;
     bbt_co_async result<void> WaitHandlersDone(bbt::co::Deadline deadline) override;
+    bbt_co_async result<void> WaitHttpHandlersDone(bbt::co::Deadline deadline) override;
 
     /**
      * 只封口并发布首因，不等待业务完成或回收 Engine。
@@ -124,10 +130,30 @@ private:
         bool rpc_server_sealed{false};
         bool rpc_client_ready{false};
         bool rpc_server_ready{false};
+
+        /* HTTP 入站 owner 同步状态：http::Server 仅驻留 _ServeHttp 局部协程栈。 */
+        HttpDispatch http;
+        bbt::co::sync::CoWaiter http_stop;
+        std::optional<result<void>> http_start;
+        std::optional<result<void>> http_done;
+        std::optional<result<void>> http_drain_result;
+        bbt::co::Deadline http_drain_deadline{bbt::co::Deadline::max()};
+        bool http_owner_pending{false};
+        bool http_stop_accepting_requested{false};
+        bool http_drain_requested{false};
+        bool http_drained{false};
+        bool http_server_ready{false};
+        bool http_server_sealed{false};
     };
     bbt_co_async result<void> _Start(bbt::co::Deadline deadline);
     bbt_co_async result<void> _WaitFor(bbt::co::Deadline deadline, const std::function<bool()>& ready,
                                        const char* timeout_message);
+    static void _SubmitHttpOwner(const std::shared_ptr<HandlerState>& state,
+                                 const std::shared_ptr<bbt::infra::net::TcpServer>& acceptor,
+                                 const bbt::infra::http::ServerOptions& server_options);
+    bbt_co_async static result<void> _ServeHttp(const std::shared_ptr<HandlerState>& state,
+                                                const std::shared_ptr<bbt::infra::net::TcpServer>& acceptor,
+                                                const bbt::infra::http::ServerOptions& server_options);
     static std::shared_ptr<RpcEgressSlot> _CreateRpcEgressSlot();
     static void _CloseRpcEgressSlot(const std::shared_ptr<RpcEgressSlot>& slot);
     static void _SubmitRpcOwner(const std::shared_ptr<HandlerState>& state,
@@ -146,6 +172,8 @@ private:
     bbt_co_async static void _RunRpc(const std::shared_ptr<HandlerState>&, bool submit_failed = false);
     const bbt::infra::NetworkLimits m_limits;
     const bbt::infra::ListenAddress m_listen;
+    const bbt::infra::ListenAddress m_listen_http;
+    const bool m_enable_rpc_client;
     const std::string m_local_identity;
     const std::shared_ptr<HandlerState> m_state;
     const detail::HostGate::OnRunFailure m_on_run_failure;
@@ -157,6 +185,7 @@ private:
     bbt::infra::net::EngineConfig m_config;
     std::optional<bbt::infra::rpc::ClientOptions> m_rpc_client_options;
     std::optional<bbt::infra::rpc::ServerOptions> m_rpc_server_options;
+    std::optional<bbt::infra::http::ServerOptions> m_http_server_options;
     bool m_started{false};
     bool m_bound_ready{false};
     bbt::infra::ListenAddress m_bound{};

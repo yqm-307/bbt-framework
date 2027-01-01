@@ -95,12 +95,45 @@ void AppRuntimeState::Publish(std::shared_ptr<InboundDispatcher> d) {
     dispatcher = std::move(d);
 }
 
+/**
+ * 放弃指向业务对象的全部边：闭包/表项仍自持的副本不受本调用影响。
+ * 先在锁内摘除，锁外析构旧分发与 HTTP 快照。
+ */
 void AppRuntimeState::Release() noexcept {
-    /**
-     * 放弃指向业务对象的全部边：闭包/表项仍自持的副本不受本调用影响。
-     */
+    std::shared_ptr<InboundDispatcher> old_dispatcher;
+    std::shared_ptr<const bbt::infra::http::ServerHandler> old_http;
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        old_dispatcher = std::move(dispatcher);
+        old_http = std::move(http_handler);
+    }
+}
+
+void AppRuntimeState::PublishHttp(std::shared_ptr<const bbt::infra::http::ServerHandler> handler) {
+    std::shared_ptr<const bbt::infra::http::ServerHandler> old_http;
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        old_http = std::exchange(http_handler, std::move(handler));
+    }
+}
+
+std::shared_ptr<const bbt::infra::http::ServerHandler> AppRuntimeState::GetHttpHandler() const {
     std::lock_guard<std::mutex> lock(mtx);
-    dispatcher.reset();
+    return http_handler;
+}
+
+bbt::infra::result<bbt::infra::http::Response> AppRuntimeState::DispatchHttp(
+    bbt::infra::IncomingCallContext context,
+    bbt::infra::http::IncomingRequest request) const {
+    auto handler = GetHttpHandler();
+    if (!handler || !*handler) {
+        bbt::infra::http::Response resp;
+        resp.status_code = 503;
+        resp.headers.emplace_back("Content-Type", "text/plain; charset=utf-8");
+        resp.body = "service unavailable";
+        return bbt::infra::result<bbt::infra::http::Response>::ok(std::move(resp));
+    }
+    return (*handler)(std::move(context), std::move(request));
 }
 
 std::shared_ptr<InboundDispatcher> AppRuntimeState::GetDispatcher() const {

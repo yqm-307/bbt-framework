@@ -18,6 +18,7 @@
 #include <memory>
 #include <string_view>
 
+#include <bbt/infra/http/Server.hpp>
 #include <bbt/infra/rpc/Request.hpp>
 #include <bbt/infra/rpc/Response.hpp>
 
@@ -87,5 +88,10 @@ bbt_co_async result<bbt::infra::rpc::Response> DispatchInboundForTest(
  * 访问真实 Registry，供测试在其锁内断言簿记不变量。
  */
 bbt_co_domain_only std::shared_ptr<detail::Registry> RegistryForTest(const CoApp& app);
+
+/**
+ * 读取当前发布的 HTTP 分发快照，供测试构造旧快照竞争场景。
+ */
+bbt_co_domain_only std::shared_ptr<const bbt::infra::http::ServerHandler> HttpHandlerForTest(const CoApp& app);
 
 }

@@ -47,7 +47,7 @@ protected:
      *
      * 编译期要求 C 已在 Components... 中声明；成功命中路径不加 Registry 全局锁、
      * 不做堆分配（错误路径会构造诊断消息）。返回的非拥有指针在受保护的生命周期
-     * hook、RPC 或受管任务执行期间有效；控制面应使用 CoApp::GetComponent<C>。
+     * hook、RPC 或受管任务执行期间有效；控制面应使用 CoApp::GetServiceComponent<C>。
      *
      * @tparam C 组件类型，必须在 Components... 中声明。
      * @param name 绑定角色名。

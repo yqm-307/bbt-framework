@@ -9,6 +9,7 @@
 #include <bbt/framework/Diagnostics.hpp>
 #include <bbt/framework/Component.hpp>
 #include <bbt/framework/CoService.hpp>
+#include <bbt/framework/ServiceSpec.hpp>
 #include <bbt/framework/CoApp.hpp>
 #include <bbt/framework/ServiceCaller.hpp>
 #include <bbt/framework/HostRuntime.hpp>

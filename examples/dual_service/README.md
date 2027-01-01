@@ -11,10 +11,8 @@ driver ──wire──> svc_b(gateway) ──wire──> svc_a(storage)
                  bbt_co_await call("storage",…)（受管协程内）
 ```
 
-- `svc_a` 托管 `storage` 服务（Concurrent），真实后端经
-  `CoInstallComponent<RedisNetResource>("cache", …)` 与
-  `CoInstallComponent<MongoDbResource>("docs", …)` 装配为 App scope 受管
-  组件，服务经 `CoBindRole(service, role, component)` 绑定，handler
+- `svc_a` 托管 `storage` 服务（Concurrent），真实后端经 `ServiceSpec<StorageSvc>`
+  装配为该服务私有的 `RedisNetResource("cache")` 与 `MongoDbResource("docs")`，handler
   经 `GetComponent<C>(name)` 无锁取得组件指针并调用 `Client()` / `DefaultCollection()`；无 KvStore 替身。
   Redis 侧消费 infra 的 `bbt::infra::redis::CoRedisCli`，经框架 `RedisNetResource`
   接入受管组件生命周期：组件 `OnStart` 通过 `BorrowNetworkSource()` 借用宿主共享网络

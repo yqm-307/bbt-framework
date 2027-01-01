@@ -22,10 +22,12 @@ class ISource;
 namespace bbt::framework {
 
 /**
- * @brief 可由 CoApp 安装、启动和停止的组件。
+ * @brief 可随所属 Service 装配、启动和停止的私有组件。
  *
- * Handle() 不延长组件寿命；组件在被引用期间受逆拓扑停服保护。
- * 通过 CoApp::CoInstallComponent 安装。派生类用 detail::ConstructKey 构造，析构函数不对外开放。
+ * Handle() 不延长组件寿命；组件归属并随所属 Service 逆拓扑启停与卸载，
+ * 不能直接安装到 CoApp，也不能跨 Service 共享运行期实例。
+ * 通过 ServiceSpec<S>::AddComponent / AddSupportComponent 或 DynamicServiceSpec 装配。
+ * 派生类用 detail::ConstructKey 构造，析构函数不对外开放。
  */
 class CoComponent : public ObjectBase {
 public:
@@ -51,8 +53,8 @@ protected:
      * @brief 不获取 Registry 全局锁读取冻结绑定快照中的依赖组件指针。
      *
      * 成功命中路径不获取 Registry 全局锁、不做堆分配；返回的非拥有指针仅在本组件
-     * 处于受保护的生命周期 hook、RPC 或受管任务执行期间有效。控制面应使用
-     * CoApp::GetComponent<C>。
+     * 处于受保护的生命周期 hook、RPC/HTTP 请求或受管任务执行期间有效。控制面应使用
+     * CoApp::GetServiceComponent<C>。
      *
      * @tparam C 依赖组件类型。
      * @param name 绑定角色名。

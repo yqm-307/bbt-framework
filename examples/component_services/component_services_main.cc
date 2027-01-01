@@ -1,5 +1,6 @@
 /**
- * 用相同业务类型装配共享与私有组件。命令行只选择启动前静态绑定目标，不改变服务代码。
+ * 用相同业务类型分别为各服务装配私有组件（Share-Nothing 隔离）。
+ * 命令行选择 cart 服务的初始单价配置，验证服务之间互不共享运行期实例。
  */
 
 #include <algorithm>
@@ -85,10 +86,21 @@ bbt_co_async void RunShared(const std::string& cart_target) {
     auto app = fw::CoApp::Create(fw::AppOptions{});
     const auto prices = RegisterShop(*app);
     Require(bbt_co_await app->CoStart());
-    auto catalog = Require(bbt_co_await app->CoCreateService("shop.catalog", "catalog-east"));
-    auto cart = Require(bbt_co_await app->CoCreateService("shop.cart", "cart-east"));
-    auto shared = Require(bbt_co_await app->CoCreateComponent(prices, "warehouse-primary", shop::PriceBook::Options{1, 1000, 20}));
-    Check(StateOf(shared) == fw::ObjectState::Installed && StateOf(cart) == fw::ObjectState::Installed, "hot_install_not_started");
+
+    const int cart_price = cart_target == "cart-private" ? 1500 : 1800;
+    const int cart_version = cart_target == "cart-private" ? 2 : 3;
+
+    fw::DynamicServiceSpec catalog_spec("shop.catalog", "catalog-east");
+    catalog_spec.AddComponent(std::string(shop::kPricingSlot), prices, shop::PriceBook::Options{1, 1000, 20});
+    auto catalog = Require(bbt_co_await app->CoCreateService(std::move(catalog_spec)));
+    auto catalog_price = Require(app->FindServiceComponent<shop::PriceBook>(catalog, shop::kPricingSlot));
+
+    fw::DynamicServiceSpec cart_spec("shop.cart", "cart-east");
+    cart_spec.AddComponent(std::string(shop::kPricingSlot), prices, shop::PriceBook::Options{cart_version, cart_price});
+    auto cart = Require(bbt_co_await app->CoCreateService(std::move(cart_spec)));
+    auto cart_private = Require(app->FindServiceComponent<shop::PriceBook>(cart, shop::kPricingSlot));
+    Check(StateOf(catalog_price) == fw::ObjectState::Installed && StateOf(cart) == fw::ObjectState::Installed, "hot_install_not_started");
+    Check(catalog_price.Id() != cart_private.Id(), "services_own_distinct_price_books");
 
     struct ObservedState {
         std::mutex mtx;
@@ -112,87 +124,89 @@ bbt_co_async void RunShared(const std::string& cart_target) {
         }
         return false;
     };
-    auto observer = Require(app->CoObserve(app->Handle(), shared,
+    auto observer = Require(app->CoObserve(app->Handle(), catalog_price,
                                            [obs](const fw::ObjectStateEvent& event) {
                                                std::lock_guard lock(obs->mtx);
                                                obs->events.push_back(event);
                                            }));
-    const auto placement = fw::ComponentOptions{}.SetScope(fw::ComponentScope::Service).SetOwner(cart).SetCascadeLifecycle(true);
-    auto cart_private = Require(bbt_co_await app->CoCreateComponent(prices, "cart-private", shop::PriceBook::Options{2, 1500}, placement));
-    auto alternate = Require(bbt_co_await app->CoCreateComponent("shop.price_book", "warehouse-alternate", shop::PriceBook::Options{3, 1800}));
 
-    Require(bbt_co_await app->CoStartObject(shared, Deadline()));
-    Require(bbt_co_await app->CoStartObject(cart_private, Deadline()));
-    Require(bbt_co_await app->CoStartObject(alternate, Deadline()));
+    /* R5：直接启停或卸载组件句柄会被拒绝，必须通过所属服务驱动。 */
+    const auto direct_start = bbt_co_await app->CoStartObject(catalog_price, Deadline());
+    const auto direct_stop = bbt_co_await app->CoStopObject(cart_private, Deadline());
+    Check(!direct_start && direct_start.error().code == fw::ErrorCode::InvalidArgument &&
+              !direct_stop && direct_stop.error().code == fw::ErrorCode::InvalidArgument,
+          "direct_component_lifecycle_rejected");
 
-    const auto forbidden = app->CoBindRole(catalog, shop::kPricingSlot, cart_private);
-    Check(!forbidden, "catalog_cannot_use_cart_private");
-
-    const auto target = Require(app->FindComponent(cart_target, cart_target == "cart-private" ? placement : fw::ComponentOptions{}));
-    Require(app->CoBindRole(catalog, shop::kPricingSlot, shared));
-    Require(app->CoBindRole(cart, shop::kPricingSlot, target));
     Require(bbt_co_await app->CoStartObject(catalog, Deadline()));
     Require(bbt_co_await app->CoStartObject(cart, Deadline()));
     Check(StateOf(cart) == fw::ObjectState::Running && StateOf(catalog) == fw::ObjectState::Running, "both_services_running");
 
-    const auto late_bind = app->CoBindRole(cart, shop::kPricingSlot, alternate);
-    const auto late_unbind = app->CoUnbindRole(cart, shop::kPricingSlot);
-    const auto busy_stop = bbt_co_await app->CoStopObject(shared, Deadline());
-    Check(!late_bind && late_bind.error().code == fw::ErrorCode::InvalidArgument &&
-              !late_unbind && late_unbind.error().code == fw::ErrorCode::InvalidArgument &&
-              !busy_stop && busy_stop.error().code == fw::ErrorCode::Overloaded,
-          "running_topology_frozen");
+    auto catalog_book = Require(app->GetServiceComponent<shop::PriceBook>(catalog, shop::kPricingSlot));
+    auto cart_book = Require(app->GetServiceComponent<shop::PriceBook>(cart, shop::kPricingSlot));
+    Check(catalog_book.get() != cart_book.get(), "component_instances_isolated");
 
-    auto shared_book = Require(app->GetComponent<shop::PriceBook>(shared));
     fw::ObjectStateEvent running_ev{};
     const bool saw_running = WaitObserved([](const fw::ObjectStateEvent& ev) { return ev.state == fw::ObjectState::Running; }, &running_ev);
     Check(saw_running, "observer_saw_running");
     const auto rev_before = running_ev.revision;
-    const auto bad_reload = bbt_co_await shared_book->CoReload(-1);
+    const auto bad_reload = bbt_co_await catalog_book->CoReload(-1);
     bbtco_sleep(5);
     std::uint64_t rev_after_bad = 0;
     {
         std::lock_guard lock(obs->mtx);
         rev_after_bad = obs->events.back().revision;
     }
-    const bool bad_ok = !bad_reload && shared_book->UnitPriceCents() == 1000 && rev_after_bad == rev_before;
-    Require(bbt_co_await shared_book->CoReload(1200));
+    const bool bad_ok = !bad_reload && catalog_book->UnitPriceCents() == 1000 && rev_after_bad == rev_before;
+    Require(bbt_co_await catalog_book->CoReload(1200));
     fw::ObjectStateEvent reload_ev{};
     const bool saw_reload = WaitObserved([rev_before](const fw::ObjectStateEvent& ev) {
         return ev.kind == fw::ObjectEventKind::Reloaded && ev.revision > rev_before;
     },
                                          &reload_ev);
-    Check(bad_ok && shared_book->UnitPriceCents() == 1200 && saw_reload &&
+    Check(bad_ok && catalog_book->UnitPriceCents() == 1200 &&
+              cart_book->UnitPriceCents() == cart_price && saw_reload &&
               reload_ev.state == fw::ObjectState::Running,
           "price_reload_observed");
 
+    /**
+     * 停止与卸载 cart 不影响 catalog 与其私有组件。
+     */
     Require(bbt_co_await app->CoStopObject(cart, Deadline()));
-    Check(StateOf(cart_private) == fw::ObjectState::Stopped && StateOf(shared) == fw::ObjectState::Running &&
-              StateOf(alternate) == fw::ObjectState::Running && StateOf(catalog) == fw::ObjectState::Running,
+    Check(StateOf(cart_private) == fw::ObjectState::Stopped &&
+              StateOf(catalog_price) == fw::ObjectState::Running &&
+              StateOf(catalog) == fw::ObjectState::Running,
           "stop_cascades_only_to_private");
     Require(bbt_co_await app->CoUninstall(cart, Deadline()));
     Check(!cart.IsValid() && !cart_private.IsValid(), "uninstall_releases_private");
+    cart_book.reset();
 
-    auto bad = Require(bbt_co_await app->CoCreateComponent(prices, "rejected-price-book", shop::PriceBook::Options{4, 0, 0, true}));
+    /**
+     * 另一服务启动失败时回滚隔离，不影响已运行的 catalog。
+     */
+    fw::DynamicServiceSpec bad_spec("shop.catalog", "catalog-bad");
+    bad_spec.AddComponent(std::string(shop::kPricingSlot), prices, shop::PriceBook::Options{4, 0, 0, true});
+    auto bad = Require(bbt_co_await app->CoCreateService(std::move(bad_spec)));
+    auto bad_price = Require(app->FindServiceComponent<shop::PriceBook>(bad, shop::kPricingSlot));
     const auto started = bbt_co_await app->CoStartObject(bad, Deadline());
     const auto failures = app->LifecycleFailures();
-    Check(!started && StateOf(bad) == fw::ObjectState::Failed && StateOf(catalog) == fw::ObjectState::Running &&
+    Check(!started && StateOf(bad_price) == fw::ObjectState::Failed && StateOf(catalog) == fw::ObjectState::Running &&
               std::any_of(failures.begin(), failures.end(), [&](const fw::LifecycleFailure& failure) {
-                  return failure.object_id == bad.Id() && failure.generation == bad.Generation() && failure.phase == "start";
+                  return failure.object_id == bad_price.Id() && failure.generation == bad_price.Generation() && failure.phase == "start";
               }),
           "start_failure_isolated_and_recorded");
     Require(bbt_co_await app->CoUninstall(bad, Deadline()));
+
     Require(bbt_co_await app->CoStop(Deadline()));
     const bool saw_destroyed = WaitObserved([](const fw::ObjectStateEvent& ev) {
         return ev.state == fw::ObjectState::Destroyed;
     });
     Check(saw_running && saw_destroyed, "observer_saw_running_and_destroyed");
     Require(bbt_co_await observer.CoRevoke(std::chrono::steady_clock::now() + 2s));
-    const auto stopped_reload = bbt_co_await shared_book->CoReload(1500);
+    const auto stopped_reload = bbt_co_await catalog_book->CoReload(1500);
     const bool stopped_reload_rejected = !stopped_reload &&
                                          stopped_reload.error().code == fw::ErrorCode::Closed &&
-                                         shared_book->UnitPriceCents() == 1200;
-    shared_book.reset();
+                                         catalog_book->UnitPriceCents() == 1200;
+    catalog_book.reset();
     Check(stopped_reload_rejected && app->State() == fw::AppState::Stopped &&
               app->PendingCleanup().empty() && shop::PriceBook::s_live == 0,
           "clean_stop");
@@ -201,11 +215,12 @@ bbt_co_async void RunShared(const std::string& cart_target) {
 bbt_co_async void RunNode(int price) {
     auto app = fw::CoApp::Create(fw::AppOptions{});
     const auto prices = RegisterShop(*app);
-    auto book = Require(bbt_co_await app->CoCreateComponent(prices, "warehouse-local", shop::PriceBook::Options{1, price}));
-    auto catalog = Require(bbt_co_await app->CoCreateService("shop.catalog", "catalog-node"));
-    auto cart = Require(bbt_co_await app->CoCreateService("shop.cart", "cart-node"));
-    Require(app->CoBindRole(catalog, shop::kPricingSlot, book));
-    Require(app->CoBindRole(cart, shop::kPricingSlot, book));
+    fw::DynamicServiceSpec catalog_spec("shop.catalog", "catalog-node");
+    catalog_spec.AddComponent(std::string(shop::kPricingSlot), prices, shop::PriceBook::Options{1, price});
+    fw::DynamicServiceSpec cart_spec("shop.cart", "cart-node");
+    cart_spec.AddComponent(std::string(shop::kPricingSlot), prices, shop::PriceBook::Options{2, price});
+    Require(bbt_co_await app->CoCreateService(std::move(catalog_spec)));
+    Require(bbt_co_await app->CoCreateService(std::move(cart_spec)));
     Require(bbt_co_await app->CoStart());
     Require(bbt_co_await app->CoStop(Deadline()));
     Check(app->State() == fw::AppState::Stopped && shop::PriceBook::s_live == 0, "node_clean_stop");

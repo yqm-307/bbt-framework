@@ -30,6 +30,7 @@
 #include <string_view>
 
 #include <bbt/infra/common/NetworkTypes.hpp>
+#include <bbt/infra/http/Server.hpp>
 #include <bbt/infra/rpc/Request.hpp>
 #include <bbt/infra/rpc/Response.hpp>
 
@@ -68,6 +69,7 @@ struct AppRuntimeState : public bbt::co::CoRuntimeOnly {
      */
     mutable std::mutex mtx;
     std::shared_ptr<InboundDispatcher> dispatcher;
+    std::shared_ptr<const bbt::infra::http::ServerHandler> http_handler;
 
     /**
      * 查询与真实出站共用路由门：动态已配置服务不回退静态地址。
@@ -89,6 +91,12 @@ struct AppRuntimeState : public bbt::co::CoRuntimeOnly {
      */
     void Publish(std::shared_ptr<InboundDispatcher> d);
     std::shared_ptr<InboundDispatcher> GetDispatcher() const;
+
+    void PublishHttp(std::shared_ptr<const bbt::infra::http::ServerHandler> handler);
+    std::shared_ptr<const bbt::infra::http::ServerHandler> GetHttpHandler() const;
+    bbt::infra::result<bbt::infra::http::Response> DispatchHttp(
+        bbt::infra::IncomingCallContext context,
+        bbt::infra::http::IncomingRequest request) const;
 
     /**
      * 收束：拒新分发并放弃全部受管对象引用；在途分发靠本地强引用与

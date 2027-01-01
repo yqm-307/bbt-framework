@@ -84,6 +84,7 @@ set(BBT_FRAMEWORK_PUBLIC_HEADERS
     Diagnostics.hpp
     Component.hpp
     CoService.hpp
+    ServiceSpec.hpp
     CoApp.hpp
     ServiceCaller.hpp
     HostRuntime.hpp

@@ -108,6 +108,12 @@ CHECK_REMOVED_MEMBER(fw::InboundDispatcher, LegacyDispatch, T(std::declval<std::
 CHECK_REMOVED_MEMBER(fw::ExecutionPolicy, LegacySerialPolicy, T::REMOVED_NAME(Actor, Serial));
 CHECK_REMOVED_MEMBER(fw::CoApp, LegacyRebindRole, &T::CoRebindRole);
 CHECK_REMOVED_MEMBER(fw::CoApp, LegacyRebindComponent, &T::template CoRebindComponent<fw::CoComponent>);
+CHECK_REMOVED_MEMBER(fw::CoApp, RemovedCoInstallComponent, &T::template CoInstallComponent<fw::CoComponent>);
+CHECK_REMOVED_MEMBER(fw::CoApp, RemovedCoCreateComponent, &T::CoCreateComponent);
+CHECK_REMOVED_MEMBER(fw::CoApp, RemovedCoBindRole, &T::CoBindRole);
+CHECK_REMOVED_MEMBER(fw::CoApp, RemovedCoUnbindRole, &T::CoUnbindRole);
+CHECK_REMOVED_MEMBER(fw::CoApp, RemovedFindComponent, &T::FindComponent);
+CHECK_REMOVED_MEMBER(fw::CoApp, RemovedGetComponentByName, &T::template GetComponent<fw::CoComponent>);
 #undef CHECK_REMOVED_MEMBER
 #undef REMOVED_NAME
 
@@ -226,6 +232,13 @@ constexpr const char* kRemovedHostSymbols[] = {
     "ObjectState::Paused",
     "AppState::Paused",
     "ordered_replayed_total",
+    "CoInstallComponent",
+    "CoCreateComponent",
+    "CoBindRole",
+    "CoUnbindRole",
+    "FindComponent",
+    "ComponentScope",
+    "ComponentOptions",
 };
 
 struct Forbidden {

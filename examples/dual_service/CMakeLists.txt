@@ -1,11 +1,11 @@
 # examples/dual_service — 双服务 / 跨进程示例（真实 Redis+Mongo 后端）。
 #
 # 三个独立进程（统一使用 BBT_FRAMEWORK_MAIN* / BBTCO_MAIN* 标准入口，无自建网络线程）：
-#   svc_a  storage（put/get/del/sleep_ms；经 CoApp::CoInstallComponent 装配真实
+#   svc_a  storage（put/get/del/sleep_ms；经 ServiceSpec 装配私有
 #          RedisNetResource "cache"（经 BorrowNetworkSource 共享宿主网络引擎，
 #          服务 OnStart 显式 Connect，OnStop 只关闭自身客户端）+ MongoDbResource "docs"
-#          （OnStop 接收截止期限并保留超时未收口原实例供续等），服务经
-#          CoBindRole 绑定、handler 经 GetComponent+Client/DefaultCollection 取用）
+#          （OnStop 接收截止期限并保留超时未收口原实例供续等），
+#          handler 经 GetComponent+Client/DefaultCollection 取用）
 #   svc_b  gateway（handler 内 CoServiceBase::call 跨进程到 svc_a；
 #          static_routes 显式白名单唯一出口）
 #   driver 演示客户端（HostHook 在原生主线程运行共享 net::Engine + infra 公开

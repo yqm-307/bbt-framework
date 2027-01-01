@@ -732,13 +732,12 @@ BOOST_AUTO_TEST_CASE(live_redis_resource_lifecycle) {
         /**
          * 数值 IP 不解析主机名。组件启动只装配客户端，等共享网络就绪再显式建连。
          */
-        auto cache_h = bbt_co_await app->CoInstallComponent<fw::RedisNetResource>(
-            "cache", fw::RedisNetResource::Options{}.SetAddress(address));
-        auto svc_h = bbt_co_await app->CoInstallService<RedisSvc>(RedisSvcOpts());
-        BOOST_REQUIRE(cache_h && svc_h);
-        BOOST_REQUIRE(app->CoBindRole(svc_h.value(), "cache", cache_h.value()));
-        BOOST_REQUIRE(bbt_co_await app->CoStart());
-        auto cr = app->GetComponent<fw::RedisNetResource>("cache");
+        fw::ServiceSpec<RedisSvc> spec;
+        spec.SetOptions(RedisSvcOpts())
+            .AddComponent<fw::RedisNetResource>("cache", fw::RedisNetResource::Options{}.SetAddress(address));
+        auto svc_h = bbt_co_await app->CoInstallService(std::move(spec));
+        BOOST_REQUIRE(svc_h);
+        auto cr = app->GetServiceComponent<fw::RedisNetResource>(svc_h.value(), "cache");
         BOOST_REQUIRE(cr);
         cli = std::move(cr).value();
         /**
@@ -845,8 +844,8 @@ BOOST_AUTO_TEST_CASE(live_redis_resource_lifecycle) {
     BOOST_CHECK(!late_cli && late_cli.error().code == fw::ErrorCode::Closed);
     cli.reset();
 
-    /* 组件销毁后 FindComponent 不再查到登记项；Engine 的回收由测试宿主负责。 */
-    auto gone = app->FindComponent<fw::RedisNetResource>("cache");
+    /* 服务销毁后 FindService 不再查到登记项；Engine 的回收由测试宿主负责。 */
+    auto gone = app->FindService("cache");
     BOOST_CHECK(!gone);
 }
 #endif
@@ -912,33 +911,23 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
         rcfg.connect_timeout = std::chrono::milliseconds{5000};
         rcfg.socket_timeout = std::chrono::milliseconds{5000};
         rcfg.wait_queue_timeout = std::chrono::milliseconds{5000};
-        BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<fw::MongoDbResource>(
-            "docs", fw::MongoDbResource::Options{}
-                        .SetConfig(rcfg)
-                        .SetDatabase(db_name)
-                        .SetCollection(coll_name)));
-        auto w0_cfg = rcfg;
-        if (w0_cfg.uri.find('?') == std::string::npos) {
-            if (!w0_cfg.uri.empty() && w0_cfg.uri.back() != '/')
-                w0_cfg.uri.push_back('/');
-            w0_cfg.uri += "?w=0";
-        } else {
-            w0_cfg.uri += "&w=0";
-        }
-        BOOST_REQUIRE(bbt_co_await app->CoInstallComponent<fw::MongoDbResource>(
-            "docs_w0", fw::MongoDbResource::Options{}
-                           .SetConfig(w0_cfg)
-                           .SetDatabase(db_name)
-                           .SetCollection(coll_name)));
-        auto docs_h = app->FindComponent<fw::MongoDbResource>("docs");
-        auto svc_h = bbt_co_await app->CoInstallService<DocSvc>(DocSvcOpts());
-        BOOST_REQUIRE(docs_h && svc_h);
-        BOOST_REQUIRE(app->CoBindRole(svc_h.value(), "docs", docs_h.value()));
+        fw::ServiceSpec<DocSvc> spec;
+        spec.SetOptions(DocSvcOpts())
+            .AddComponent<fw::MongoDbResource>("docs", fw::MongoDbResource::Options{}
+                                                           .SetConfig(rcfg)
+                                                           .SetDatabase(db_name)
+                                                           .SetCollection(coll_name))
+            .AddSupportComponent<fw::MongoDbResource>("docs_w0", fw::MongoDbResource::Options{}
+                                                                   .SetConfig(w0_cfg)
+                                                                   .SetDatabase(db_name)
+                                                                   .SetCollection(coll_name));
+        auto svc_h = bbt_co_await app->CoInstallService(std::move(spec));
+        BOOST_REQUIRE(svc_h);
         BOOST_REQUIRE(bbt_co_await app->CoStart());
-        auto dr = app->GetComponent<fw::MongoDbResource>("docs");
+        auto dr = app->GetServiceComponent<fw::MongoDbResource>(svc_h.value(), "docs");
         BOOST_REQUIRE(dr);
         strong = std::move(dr).value();
-        auto wr = app->GetComponent<fw::MongoDbResource>("docs_w0");
+        auto wr = app->GetServiceComponent<fw::MongoDbResource>(svc_h.value(), "docs_w0");
         BOOST_REQUIRE(wr);
         w0_res = std::move(wr).value();
         BOOST_REQUIRE(static_cast<bool>(strong) && static_cast<bool>(w0_res));
