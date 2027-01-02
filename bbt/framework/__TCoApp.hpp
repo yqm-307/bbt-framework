@@ -143,5 +143,4 @@ result<std::shared_ptr<C>> CoApp::GetServiceComponent(
         return result<std::shared_ptr<C>>::err(std::move(r.error()));
     return result<std::shared_ptr<C>>::ok(std::static_pointer_cast<C>(std::move(r.value())));
 }
-
 }

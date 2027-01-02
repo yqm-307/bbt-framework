@@ -785,5 +785,4 @@ bbt_co_async void ConsulDiscoveryComponent::_SleepWhileActive(
 void ConsulDiscoveryComponent::AttachSource(std::shared_ptr<bbt::infra::net::ISource> source) {
     m_source = std::move(source);
 }
-
 }

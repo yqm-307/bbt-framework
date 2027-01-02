@@ -202,7 +202,6 @@ std::vector<std::size_t> PlanTopoOrder(
         visit(i);
     return order;
 }
-
 }
 
 EntityLifecycleStats GetEntityLifecycleStats(ObjectKind kind) noexcept {

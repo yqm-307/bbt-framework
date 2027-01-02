@@ -927,9 +927,9 @@ BOOST_AUTO_TEST_CASE(live_mongo_resource_lifecycle) {
                                                            .SetDatabase(db_name)
                                                            .SetCollection(coll_name))
             .AddSupportComponent<fw::MongoDbResource>("docs_w0", fw::MongoDbResource::Options{}
-                                                                   .SetConfig(w0_cfg)
-                                                                   .SetDatabase(db_name)
-                                                                   .SetCollection(coll_name));
+                                                                     .SetConfig(w0_cfg)
+                                                                     .SetDatabase(db_name)
+                                                                     .SetCollection(coll_name));
         auto svc_h = bbt_co_await app->CoInstallService(std::move(spec));
         BOOST_REQUIRE(svc_h);
         BOOST_REQUIRE(bbt_co_await app->CoStart());
