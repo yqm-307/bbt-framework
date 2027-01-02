@@ -20,7 +20,8 @@
 
 注册面以 `tests/CMakeLists.txt` 与 `examples/*/CMakeLists.txt` 为准（不在本文复制计数，避免与源码漂移）：
 
-- `smoke` 包含快速单元和集成用例。`framework.core_assembly`、`framework.public_surface_clean` 标为 `smoke;unit`，`framework.inbound_http`、`framework.host_runtime` 标为 `smoke;integration`。
+- `smoke` 包含快速单元和集成用例。`framework.core_assembly`、`framework.public_surface_clean` 标为 `smoke;unit`，`framework.http_ingress`、`framework.inbound_http`、`framework.host_runtime` 标为 `smoke;integration`。
+- `framework.http_ingress` 覆盖单 Engine 原生 HTTP/1.1 入站（HTTP-only、前缀校验与隔离、跨服务路由冲突拒启、Gateway 调用独立 `--backend` RPC 进程及在途关闭排空、单服务热停 vs 整 App 停止、旧快照跨卸载重装竞争、双监听拒绝）与 `CoApp::BorrowNetworkSource()` 状态矩阵。
 - `framework.host_runtime` 用独立子进程执行公开宿主入口，在同一 TCP 会话验证双服务 RPC、单服务停止／卸载，以及热装服务显式激活和局部启动失败后的请求；同时核对退出码与物理回收。父进程分配并持有冲突端口；故障注入仅链接到探测目标，不使用外部服务。
 - `framework.managed_tasks` 为 focused 单元测试：不配置监听、RPC 或观察队列，检查服务和组件的任务额度、异常归属、停止信号和未完成关闭的续等。`examples.component_services` 用同一示例程序与两份装配输入验证不同目标及共享／私有组件寿命。
 - `Test_framework_domain_and_observability` 注册 `framework.domain_*` 与 `framework.observability_*` 聚焦测试。各用例独立启动运行时；域边界、排空和基础观测用一名工作线程，竞争用一名及四名分别运行。不安装监控服务；基础观测在 `BBT_FRAMEWORK_ENABLE_DIAGNOSTICS=OFF` 和 `ON` 两种配置下运行。构建该目标后用 `--profile focused --regex '^framework\.(domain_|observability_)'` 运行。
@@ -32,7 +33,7 @@
   `bbt::infra_mongo` 目标在场时注册；`BBT_REQUIRE_RESOURCE_LIVE_TESTS=ON` 时缺模块即 configure 失败。
   环境缺后端时进程以 77 退出配合 `SKIP_RETURN_CODE` 标 Skipped，不伪装通过。
   **注意**：`Test_framework_resource_live.cc` 与 `Test_framework_resource_combined.cc`
-  已迁移到当前公共 API（受管组件 `CoInstallComponent` + `CoBindRole` +
+  已迁移到当前公共 API（经 `ServiceSpec` 装配服务私有组件 +
   `Client()` / `DefaultCollection()`，`CoStart/CoWaitShutdownRequest/CoStop` 生命周期）；仅构建 live 目标
   不能作为真实后端通过的证据。
 - `examples.ecommerce_cluster` 仅在 `bbt::infra_consul` 存在且 `BBT_CONSUL_BINARY` 指向可执行文件时注册。

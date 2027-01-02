@@ -14,6 +14,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
@@ -21,6 +22,7 @@
 #include <bbt/infra/rpc/Request.hpp>
 #include <bbt/infra/rpc/Response.hpp>
 
+#include <bbt/framework/ProtocolIngress.hpp>
 #include <bbt/framework/Result.hpp>
 
 namespace bbt::infra::net {
@@ -65,6 +67,14 @@ public:
         bbt::co::Deadline deadline) = 0;
 
     /**
+     * @brief 等已接纳的协议扩展入站 handler 排空完成；期间保持 RPC 出站 client 可用。
+     */
+    bbt_co_async virtual result<void> WaitIngressHandlersDone(bbt::co::Deadline deadline) {
+        (void)deadline;
+        return result<void>::ok();
+    }
+
+    /**
      * 发布立即关闭请求，不等待在途 handler 排空。
      */
     virtual void Close(bbt::infra::Error reason) noexcept = 0;
@@ -84,6 +94,19 @@ public:
      * 安装入站 RPC 业务入口；仅默认宿主与需要入站测试的桩实现重写。
      */
     virtual void InstallRpcHandler(RpcDispatch handler) { (void)handler; }
+
+    /**
+     * 注入协议无关入站运行时句柄，供宿主在启动协议扩展时移交。
+     */
+    virtual void SetIngressRuntime(IngressRuntime runtime) { (void)runtime; }
+
+    /**
+     * @brief 仅保留已完成当前 CoApp 绑定校验的入站实例，防止失败回滚误关闭他宿主资源。
+     */
+    virtual void RetainOwnedIngresses(
+        const std::vector<std::shared_ptr<IProtocolIngress>>& owned) {
+        (void)owned;
+    }
 
     /**
      * 经宿主唯一会话 owner 发起出站 RPC 调用。

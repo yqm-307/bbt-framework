@@ -1,3 +1,10 @@
+# 极简 HTTP/1.1 服务端示例（仅在构建 bbt::framework_http 扩展时编译，不注册 ctest）。
+if(TARGET bbt::framework_http)
+    add_executable(http_test http_test.cc)
+    target_link_libraries(http_test PRIVATE bbt::framework_http)
+    target_compile_options(http_test PRIVATE -Wall -Wextra)
+endif()
+
 # 业务切片示例（唯一业务 .proto + C++ server + Python client）。
 # 仅当 bbt::infra_rpc_net 可用时被父级加入（见根 CMakeLists）。
 add_subdirectory(getvalue)

@@ -94,7 +94,8 @@ public:
     struct ServiceDescription : public bbt::co::CoRuntimeOnly {
         ServiceDescription() = default;
         ServiceDescription(ServiceOptions opts, std::shared_ptr<const RpcMethodTable> methods)
-            : options(std::move(opts)), table(std::move(methods)) {}
+            : options(std::move(opts)),
+              table(std::move(methods)) {}
 
         ServiceOptions options;
         std::shared_ptr<const RpcMethodTable> table;

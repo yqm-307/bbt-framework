@@ -647,15 +647,10 @@ bbt_co_async int RunCaller(const std::string& mode, const std::string& port_file
         ReapCallee(callee);
         return 4;
     }
-    auto resource = bbt_co_await app->CoInstallComponent<CloseJournalComponent>(
-        "close-journal", CloseJournalComponent::Options{});
-    if (!resource) {
-        std::fprintf(stderr, "fixture: CoInstallComponent failed: %s\n",
-                     resource.error().message.c_str());
-        ReapCallee(callee);
-        return BindFailure("fixture");
-    }
-    auto install = bbt_co_await app->CoInstallService<PolicyCallerService>(ConcurrentOpts());
+    fw::ServiceSpec<PolicyCallerService> spec;
+    spec.SetOptions(ConcurrentOpts())
+        .AddSupportComponent<CloseJournalComponent>("close-journal", CloseJournalComponent::Options{});
+    auto install = bbt_co_await app->CoInstallService(std::move(spec));
     if (!install) {
         std::fprintf(stderr, "fixture: CoInstallService failed: %s\n",
                      install.error().message.c_str());

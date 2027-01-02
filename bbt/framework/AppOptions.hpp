@@ -17,6 +17,8 @@
 
 namespace bbt::framework {
 
+class IProtocolIngress;
+
 /**
  * @brief 显式配置的静态出站路由（服务名 → "host:port" endpoint）。
  */
@@ -47,6 +49,11 @@ public:
      *        登记为空 host，由 CoStart 报告 InvalidArgument。
      */
     AppOptions& Listen(std::string uri);
+
+    /**
+     * @brief 注册协议入站扩展（如 HTTP 扩展）。
+     */
+    AppOptions& AddIngress(std::shared_ptr<IProtocolIngress> ingress);
 
     /**
      * @brief 设置 App 额度；对象额度包含 App 本身且必须为正。
@@ -114,6 +121,13 @@ public:
     const bbt::infra::ListenAddress& ListenAddr() const noexcept {
         return m_listen_addr;
     }
+
+    /**
+     * @brief 已注册的协议入站扩展列表。
+     */
+    const std::vector<std::shared_ptr<IProtocolIngress>>& Ingresses() const noexcept {
+        return m_ingresses;
+    }
     /**
      * @brief 最大受管对象数。
      */
@@ -178,6 +192,7 @@ public:
 private:
     std::optional<std::string> m_listen;
     bbt::infra::ListenAddress m_listen_addr{};
+    std::vector<std::shared_ptr<IProtocolIngress>> m_ingresses;
     std::vector<StaticRoute> m_static_routes;
     std::string m_local_identity;
     std::shared_ptr<RpcPolicy> m_rpc_policy;

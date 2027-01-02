@@ -95,12 +95,16 @@ void AppRuntimeState::Publish(std::shared_ptr<InboundDispatcher> d) {
     dispatcher = std::move(d);
 }
 
+/**
+ * 放弃指向业务对象的全部边：闭包/表项仍自持的副本不受本调用影响。
+ * 先在锁内摘除，锁外析构旧分发快照。
+ */
 void AppRuntimeState::Release() noexcept {
-    /**
-     * 放弃指向业务对象的全部边：闭包/表项仍自持的副本不受本调用影响。
-     */
-    std::lock_guard<std::mutex> lock(mtx);
-    dispatcher.reset();
+    std::shared_ptr<InboundDispatcher> old_dispatcher;
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        old_dispatcher = std::move(dispatcher);
+    }
 }
 
 std::shared_ptr<InboundDispatcher> AppRuntimeState::GetDispatcher() const {

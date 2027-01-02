@@ -95,7 +95,7 @@ void AppendCalleeHandlerEntered(const std::string& request_id,
 }
 
 /**
- * 生命周期观测组件（公开 `CoInstallComponent` 面）：旧 `add_resource<ICoCloseable>`
+ * 生命周期观测组件（随 ServiceSpec 装配的私有支撑组件）：旧 `add_resource<ICoCloseable>`
  * 的对应物——OnStop 在 _StopImpl 中被调用，其时网络宿主已 StopAccepting 且入站
  * handler 已排空，故可用于断言「关闭序列在 handler 排空后**同步**收口一次」。
  * 不伪造任何后端。
@@ -265,14 +265,12 @@ bbt_co_async int RunCaller(const std::string& port_file, const std::string& call
         std::fprintf(stderr, "caller: CoApp::Create failed\n");
         return BindFailure("caller");
     }
-    auto install = bbt_co_await app->CoInstallService<getvalue::GetValueCallerService>(ServiceOpts());
+    fw::ServiceSpec<getvalue::GetValueCallerService> spec;
+    spec.SetOptions(ServiceOpts())
+        .AddSupportComponent<CloseJournal>("close-journal", CloseJournal::Options{});
+    auto install = bbt_co_await app->CoInstallService(std::move(spec));
     if (!install) {
         std::fprintf(stderr, "caller: CoInstallService failed: %s\n", install.error().message.c_str());
-        return BindFailure("caller");
-    }
-    auto comp = bbt_co_await app->CoInstallComponent<CloseJournal>("close-journal", CloseJournal::Options{});
-    if (!comp) {
-        std::fprintf(stderr, "caller: CoInstallComponent failed: %s\n", comp.error().message.c_str());
         return BindFailure("caller");
     }
     auto started = bbt_co_await app->CoStart(DeadlineSec(5));

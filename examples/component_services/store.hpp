@@ -2,13 +2,13 @@
  * 电商商品/购物车示例的复用业务模块。
  *
  * 业务故事：PriceBook 组件保存价目与购物车行，CatalogService 在启动时写入
- * 目录价，CartService 在启动时读取所绑定的价目实例并写入购物车行；装配方通过
- * 启动前静态绑定决定两个服务共享或各自使用哪个 "pricing" 实例，运行中通过
- * PriceBook::CoReload 原地更新单价并经 CoObserve 派发 Reloaded 通知。
+ * 目录价，CartService 在启动时读取本服务私有价目实例并写入购物车行；每个
+ * Service 经 ServiceSpec / DynamicServiceSpec 拥有独立的 PriceBook 实例，
+ * 运行中通过 PriceBook::CoReload 原地更新单价并经 CoObserve 派发 Reloaded 通知。
  *
- * 本头只演示公开受管面：CoComponent/CoService、启动前绑定、不获取 Registry 全局锁的
- * GetComponent<C>(role)、生命周期 hook 与 CoCommitReload。同一份头被主例程
- * 与独立 node 进程各自装配——进程内共享的是组件实例，跨进程只共享代码，不共享对象。
+ * 本头只演示公开受管面：CoComponent/CoService、ServiceSpec/DynamicServiceSpec、
+ * 不获取 Registry 全局锁的 GetComponent<C>(role)、生命周期 hook 与 CoCommitReload。
+ * 无论同进程还是跨进程，服务之间只复用 C++ 类代码，不共享运行期组件实例。
  */
 #pragma once
 
@@ -80,7 +80,7 @@ inline void Emit(const std::string& line) {
 }
 
 /**
- * @brief 共享的价格/购物车组件。只能经 CoApp::CoInstallComponent 创建。
+ * @brief 服务私有的价格/购物车组件。只能经 ServiceSpec / DynamicServiceSpec 装配。
  */
 class PriceBook final : public fw::CoComponent {
 public:

@@ -10,12 +10,12 @@
  * 业务只给逻辑服务名，目标地址由宿主路由门从 DynamicRouteTable 解析；
  * 进程里没有任何实例地址注入（没有静态路由）。
  *
- * 宿主入口统一走 BBT_FRAMEWORK_MAIN_WITH_SETUP_AND_ARGS()：先安装资源组件并
- * CoStart 发布单一共享网络引擎，ConsulDiscoveryResource 借用同一共享网络源拉取
- * 首个权威快照并启动 watch，再在共享 Engine 已 Running 后安装并 CoStartObject
- * 角色服务（确保存储模式 Redis 建连发生在 Engine Running 之后并增量发布方法表），
- * 最后完成自注册与 event=ready 发布；stdin EOF 触发注销与 CoStop 收口，由标准宿主
- * 负责物理回收共享 Engine。
+ * 宿主入口统一走 BBT_FRAMEWORK_MAIN_WITH_SETUP_AND_ARGS()：先 CoStart 发布单一
+ * 共享网络引擎，再通过 CoApp::BorrowNetworkSource() 借用出站源交给
+ * ConsulDiscoveryComponent 拉取首个权威快照并启动 watch，随后按 ServiceSpec
+ * 安装并 CoStartObject 角色服务（存储模式 Redis/Mongo 为各自服务私有组件），
+ * 最后完成自注册与 event=ready 发布；stdin EOF 触发注销、显式 discovery->Close()
+ * 与 CoStop 收口，由标准宿主负责物理回收共享 Engine。
  */
 
 #include <chrono>
@@ -58,7 +58,6 @@ using namespace bbt::framework;
 namespace {
 
 using ecommerce::ConsulDiscoveryComponent;
-using ecommerce::ConsulDiscoveryResource;
 
 constexpr const char* kUsage =
     "usage: ecommerce_cluster <gateway|order|catalog|settlement> --consul <http://127.0.0.1:PORT>\n"
@@ -275,47 +274,14 @@ int bbtco_main(int argc, char* argv[]) {
         return 4;
     }
 
-    auto discovery_installed = bbt_co_await app->CoInstallComponent<ConsulDiscoveryResource>(
-        "discovery", discovery);
-    if (!discovery_installed) {
-        std::fprintf(stderr, "ecommerce_cluster: CoInstallComponent(discovery) failed: %s\n",
-                     discovery_installed.error().message.c_str());
-        return 2;
-    }
-
-#ifdef EC_STORAGE_AVAILABLE
-    std::optional<ObjectHandle> redis_handle;
-    std::optional<ObjectHandle> mongo_handle;
-    if (redis_address) {
-        auto installed = bbt_co_await app->CoInstallComponent<RedisNetResource>(
-            "cache", RedisNetResource::Options{}.SetAddress(*redis_address));
-        if (!installed) {
-            std::fprintf(stderr, "ecommerce_cluster: CoInstallComponent(cache) failed: %s\n",
-                         installed.error().message.c_str());
-            return 2;
-        }
-        redis_handle = installed.value();
-    }
-    if (!mongo_collection.empty()) {
-        auto installed = bbt_co_await app->CoInstallComponent<MongoDbResource>(
-            mongo_collection,
-            MongoDbResource::Options{}
-                .SetConfig(mongo_config)
-                .SetDatabase(args.database)
-                .SetCollection(mongo_collection));
-        if (!installed) {
-            std::fprintf(stderr, "ecommerce_cluster: CoInstallComponent(%s) failed: %s\n",
-                         mongo_collection.c_str(), installed.error().message.c_str());
-            return 2;
-        }
-        mongo_handle = installed.value();
-    }
-#endif
-
     const auto stop_app = [&]() -> int {
+        const auto close_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{8};
+        if (auto closed = bbt_co_await discovery->Close(close_deadline); !closed) {
+            std::fprintf(stderr, "ecommerce_cluster: discovery Close failed: %s\n",
+                         closed.error().message.c_str());
+        }
         auto stopped = bbt_co_await app->CoStop(
-            LifecycleOptions{}.SetDeadline(
-                std::chrono::steady_clock::now() + std::chrono::seconds{8}));
+            LifecycleOptions{}.SetDeadline(close_deadline));
         for (const auto& failure : app->LifecycleFailures())
             std::fprintf(stderr, "ecommerce_cluster: lifecycle_failure: %s\n",
                          failure.message.c_str());
@@ -340,6 +306,15 @@ int bbtco_main(int argc, char* argv[]) {
         return 2;
     }
 
+    auto borrowed_source = bbt_co_await app->BorrowNetworkSource();
+    if (!borrowed_source) {
+        std::fprintf(stderr, "ecommerce_cluster: BorrowNetworkSource failed: %s\n",
+                     borrowed_source.error().message.c_str());
+        (void)bbt_co_await stop_app();
+        return 4;
+    }
+    discovery->AttachSource(std::move(borrowed_source).value());
+
     if (auto watched = bbt_co_await discovery->StartWatching(); !watched) {
         std::fprintf(stderr, "consul-discovery start failed: %s\n",
                      watched.error().message.c_str());
@@ -348,42 +323,61 @@ int bbtco_main(int argc, char* argv[]) {
     }
 
     /*
-     * 在共享 Engine 已 Running 后再安装并启动角色服务：存储模式的 CatalogService::OnStart
-     * 会在共享网络就绪后连接 Redis，并按实例增量发布到活跃分发表。
+     * 在共享 Engine 已 Running 后再经 ServiceSpec 安装并启动角色服务：存储模式的
+     * Redis/Mongo 为各自服务私有组件，CatalogService::OnStart 在共享网络就绪后连接 Redis。
      */
     auto svc_options = ConcurrentOptions();
-    result<ObjectHandle> svc_installed =
-        args.mode == "gateway"
-            ? bbt_co_await app->CoInstallService<ecommerce::GatewayService>(svc_options)
-        : args.mode == "order"
-            ? bbt_co_await app->CoInstallService<ecommerce::OrderService>(svc_options)
-        : args.mode == "settlement"
-            ? bbt_co_await app->CoInstallService<ecommerce::SettlementService>(svc_options)
-            : bbt_co_await app->CoInstallService<ecommerce::CatalogService>(svc_options);
+    result<ObjectHandle> svc_installed = result<ObjectHandle>::err(
+        MakeError(ErrorCode::InvalidArgument, "unknown service mode"));
+    if (args.mode == "gateway") {
+        ServiceSpec<ecommerce::GatewayService> spec;
+        spec.SetOptions(svc_options);
+        svc_installed = bbt_co_await app->CoInstallService(std::move(spec));
+    } else if (args.mode == "order") {
+        ServiceSpec<ecommerce::OrderService> spec;
+        spec.SetOptions(svc_options);
+#ifdef EC_STORAGE_AVAILABLE
+        if (!mongo_collection.empty()) {
+            spec.AddComponent<MongoDbResource>(
+                mongo_collection,
+                MongoDbResource::Options{}
+                    .SetConfig(mongo_config)
+                    .SetDatabase(args.database)
+                    .SetCollection(mongo_collection));
+        }
+#endif
+        svc_installed = bbt_co_await app->CoInstallService(std::move(spec));
+    } else if (args.mode == "settlement") {
+        ServiceSpec<ecommerce::SettlementService> spec;
+        spec.SetOptions(svc_options);
+#ifdef EC_STORAGE_AVAILABLE
+        if (!mongo_collection.empty()) {
+            spec.AddComponent<MongoDbResource>(
+                mongo_collection,
+                MongoDbResource::Options{}
+                    .SetConfig(mongo_config)
+                    .SetDatabase(args.database)
+                    .SetCollection(mongo_collection));
+        }
+#endif
+        svc_installed = bbt_co_await app->CoInstallService(std::move(spec));
+    } else {
+        ServiceSpec<ecommerce::CatalogService> spec;
+        spec.SetOptions(svc_options);
+#ifdef EC_STORAGE_AVAILABLE
+        if (redis_address) {
+            spec.AddComponent<RedisNetResource>(
+                "cache", RedisNetResource::Options{}.SetAddress(*redis_address));
+        }
+#endif
+        svc_installed = bbt_co_await app->CoInstallService(std::move(spec));
+    }
     if (!svc_installed) {
         std::fprintf(stderr, "ecommerce_cluster: CoInstallService(%s) failed: %s\n",
                      args.mode.c_str(), svc_installed.error().message.c_str());
         (void)bbt_co_await stop_app();
         return 2;
     }
-#ifdef EC_STORAGE_AVAILABLE
-    if (redis_handle) {
-        if (auto bound = app->CoBindRole(svc_installed.value(), "cache", *redis_handle); !bound) {
-            std::fprintf(stderr, "ecommerce_cluster: CoBindRole(cache) failed: %s\n",
-                         bound.error().message.c_str());
-            (void)bbt_co_await stop_app();
-            return 2;
-        }
-    }
-    if (mongo_handle) {
-        if (auto bound = app->CoBindRole(svc_installed.value(), mongo_collection, *mongo_handle); !bound) {
-            std::fprintf(stderr, "ecommerce_cluster: CoBindRole(%s) failed: %s\n",
-                         mongo_collection.c_str(), bound.error().message.c_str());
-            (void)bbt_co_await stop_app();
-            return 2;
-        }
-    }
-#endif
     auto svc_handle = app->FindService(service);
     if (!svc_handle) {
         std::fprintf(stderr, "ecommerce_cluster: FindService(%s) failed: %s\n",

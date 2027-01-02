@@ -81,7 +81,8 @@ using ObjectId = std::string;
  * @brief 受管对象生命周期状态。
  *
  * 状态推进由 Registry 在锁内完成并向观察者派发 ObjectStateEvent；
- * InstallFailed/Failed 是可 Find 的终前状态，不是自动回滚。
+ * OnInstall / 协议扩展安装失败且回滚完成时会整树撤销，仅在回滚未完成时
+ * 保留为 UninstallIncomplete；Failed 为运行期启动等 hook 失败状态。
  */
 enum class ObjectState {
     /**
@@ -118,7 +119,8 @@ enum class ObjectState {
     Stopped,
 
     /**
-     * OnInstall 或声明绑定失败；仍可 Find/卸载。
+     * OnInstall 或装配回滚期间的瞬态失败标记；回滚完成后条目被整树撤销，
+     * 仅在回滚未完成时转为 UninstallIncomplete 保留待续等清理。
      */
     InstallFailed,
 
@@ -152,14 +154,6 @@ enum class ObjectState {
      * 无证据状态。
      */
     Unknown
-};
-
-/**
- * @brief 组件归属范围：App 共享或 Service 私有。
- */
-enum class ComponentScope {
-    App,
-    Service
 };
 
 /**
@@ -376,12 +370,8 @@ struct ObjectInfo {
 
     /* 服务或组件的实例名。 */
     std::string name;
-    /**
-     * 组件归属范围。
-     */
-    ComponentScope scope = ComponentScope::App;
 
-    /* Service scope 组件的宿主 id；其余为空。 */
+    /* Component 所属 Service 的 id；其余为空。 */
     ObjectId owner_id;
     /**
      * 观察时刻状态。
@@ -452,7 +442,7 @@ using ObjectObserver = std::function<void(const ObjectStateEvent&)>;
  * @par 不负责
  * 不持有对象所有权；对象由 Registry 强持有并最终归 CoApp。
  * IsValid 只表示「对象仍登记且 generation 未变」，是观察值，不能据此随后
- * 解引用。控制面需通过 CoApp::GetComponent 取得强引用，服务/组件内部通过
+ * 解引用。控制面需通过 CoApp::GetServiceComponent<C> 取得强引用，服务/组件内部通过
  * GetComponent 从冻结绑定表直接取得组件指针。
  */
 class ObjectHandle {
@@ -583,58 +573,11 @@ private:
 };
 
 /**
- * @brief 组件归属选项：scope 与（Service scope 必需的）owner。
- */
-class ComponentOptions {
-public:
-    /**
-     * @brief 设置归属范围（默认 App）。
-     */
-    ComponentOptions& SetScope(ComponentScope s) {
-        m_scope = s;
-        return *this;
-    }
-
-    /**
-     * @brief 设置宿主对象（Service scope 必须；App scope 禁止）。
-     */
-    ComponentOptions& SetOwner(ObjectHandle owner) {
-        m_owner = std::move(owner);
-        return *this;
-    }
-
-    /**
-     * @brief 设置是否随 owner 收口。私有组件默认随 owner；App 组件没有 owner。
-     */
-    ComponentOptions& SetCascadeLifecycle(bool enabled) {
-        m_cascade_lifecycle = enabled;
-        return *this;
-    }
-
-    bool CascadeLifecycle() const noexcept {
-        return m_scope != ComponentScope::App && m_cascade_lifecycle;
-    }
-    /**
-     * @brief 归属范围。
-     */
-    ComponentScope Scope() const noexcept { return m_scope; }
-    /**
-     * @brief 宿主句柄（未设为空）。
-     */
-    const std::optional<ObjectHandle>& Owner() const noexcept { return m_owner; }
-
-private:
-    ComponentScope m_scope = ComponentScope::App;
-    std::optional<ObjectHandle> m_owner;
-    bool m_cascade_lifecycle = true;
-};
-
-/**
  * @brief Service 安装选项。
  *
- * 有 RPC 方法才要求 max_inflight > 0；Concurrent 不创建串行队列，
- * SerialByKey 要求 MaxSerialKeys > 0 且
- * SerialQueueCapacity > 0。
+ * 有 RPC 方法才要求 max_inflight > 0；仅挂协议扩展的服务 max_inflight 为 0 时
+ * 由宿主/扩展限额约束。Concurrent 不创建串行队列，SerialByKey 要求
+ * MaxSerialKeys > 0 且 SerialQueueCapacity > 0。
  */
 class ServiceOptions {
 public:

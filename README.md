@@ -7,8 +7,8 @@
 
 - **公共面唯一**：业务只使用 `bbt::framework`。聚合头 `bbt/framework/Framework.hpp`，宿主头
   `bbt/framework/CoApp.hpp` 与标准入口 `bbt/framework/HostRuntime.hpp`（`BBT_FRAMEWORK_MAIN*`）。机器面头在 `bbt/framework/internal/`，业务不直接包含。
-- **装配与寿命**：服务与组件由 `CoApp` 管理，支持按类型注册、启动前静态绑定与按实例 `CoStartObject`/`CoStopObject`；
-  `GetComponent<C>(role)` 无锁返回 `result<C*>`，`CoApp::GetComponent` 供控制面调用资源 `CoReload`，`InspectApp`/`InspectObject`、`CoObserve`（含 `ObjectEventKind::Reloaded`）、`PendingCleanup` 与 `LifecycleFailures` 提供状态与阻塞者证据。
+- **装配与寿命**：严格遵循 **`App -> Service -> Component`** 三层归属树与 **Share-Nothing 服务隔离**。服务与私有组件经 move-only 的 `ServiceSpec<S>` / `DynamicServiceSpec` 统一拼装后原子安装，支持按类型注册与按服务 `CoStartObject`/`CoStopObject`/`CoUninstall`；
+  `GetComponent<C>(role)` 无锁返回 `result<C*>`，`CoApp::GetServiceComponent<C>(service, role)` 供控制面调用私有组件 `CoReload`，`InspectApp`/`InspectObject`、`CoObserve`（含 `ObjectEventKind::Reloaded`）、`PendingCleanup` 与 `LifecycleFailures` 提供状态与阻塞者证据。
 - **发布与调用**：服务使用通用逻辑地址，并在 `kRpcMethods` 中静态声明自身与绑定角色的方法（安装后只读）。`CallTarget::Local`、
   `CallTarget::Remote`、`CallTarget::Route` 选择调用目标；`ServiceCaller` 可显式交给组件，沿用相同的调用边界。
   服务可用 `ExecutionPolicy::SerialByKey` 按请求键串行执行，执行键不是服务地址。
@@ -81,7 +81,8 @@ return stopped ? waited : stopped;
   `bbt_co_await` 标记调用。标记不做运行时检查；`call` 在入口拒绝普通线程并抛出
   `std::logic_error`。合法调用在当前协程中执行，等待时可挂起，不另起任务。
 - **新增服务**：参照上面的 `kRpcMethods` 和 `CoInstallService` 注册，完整宿主见 [`getvalue`](examples/getvalue/README.md)。
-- **使用共享组件**：安装组件与服务后经 `CoBindRole(service, role, component)` 绑定，在服务内用 `GetComponent<C>(role)` 无锁取得 `C*`；控制面经 `CoApp::GetComponent<C>` 取得 `shared_ptr<C>` 触发 `CoReload`，见 [`component_services`](examples/component_services/README.md)。
+- **使用私有组件**：经 `ServiceSpec<S>`（或 `DynamicServiceSpec`）的 `AddComponent` / `AddSupportComponent` / `BindComponent` 装配后随服务原子安装，在服务内用 `GetComponent<C>(role)` 无锁取得 `C*`；控制面经 `CoApp::GetServiceComponent<C>(service, role)` 取得 `shared_ptr<C>` 触发 `CoReload`，见 [`component_services`](examples/component_services/README.md)。
+- **HTTP/1.1 入站（可选扩展）**：核心仅驱动生命周期与传输排空，不绑定具体协议；应用链接 `bbt::framework_http` 后，通过 `AppOptions::AddIngress(HttpIngress::Create(...))` 挂载扩展，业务服务在 `OnStart()` / `OnStop()` 主动调用 `Publish` / `Unpublish`，见 [`http_test.cc`](examples/http_test.cc) 与 [网络宿主指南](docs/guides/http-host.md)。
 - **跨进程调用**：用 `AppOptions::AddRoute` 指向远端，在调用方 Service 内调用 `call`，见 [`two_service`](examples/two_service/README.md)。
 - 可选的 Redis / Mongo 组件随对应 infra 目标构建和安装，使用方同时链接对应 infra 库。装配见 [`dual_service`](examples/dual_service/README.md)。
 
@@ -112,7 +113,7 @@ bash scripts/ci/run_test_profile.sh --build-dir build --profile smoke
 - 构建并发固定 `--parallel 2`，经 `flock /tmp/bbt-build.lock` 串行；测试 `ctest -j1`。
 - `NEED_TEST=ON` 注册 CTest 名 `framework.*`（`tests/`）与 `examples.*`（`examples/`）。
   测试分层、label 与 profile 见 [testing](docs/guides/testing.md)，CI 门禁见 [ci](docs/guides/ci.md)。
-- `BBT_INFRA_RPC_NET=ON` 与 `BBT_PROTOBUF_PREFIX` 必需，缺失时 configure fail-closed。出站 HTTP 业务组件与 `examples/ecommerce_cluster` 等需要 HTTP 的消费方自行链接 `bbt::infra_http_net`。
+- `BBT_INFRA_RPC_NET=ON`、`BBT_INFRA_HTTP_NET=ON` 与 `BBT_PROTOBUF_PREFIX` 必需，缺失时 configure fail-closed。
 - `BBT_INFRA_SOURCE_DIR` / `BBT_COROUTINE_SOURCE_DIR` 默认为空；为空时回退
   `find_package(bbt_infra CONFIG QUIET)`，仍无 `bbt::infra_common` 则 `FATAL_ERROR`。
 - `-DNEED_TEST=ON` 开启本仓 `tests/` 及满足构建条件的示例。上游 coroutine/infra 的同名 `NEED_TEST` 与 `BUILD_TESTING`

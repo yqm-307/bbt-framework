@@ -164,12 +164,10 @@ bbt_co_async int RunBadRoute(const std::string& kind, const std::string& result_
     auto app = bbt::framework::CoApp::Create(std::move(options), "getvalue-caller");
     if (!app)
         return 4;
-    auto comp = bbt_co_await app->CoInstallComponent<ProbeComponent>("probe", ProbeComponent::Options{});
-    if (!comp) {
-        std::fprintf(stderr, "badroute install component failed: %s\n", comp.error().message.c_str());
-        return 4;
-    }
-    auto svc = bbt_co_await app->CoInstallService<getvalue::GetValueCallerService>(CallerServiceOptions());
+    bbt::framework::ServiceSpec<getvalue::GetValueCallerService> spec("getvalue-caller");
+    spec.SetOptions(CallerServiceOptions())
+        .AddSupportComponent<ProbeComponent>("probe", ProbeComponent::Options{});
+    auto svc = bbt_co_await app->CoInstallService(std::move(spec));
     if (!svc) {
         std::fprintf(stderr, "badroute install service failed: %s\n", svc.error().message.c_str());
         return 4;

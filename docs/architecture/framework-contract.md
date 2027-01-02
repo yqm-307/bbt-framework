@@ -4,33 +4,35 @@
 
 ## 1. 对象与装配
 
-- `CoApp` 是每个应用的装配根。一个 Registry 记录 App、`CoService<...>` 和 `CoComponent` 的身份、状态、依赖和生命周期。业务使用 `CoApp::Create` 得到 App owner；框架通过 `detail::ConstructKey` 受控构造服务与组件，通过类型化删除器释放。服务与组件不复制、不移动；不公开服务实例指针。
-- 强类型装配使用 `CoInstallService<S>` / `CoInstallComponent<C>`；动态装配使用 `RegisterServiceType` / `RegisterComponentType` 与 `CoCreateService` / `CoCreateComponent`。两路共用同一身份、容量及生命周期规则，不凭配置字符串推断 C++ 类型。`AppLimits` 的 `max_objects`、`max_bindings`、`max_observers`、`max_tasks` 分别限制登记、绑定、观察及任务。
-- **类型**定义可构造的对象与依赖，**实例名**用于本 App 查找，**实例 ID 与 generation**用于验证句柄。`FindService`、`FindComponent`、`FindObject` 查既有实例，不创建或激活实例。卸载后名称可复用，旧句柄不会指向新实例。
-- `ComponentScope::App` 组件可以显式共享，不指定 owner；`ComponentScope::Service` 必须指定本 App 中匹配代次的服务 owner，仅对该服务和符合范围的组件依赖可见。组件名查找受类型、作用域和 owner 约束；没有匹配项不自动跨作用域查找。可见性不是 C++ 所有权，受管实例最终仍由 Registry 管理。
-- 组件挂载与服务发布相互独立。`CoBindRole`、`CoUnbindRole` 在绑定发起方进入激活态之前把已登记组件接到使用者声明的角色；绑定验证角色、类型、作用域、额度和依赖环。对象进入 `Starting` / `Running` 后绑定关系冻结，不支持运行期热换绑。未声明的能力不能仅靠安装组件变成外部调用入口。
+- `CoApp` 是每个应用的进程级底座（唯一共享 `net::Engine`、入站分发、路由与优雅停机）。一个 Registry 记录 App、`CoService<...>` 和 `CoComponent` 的身份、状态、依赖和生命周期，构成严格的 **`App -> Service -> Component`** 三层归属树与 **Share-Nothing 服务隔离**（同进程合部等价于拆进程部署）。业务使用 `CoApp::Create` 得到 App owner；框架通过 `detail::ConstructKey` 受控构造服务与组件，通过类型化删除器释放。服务与组件不复制、不移动；不公开服务实例指针。
+- 强类型装配使用 move-only、单次消费的 `ServiceSpec<S>` + `CoInstallService(ServiceSpec<S>)`；动态装配使用 `RegisterServiceType` / `RegisterComponentType` 与 `DynamicServiceSpec` + `CoCreateService(DynamicServiceSpec)`。两路归一化为内部 `ServiceAssemblyPlan`，共用同一全量预校验、容量及原子安装规则。`AppLimits` 的 `max_objects`、`max_bindings`、`max_observers`、`max_tasks` 分别限制登记、绑定、观察及任务。
+- **类型**定义可构造的对象与依赖，**实例名**用于本 App 查找，**实例 ID 与 generation**用于验证句柄。`FindService`、`FindServiceComponent`、`FindObject` 查既有实例，不创建或激活实例。卸载后名称可复用，旧句柄不会指向新实例。
+- 所有 `CoComponent` 实例严格私有于所属 `CoService`（`ObjectInfo::owner_id == service.Id()`）；多服务复用 C++ 类代码，不共享运行期实例，跨服务共享状态通过独立 Service 调用解决。对 `Component` 句柄直接调用 `CoStartObject` / `CoStopObject` / `CoUninstall` 固定返回 `ErrorCode::InvalidArgument`。
+- 服务内直接组件经 `AddComponent` 自动绑定到服务角色；内部支撑组件经 `AddSupportComponent` 加入并通过 `BindComponent` 声明同服务内无环 DAG。绑定在安装时预校验并随激活冻结，不支持运行期热换绑。
 
-## 2. 协程生命周期与按实例热装
+## 2. 协程生命周期与失败终态
 
-- 装配、启动、停止和卸载在受管协程中执行。生命周期回调与观察者通知不在持 Registry 锁时调用。框架捕获 hook 的错误和异常并关联到实例、阶段和错误码。安装失败不发布服务；已登记的失败实例可查询及卸载。
-- 组件按依赖拓扑启动，关闭按依赖逆序。运行中安装的对象停在 `Installed`，先满足依赖再用 `CoStartObject` 激活。启动成功时仅向当前分发表加入该服务实例，并在状态提交为 `Running` 后开放接纳；启动失败保留该实例的诊断，不替换其他服务的分发记录或串行队列。整 App 首启组合相同的实例转换，不将 App 状态当作每个实例就绪的证明。
-- 未启动、仍在启动、失败或已关门的源服务不能通过 `ServiceCaller` 发出新请求。源实例的状态和出站接线在同一 Registry 临界区核对，未激活前拒绝发送；就绪后的远程调用仍需要实际可用的网络出站通道。单实例关闭限制自己的接纳，卸载仅撤除该实例的发布。
+- 装配、启动、停止和卸载在受管协程中执行。生命周期回调与观察者通知不在持 Registry 锁时调用。框架捕获 hook 的错误和异常并关联到实例、阶段和错误码。
+- 预校验失败（重名、缺失必需角色、`RoleMethod` 类型不符、依赖环、`AppLimits` 不足或重复消费 Spec 等）保证零登记、零绑定、零业务 hook。
+- `Install` 期某组件/服务 `OnInstall` 失败且回滚完成时撤销整棵候选子树（不留 `InstallFailed` 半成品）并保留诊断；回滚仅对已完成 `OnInstall` 的对象执行 `OnStop`/`OnUninstall`；若回滚自身失败或超时，则保留未收口条目为 `UninstallIncomplete` + `PendingCleanup` 并记录双诊断，清理完成前禁止同名重装，可经 `CoUninstall(service)` 续等。
+- 组件按依赖拓扑启动，关闭按依赖逆序。`CoStartObject(service)` 失败且 `hooks_in_flight == 0` 时逆拓扑回滚已启动私有组件并保留可重试的服务装配关系；若 `hooks_in_flight > 0`（超时仍在运行）或回滚停止失败，绝不销毁依赖，整棵未收口子树封门置 `StopIncomplete` 并记录 `PendingCleanup`，未排空前禁止重启/卸载。
+- 未启动、仍在启动、失败或已关门的源服务不能通过 `ServiceCaller` 发出新请求。源实例的状态和出站接线在同一 Registry 临界区核对，未激活前拒绝发送；就绪后的远程调用仍需要实际可用的网络出站通道。单实例关闭限制自己的接纳，卸载仅撤除该实例的发布与私有组件。
 - 服务和组件可以在自己的 `OnStart` 中调用 `SpawnTask`，无需 RPC 或外部触发。提交即占配额，任务只在本次启动进入 `Running` 后执行；启动失败则撤销，旧 hook 或任务未退出时重试返回 `Overloaded`。不要在 `OnStart` 中等待这些任务。运行期间也可继续提交。
 - 整 App 启动回滚与正常停止都先关闭任务接纳、通知任务退出，再等待网络收口。`ObjectStopToken` 表示协作退出请求，不等于任务结束。停止须等入站执行、任务和回调真实归还，再执行关闭 hook。未竟的停止或卸载保留 owner、待清理项及错误，后续以新期限续等，不伪报完成。
 - `RequestShutdown()` 从任意线程仅发送幂等通知，不执行业务 hook、不等待。受管端用 `CoWaitShutdownRequest` 接收通知，再显式调用 `CoStop` 并检查 `State()`；`StopIncomplete` 不等于 `Stopped`。不能从会等待自身退出的本 App 入站处理或生命周期 hook 内执行 App 停机。`LifecycleOptions` 提供本轮绝对截止期限；同一轮各步骤共享预算。
 
 ## 3. 身份、观察与资源使用
 
-`ObjectHandle` 持非拥有的 Registry 引用以及实例 ID 与 generation。`IsValid()` 是瞬时观察，不授予解引用权；`Info()` 返回不携带实例引用的 `ObjectInfo` 值快照，含类型、实例名、scope、owner、状态、错误摘要和观察时间。实例失败不等于 owner 已释放；服务寻址值也不是实例句柄。
+`ObjectHandle` 持非拥有的 Registry 引用以及实例 ID 与 generation。`IsValid()` 是瞬时观察，不授予解引用权；`Info()` 返回不携带实例引用的 `ObjectInfo` 值快照，含类型、实例名、`owner_id`、状态、错误摘要和观察时间。实例失败不等于 owner 已释放；服务寻址值也不是实例句柄。
 
 `CoObserve` 发布 `ObjectStateEvent` 值事件，带 ID、generation、revision、状态、错误摘要和 `kind`（`ObjectEventKind::StateChanged` 或 `ObjectEventKind::Reloaded`）。`Reloaded` 事件在目标处于 `Running` 且未封门时原子生成，与 `StateChanged` 共用相同的锁外异步派发模型。回调在锁外执行，由框架记账和捕获异常；`ObserverToken::Revoke` 阻止新派发，不强杀已进入的回调。观察者收口等待其在途回调，判断实例失效仍以真实句柄与状态为准。
 
 ### 3.1 必须实现的实际寿命规则
 
-1. 组件绑定关系在绑定发起方进入激活态（`Starting` / `Running`）或存在在途 hook/任务时冻结，并通过 COW 不可变快照同步发布。服务/组件在受管协程内调用 `GetComponent<C>(role)` 在成功命中路径上不获取 Registry 全局锁、零堆分配返回 `result<C*>`（`CoService<Components...>` 在编译期校验 `C` 属于声明列表，运行期未绑定返回 `NotFound`，原生线程返回 `InvalidContext`）；返回的非拥有指针仅在受保护的生命周期 hook、RPC 或受管任务执行期间有效。
-2. 控制面需要直接触发组件 `CoReload` 或观测终态时，通过 `CoApp::GetComponent<C>` 取得 `result<std::shared_ptr<C>>`；持有该强引用不阻塞 `CoStop`，对象关闭后调用其资源方法诚实返回 `Closed`。
-3. 只要存在处于激活态（`Starting` / `Running`）的绑定使用者，拒绝单独 `CoStopObject` 目标组件（返回 `Overloaded`）；只要仍有未摘除的绑定边（除随宿主联动收口且宿主已完成 `stop_hook_done` 的私有组件外），拒绝 `CoUninstall`（返回 `Overloaded`）。
-4. 停服与服务联动卸载按逆拓扑保证组件寿命：先关闭新入站并等待在途 RPC 与受管任务退出、执行服务 `OnStop()`，再停止和销毁所绑定的组件。
+1. 组件绑定关系在安装后冻结，并通过 COW 不可变快照同步发布。服务/组件在受管协程内调用 `GetComponent<C>(role)` 在成功命中路径上不获取 Registry 全局锁、零堆分配返回 `result<C*>`（`CoService<Components...>` 在编译期校验 `C` 属于声明列表，运行期未绑定返回 `NotFound`，原生线程返回 `InvalidContext`）；返回的非拥有指针仅在受保护的生命周期 hook、RPC/HTTP handler 或受管任务执行期间有效。
+2. 控制面需要直接触发私有组件 `CoReload` 或观测终态时，通过 `CoApp::GetServiceComponent<C>(service, role)` 取得 `result<std::shared_ptr<C>>`（严格校验归属 Service 与代次）；持有该强引用不阻塞 `CoStopObject`/`CoStop`/`CoUninstall`，对象关闭后调用其资源方法诚实返回 `Closed`。
+3. 私有组件的启停与卸载严格随所属服务级联，禁止直接对 `Component` 句柄调用 `CoStartObject`/`CoStopObject`/`CoUninstall`（固定返回 `InvalidArgument`）。
+4. 停服与服务联动卸载按逆拓扑保证组件寿命：先关闭新入站（撤除 RPC 分发与 HTTP 路由）并等待在途请求与受管任务退出、执行服务 `OnStop()`，再逆拓扑停止和销毁其私有组件，最后执行服务 `OnUninstall()`。
 5. 配置或连接切换通过目标组件自身的强类型 `CoReload(...)` 完成；重载提交后组件经受保护的 `CoCommitReload(...)` 在 `Running` 状态下递增 `revision` 并向 `CoObserve` 派发 `ObjectEventKind::Reloaded` 事件（锁外执行，失败不派发）。
 
 ## 4. 通用服务地址与调用目标
@@ -80,6 +82,6 @@
 
 ## 7. 网络宿主与协议职责
 
-业务分发与网络能否启动分离；无监听也可显式做本地调用。远程使用 `bbtools-infra` 的 RPC 会话。入站通过 `AdmissionHandler` 转移有界 `AdmissionItem`，不在网络 reader 执行业务；框架负责服务/方法/schema 校验、分发与业务执行记账，infra 负责会话、帧、写回复和传输错误。普通服务请求出站使用 infra 的 `TrafficClass::Service`；协议控制帧及线级流量字段由 infra 定义，不映射为不同种类的受管对象。
+业务分发与网络能否启动分离；无监听也可显式做本地调用。核心通过 `ProtocolIngress.hpp`（`IProtocolIngress`、`IngressRuntime`、`IngressExecutionGuard`、`IngressTransport`）定义协议无关的入站扩展契约，不依赖具体 HTTP 实现或链接 `bbt::infra_http_net`。单 Engine 支持无网络、HTTP-only（挂载 `bbt::framework_http`，免身份）、HTTP Gateway（`HttpIngress` + RPC 出站）、RPC 监听（`Listen`）与纯 RPC 出站五种合法模式，多监听在启动前拒绝（`InvalidArgument`）。进程级基础设施经 `CoApp::BorrowNetworkSource()` 借用已就绪的宿主出站源（不含关闭权）。
 
-`HostRuntime.hpp` 提供标准 Co 宿主入口。原生主线程在 `HostHook` 中运行共享 Engine 并负责物理回收；HTTP/RPC 协议对象由受管协程 owner 创建、停接纳、排空和释放。`CoStop` 先关业务门并等待真实责任完成；Engine 的 `Run()` 返回且处于 `Stopped` 才确认物理收口，详见[宿主执行与关闭](../guides/http-host.md#执行与关闭)。
+RPC 入站仍留在核心，通过 `AdmissionHandler` 转移有界 `AdmissionItem`，不在网络 reader 执行业务；HTTP 入站由独立扩展 `bbt::framework_http`（`bbt/framework/ext/HttpIngress.{hpp,cc}`）托管 `http::Server`，业务服务按需在 `OnStart()` / `OnStop()` 主动调用 `Publish(Handle(), prefix, router, max_inflight)` 与 `Unpublish(Handle())`，由 `IngressExecutionGuard` 代次租约护卫保护（即使遗漏 `Unpublish`，停服后也会自动拒新 503 并在后续重合成时修剪）。`HostRuntime.hpp` 提供标准 Co 宿主入口。原生主线程在 `HostHook` 中运行共享 Engine 并负责物理回收；`CoStop` 先限时排空协议扩展入站（保持 RPC Client 出站可用）再排空 RPC 与等待 owner 释放，Engine 的 `Run()` 返回且处于 `Stopped` 才确认物理收口，详见[宿主执行与关闭](../guides/http-host.md#执行与关闭)。

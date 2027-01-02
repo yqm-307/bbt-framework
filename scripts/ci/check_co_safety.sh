@@ -92,6 +92,10 @@ def expected_framework_tus():
     if not res_file.is_file():
         raise ValueError(f'missing {res_file} for independent resource TU inventory')
     built_resources = {line.strip() for line in res_file.read_text(encoding='utf-8').splitlines() if line.strip()}
+    ext_file = build_dir / 'framework-ext-targets.txt'
+    if not ext_file.is_file():
+        raise ValueError(f'missing {ext_file} for independent extension TU inventory')
+    built_exts = {line.strip() for line in ext_file.read_text(encoding='utf-8').splitlines() if line.strip()}
     expected = set()
     for tu in repo_tus:
         if tu == 'bbt/framework/diagnostic/Diagnostics.cc':
@@ -102,6 +106,9 @@ def expected_framework_tus():
                 expected.add(tu)
         elif tu == 'bbt/framework/MongoDbResource.cc':
             if 'MongoDbResource.hpp' in built_resources:
+                expected.add(tu)
+        elif tu == 'bbt/framework/ext/HttpIngress.cc':
+            if 'HttpIngress' in built_exts:
                 expected.add(tu)
         else:
             expected.add(tu)

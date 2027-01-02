@@ -87,11 +87,12 @@ build/local/examples/ecommerce_cluster/ecommerce_cluster order \
 输出动态 `event=ready endpoint=...`，stdin EOF 触发注销和优雅关闭。存储模式下
 Redis 由 Catalog 声明绑定的 `RedisNetResource`（"cache"）使用，其 OnStart 显式
 建连，不可达即启动失败；Order/Settlement 各绑定自己的 `MongoDbResource`
-（"orders"/"bills"），经 `CoApp::CoInstallComponent` 装配为受管组件并由 CoStop
-统一收口，服务 OnStart 的空文档读探针保证后端不可达时不进入 ready。进程统一经
-`BBT_FRAMEWORK_MAIN_WITH_SETUP_AND_ARGS()` 启动；`ConsulDiscoveryResource` 作为受管
-组件在 `OnStart` 借用宿主单一共享网络源（不自建独立 `Engine` 或后台线程），`CoStart`
-后拉取首个权威快照并自注册，stdin EOF 触发注销与 `CoStop` 收口。
+（"orders"/"bills"），经 `ServiceSpec` 装配为各自服务私有组件并由 `CoStop`
+统一收口，服务 `OnStart` 的空文档读探针保证后端不可达时不进入 ready。进程统一经
+`BBT_FRAMEWORK_MAIN_WITH_SETUP_AND_ARGS()` 启动；`ConsulDiscoveryComponent` 在
+`CoStart` 后经 `CoApp::BorrowNetworkSource()` 借用宿主单一共享出站源（不自建独立
+`Engine` 或后台线程），拉取首个权威快照并自注册，stdin EOF 触发注销、显式
+`discovery->Close()` 与 `CoStop` 收口。
 Mongo URI 建议
 传 `retryWrites=false`，明确关闭驱动层写重试；示例 RPC 自身也不自动重试写请求。
 

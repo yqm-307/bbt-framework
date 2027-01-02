@@ -782,19 +782,7 @@ bbt_co_async void ConsulDiscoveryComponent::_SleepWhileActive(
     bbt_co_await bbtco_sleep(static_cast<int>(budget.count()));
 }
 
-ConsulDiscoveryResource::ConsulDiscoveryResource(bbt::framework::detail::ConstructKey key, Options discovery)
-    : CoComponent(key), m_discovery(std::move(discovery)) {}
-
-bbt_co_async result<void> ConsulDiscoveryResource::OnStart() {
-    auto source = bbt_co_await BorrowNetworkSource();
-    if (!source)
-        return result<void>::err(std::move(source.error()));
-    m_discovery->m_source = std::move(source).value();
-    return result<void>::ok();
+void ConsulDiscoveryComponent::AttachSource(std::shared_ptr<bbt::infra::net::ISource> source) {
+    m_source = std::move(source);
 }
-
-bbt_co_async result<void> ConsulDiscoveryResource::OnStop(bbt::co::Deadline deadline) {
-    return bbt_co_await m_discovery->Close(deadline);
-}
-
 }

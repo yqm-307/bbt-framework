@@ -142,14 +142,17 @@ struct Fixture {
         fw::ServiceTypeSpec spec;
         spec.RequireRole<Cache>("cache").OptionalRole<Cache>("extra");
         const auto type = Value(app->RegisterServiceType<Service>("stage6-type", spec));
-        service = Value(bbt_co_await app->CoCreateService(type, std::string(Service::kServiceName), fw::ServiceOptions{}.SetMaxInflight(1)));
-        CHECK(bbt_co_await app->CoInstallService<Source>());
+        const auto comp_type = Value(app->RegisterComponentType<Cache>("stage6-cache"));
+        fw::DynamicServiceSpec dyn(type, std::string(Service::kServiceName));
+        dyn.SetOptions(fw::ServiceOptions{}.SetMaxInflight(1))
+            .AddComponent("cache", comp_type, Cache::Options{11, call});
+        service = Value(bbt_co_await app->CoCreateService(std::move(dyn)));
+        old = Value(app->FindServiceComponent<Cache>(service, "cache"));
+        fw::ServiceSpec<Source> src_spec;
+        src_spec.SetOptions(fw::ServiceOptions{}.SetMaxInflight(1));
+        CHECK(bbt_co_await app->CoInstallService(std::move(src_spec)));
         source = Value(app->FindService(Source::kServiceName));
-        CHECK(bbt_co_await app->CoInstallComponent<Cache>("old", Cache::Options{11, call}));
-        CHECK(bbt_co_await app->CoInstallComponent<Cache>("next", Cache::Options{22, {}}));
-        old = Value(app->FindComponent("old"));
-        next = Value(app->FindComponent("next"));
-        CHECK(app->CoBindRole(service, "cache", old));
+        next = Value(bbt_co_await app->CoInstallService<Source>("stage6-next"));
         CHECK(bbt_co_await app->CoStart());
     }
 
@@ -183,8 +186,7 @@ void CheckDrained(const fw::CoApp& app) {
 bbt_co_async void VerifyDomain() {
     Fixture f;
     bbt_co_await f.Start();
-    CHECK(bbt_co_await f.app->CoInstallComponent<Cache>("standby", Cache::Options{33, {}}));
-    const auto standby = Value(f.app->FindComponent("standby"));
+    const auto standby = Value(bbt_co_await f.app->CoInstallService<Source>("stage6-standby"));
     CHECK(Value(Instance<Service>(*f.app, f.service).LookupCache()) != nullptr);
 
     const auto before = f.app->InspectApp();
@@ -199,12 +201,9 @@ bbt_co_async void VerifyDomain() {
     auto* cache_ptr = &Instance<Cache>(*f.app, f.old);
     std::thread native([&] {
         CHECK(!co::IsInCoroutineContext());
-        CheckError(f.app->GetComponent<Cache>("old"), Code::InvalidContext);
-        CheckError(f.app->GetComponent<Cache>(f.old), Code::InvalidContext);
+        CheckError(f.app->GetServiceComponent<Cache>(f.service, "cache"), Code::InvalidContext);
         CheckError(svc_ptr->LookupCache(), Code::InvalidContext);
         CheckError(cache_ptr->LookupExtra(), Code::InvalidContext);
-        CheckError(f.app->CoBindRole(f.service, "extra", f.next), Code::InvalidContext);
-        CheckError(f.app->CoUnbindRole(f.service, "cache"), Code::InvalidContext);
         CheckError(f.app->CoStartObject(standby), Code::InvalidContext);
         CheckError(f.app->CoStopObject(f.service), Code::InvalidContext);
         CheckError(f.app->CoStop(), Code::InvalidContext);
@@ -332,7 +331,6 @@ bbt_co_async void VerifyCompetition() {
             if (event.state == fw::ObjectState::Stopped)
                 ++stopped_events;
         }));
-        CheckError(f.app->CoBindRole(f.service, "extra", f.next), Code::InvalidArgument);
         auto temporary = Value(f.app->CoObserve(f.source, f.service, [](const fw::ObjectStateEvent&) {}));
         CHECK(bbt_co_await temporary.CoRevoke(Clock::now() + 2s));
         CheckError(bbt_co_await f.Call(), Code::Overloaded);
@@ -356,8 +354,8 @@ bbt_co_async void VerifyCompetition() {
                     static_cast<unsigned long long>(stats.admitted_total), static_cast<unsigned long long>(stats.completed_total));
     }
     CheckLifecycle(fw::ObjectKind::App, apps, 1);
-    CheckLifecycle(fw::ObjectKind::Service, services, 2);
-    CheckLifecycle(fw::ObjectKind::Component, components, 2);
+    CheckLifecycle(fw::ObjectKind::Service, services, 3);
+    CheckLifecycle(fw::ObjectKind::Component, components, 1);
 }
 
 bool HasBlocker(const fw::ObjectRuntimeSnapshot& object, std::string_view prefix) {
@@ -375,7 +373,6 @@ bbt_co_async void VerifyBlockers() {
         returned.Notify();
     };
     bbt_co_await Wait(f.call->entered);
-    CheckError(f.app->CoBindRole(f.service, "extra", f.next), Code::InvalidArgument);
     Gate task;
     CHECK(Instance<Service>(*f.app, f.service).SpawnTask("held-task", [&](fw::ObjectStopToken) {
         task.entered.Notify();
@@ -405,7 +402,7 @@ bbt_co_async void VerifyBlockers() {
         CHECK(event.error && event.error->code == Code::TimedOut && event.error->message.empty());
         ++incomplete_events;
     }));
-    CheckError(bbt_co_await f.app->CoStopObject(f.old, Deadline()), Code::Overloaded);
+    CheckError(bbt_co_await f.app->CoStopObject(f.old, Deadline()), Code::InvalidArgument);
     CheckError(bbt_co_await f.app->CoStopObject(f.service, Deadline(35ms)), Code::TimedOut);
     CHECK(incomplete_events == 1);
     const auto snapshot = f.app->InspectApp();
@@ -464,18 +461,22 @@ bbt_co_async void VerifyRedaction() {
     CHECK(Instance<Service>(*f.app, f.service).SpawnTask("throwing-task", [marker](fw::ObjectStopToken) {
         throw std::runtime_error(std::string(marker));
     }));
-    CHECK(bbt_co_await f.app->CoInstallComponent<FailingRedactionComponent>(
-        "err-hook", FailingRedactionComponent::Options{false, std::string(marker)}));
-    CHECK(bbt_co_await f.app->CoInstallComponent<FailingRedactionComponent>(
-        "throw-hook", FailingRedactionComponent::Options{true, std::string(marker)}));
-    const auto err_h = Value(f.app->FindComponent<FailingRedactionComponent>("err-hook"));
-    const auto throw_h = Value(f.app->FindComponent<FailingRedactionComponent>("throw-hook"));
+    fw::ServiceSpec<Source> err_spec("err-hook-svc");
+    err_spec.AddSupportComponent<FailingRedactionComponent>(
+        "err-hook", FailingRedactionComponent::Options{false, std::string(marker)});
+    const auto err_svc = Value(bbt_co_await f.app->CoInstallService(std::move(err_spec)));
+    fw::ServiceSpec<Source> throw_spec("throw-hook-svc");
+    throw_spec.AddSupportComponent<FailingRedactionComponent>(
+        "throw-hook", FailingRedactionComponent::Options{true, std::string(marker)});
+    const auto throw_svc = Value(bbt_co_await f.app->CoInstallService(std::move(throw_spec)));
+    const auto err_h = Value(f.app->FindServiceComponent<FailingRedactionComponent>(err_svc, "err-hook"));
+    const auto throw_h = Value(f.app->FindServiceComponent<FailingRedactionComponent>(throw_svc, "throw-hook"));
 
     /* 直接返回给调用方的错误仍保留详情；持久诊断（Info/Inspect/LifecycleFailures）全部脱敏。 */
-    const auto err_res = bbt_co_await f.app->CoStartObject(err_h, Deadline());
+    const auto err_res = bbt_co_await f.app->CoStartObject(err_svc, Deadline());
     CheckError(err_res, Code::InvalidArgument);
     CHECK(err_res.error().message.find(marker) != std::string::npos);
-    const auto throw_res = bbt_co_await f.app->CoStartObject(throw_h, Deadline());
+    const auto throw_res = bbt_co_await f.app->CoStartObject(throw_svc, Deadline());
     CheckError(throw_res, Code::InternalError);
     CHECK(throw_res.error().message.find(marker) != std::string::npos);
 
@@ -495,8 +496,8 @@ bbt_co_async void VerifyRedaction() {
         check_no_leak("InspectObject.last_error", insp.last_error->message);
     }
 
-    CHECK(bbt_co_await f.app->CoUninstall(err_h, Deadline()));
-    CHECK(bbt_co_await f.app->CoUninstall(throw_h, Deadline()));
+    CHECK(bbt_co_await f.app->CoUninstall(err_svc, Deadline()));
+    CHECK(bbt_co_await f.app->CoUninstall(throw_svc, Deadline()));
     CHECK(bbt_co_await f.app->CoStopObject(f.service, Deadline()));
     const auto snapshot = f.app->InspectApp();
     const auto direct = f.app->LifecycleFailures();

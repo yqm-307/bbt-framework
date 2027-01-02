@@ -481,17 +481,11 @@ void ServerTaskBody(ServerHandle* h, fw::AppOptions opts,
     try {
         auto app = fw::MakeCoAppWithHostGateForTest(std::move(opts), "matrix-server", h->engine.Gate());
         h->app_ready.set_value(app);
-        for (auto& [name, s] : components) {
-            auto installed = bbt_co_await
-                                 app->CoInstallComponent<OwnerResComponent>(
-                                     name, OwnerResComponent::Options{std::move(s)});
-            if (!installed) {
-                set_rc(kExitStartFailed);
-                return;
-            }
-        }
-        auto installed = bbt_co_await app->CoInstallService<NetMatrixSvc>(
-            ConcurrentOpts(max_inflight));
+        fw::ServiceSpec<NetMatrixSvc> spec;
+        spec.SetOptions(ConcurrentOpts(max_inflight));
+        for (auto& [name, s] : components)
+            spec.AddSupportComponent<OwnerResComponent>(name, OwnerResComponent::Options{std::move(s)});
+        auto installed = bbt_co_await app->CoInstallService(std::move(spec));
         if (!installed) {
             set_rc(kExitStartFailed);
             return;
@@ -814,10 +808,11 @@ BOOST_AUTO_TEST_CASE(explicit_local_and_remote_share_public_call_boundary) {
             fw::AppOptions{}.SetAppLimits({64, 64, 64}).SetDynamicRoutes(routes).SetNetworkLimits({64, 64, 16384, 65536, 3s}).SetLocalIdentity("matrix-boundary-client").SetRpcPolicy(std::make_shared<BoundaryPolicy>()),
             "matrix-boundary-client", client_engine.Gate());
         BOOST_REQUIRE(bbt_co_await local_app->CoInstallService<NetMatrixSvc>(ConcurrentOpts(1)));
-        auto comp_h = bbt_co_await local_app->CoInstallComponent<BoundaryComponent>("caller-component", {});
-        auto caller_h = bbt_co_await local_app->CoInstallService<BoundaryCaller>(ConcurrentOpts(1));
-        BOOST_REQUIRE(comp_h && caller_h);
-        BOOST_REQUIRE(local_app->CoBindRole(caller_h.value(), "caller-component", comp_h.value()));
+        fw::ServiceSpec<BoundaryCaller> caller_spec;
+        caller_spec.SetOptions(ConcurrentOpts(1))
+            .AddComponent<BoundaryComponent>("caller-component", {});
+        auto caller_h = bbt_co_await local_app->CoInstallService(std::move(caller_spec));
+        BOOST_REQUIRE(caller_h);
         BOOST_REQUIRE(bbt_co_await local_app->CoStart());
         BOOST_CHECK(local_app->BoundEndpoint().empty());
         const auto handle = local_app->FindService(BoundaryCaller::kServiceName);

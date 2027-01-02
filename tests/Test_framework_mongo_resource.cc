@@ -161,16 +161,16 @@ bbt_co_async int VerifySlowStop() {
     config.socket_timeout = 800ms;
     config.connect_timeout = 800ms;
     config.wait_queue_timeout = 800ms;
-    auto docs_inst = bbt_co_await app->CoInstallComponent<fw::MongoDbResource>(
-        "docs", fw::MongoDbResource::Options{}.SetConfig(config).SetDatabase("qa").SetCollection("docs"));
-    RequireOk(docs_inst, "install Mongo");
-    auto user_inst = bbt_co_await app->CoInstallService<MongoUser>(fw::ServiceOptions{}.SetMaxInflight(1));
+    fw::ServiceSpec<MongoUser> spec;
+    spec.SetOptions(fw::ServiceOptions{}.SetMaxInflight(1))
+        .AddComponent<fw::MongoDbResource>(
+            "docs", fw::MongoDbResource::Options{}.SetConfig(config).SetDatabase("qa").SetCollection("docs"));
+    auto user_inst = bbt_co_await app->CoInstallService(std::move(spec));
     RequireOk(user_inst, "install Mongo user");
     const auto user = user_inst.value();
-    const auto docs_comp = docs_inst.value();
-    RequireOk(app->CoBindRole(user, "docs", docs_comp), "bind Mongo");
+    const auto docs_comp = Take(app->FindServiceComponent<fw::MongoDbResource>(user, "docs"), "find docs");
     RequireOk(bbt_co_await app->CoStart(), "start Mongo app");
-    auto resource = Take(app->GetComponent<fw::MongoDbResource>("docs"), "get Mongo");
+    auto resource = Take(app->GetServiceComponent<fw::MongoDbResource>(user, "docs"), "get Mongo");
     Check(resource && !resource->IsClosed() && !resource->IsReclaimed(), "Mongo must be published and open");
 
     {
@@ -187,7 +187,7 @@ bbt_co_async int VerifySlowStop() {
 
     {
         auto obs = std::make_shared<ObservedEvents>();
-        auto docs_h = Take(app->FindComponent<fw::MongoDbResource>("docs"), "find docs");
+        auto docs_h = docs_comp;
         auto tok = Take(app->CoObserve(app->Handle(), docs_h, [obs](const fw::ObjectStateEvent& ev) {
             std::lock_guard<std::mutex> lk(obs->mtx);
             obs->events.push_back(ev);
@@ -216,10 +216,8 @@ bbt_co_async int VerifySlowStop() {
 
     {
         auto blocked = bbt_co_await app->CoUninstall(docs_comp);
-        Check(!blocked && blocked.error().code == fw::ErrorCode::Overloaded, "bound Mongo uninstall must be rejected");
+        Check(!blocked && blocked.error().code == fw::ErrorCode::InvalidArgument, "direct Mongo uninstall must be rejected");
     }
-    RequireOk(bbt_co_await app->CoStopObject(user, fw::LifecycleOptions{}.SetDeadline(Clock::now() + 2s)), "stop Mongo user before unbind");
-    RequireOk(app->CoUnbindRole(user, "docs"), "unbind Mongo before stop");
     auto named_db = Take(resource->Database("named"), "named database");
     auto default_db = Take(resource->DefaultDatabase(), "default database");
     auto named_coll = Take(resource->Collection("named", "items"), "named collection");
@@ -250,7 +248,7 @@ bbt_co_async int VerifySlowStop() {
     std::printf("Mongo driver sent handshake, active=%zu, workers=%zu\n", before.inflight_ops, before.busy_workers);
 
     const auto first_uninstall = bbt_co_await app->CoUninstall(
-        docs_comp, fw::LifecycleOptions{}.SetDeadline(Clock::now() + 30ms));
+        user, fw::LifecycleOptions{}.SetDeadline(Clock::now() + 30ms));
     Check(!first_uninstall && first_uninstall.error().code == fw::ErrorCode::TimedOut,
           "AC5: short-deadline CoUninstall must directly return TimedOut");
     Check(resource->IsClosed() && !resource->IsReclaimed(), "first stop must seal without reclaiming");
@@ -363,10 +361,11 @@ bbt_co_async int VerifyFailedStartBlocksRetryUntilReclaimed() {
      * 含 NUL 的库名使 OnStart 在 MongoClient::Create + Start 之后、GetDatabase 失败并进入 Closing。
      */
     const std::string bad_db("bad\0db", 6);
-    RequireOk(bbt_co_await app->CoInstallComponent<fw::MongoDbResource>(
-                  "bad_docs", fw::MongoDbResource::Options{}.SetConfig(config).SetDatabase(bad_db)),
-              "install failing Mongo");
-    const auto handle = Take(app->FindComponent<fw::MongoDbResource>("bad_docs"), "find failing Mongo");
+    fw::ServiceSpec<MongoUser> bad_spec("mongo-bad");
+    bad_spec.SetOptions(fw::ServiceOptions{}.SetMaxInflight(1))
+        .AddComponent<fw::MongoDbResource>(
+            "bad_docs", fw::MongoDbResource::Options{}.SetConfig(config).SetDatabase(bad_db));
+    const auto handle = Take(bbt_co_await app->CoInstallService(std::move(bad_spec)), "install failing Mongo");
     const auto first_start = bbt_co_await app->CoStart();
     Check(!first_start && first_start.error().code == fw::ErrorCode::InvalidArgument,
           "OnStart must fail at invalid database name after creating client");
@@ -403,10 +402,12 @@ bbt_co_async int VerifyReloadSwapsAndReclaimsRetired() {
     config.socket_timeout = 800ms;
     config.connect_timeout = 800ms;
     config.wait_queue_timeout = 800ms;
-    RequireOk(bbt_co_await app->CoInstallComponent<fw::MongoDbResource>(
-                  "docs", fw::MongoDbResource::Options{}.SetConfig(config).SetDatabase("qa").SetCollection("v1")),
-              "install Mongo for reload");
-    const auto docs_h = Take(app->FindComponent<fw::MongoDbResource>("docs"), "find docs");
+    fw::ServiceSpec<MongoUser> reload_spec("mongo-reload-svc");
+    reload_spec.SetOptions(fw::ServiceOptions{}.SetMaxInflight(1))
+        .AddComponent<fw::MongoDbResource>(
+            "docs", fw::MongoDbResource::Options{}.SetConfig(config).SetDatabase("qa").SetCollection("v1"));
+    const auto svc_h = Take(bbt_co_await app->CoInstallService(std::move(reload_spec)), "install Mongo for reload");
+    const auto docs_h = Take(app->FindServiceComponent<fw::MongoDbResource>(svc_h, "docs"), "find docs");
     auto obs = std::make_shared<ObservedEvents>();
     auto tok = Take(app->CoObserve(app->Handle(), docs_h, [obs](const fw::ObjectStateEvent& ev) {
         std::lock_guard<std::mutex> lk(obs->mtx);
@@ -417,7 +418,7 @@ bbt_co_async int VerifyReloadSwapsAndReclaimsRetired() {
     fw::ObjectStateEvent running_ev{};
     Check(WaitObservedEvent(obs, [](const fw::ObjectStateEvent& ev) { return ev.state == fw::ObjectState::Running; }, &running_ev), "expected Running event before reload");
     const auto running_rev = running_ev.revision;
-    auto resource = Take(app->GetComponent<fw::MongoDbResource>("docs"), "get docs");
+    auto resource = Take(app->GetServiceComponent<fw::MongoDbResource>(svc_h, "docs"), "get docs");
     auto coll1 = Take(resource->DefaultCollection(), "coll1");
     RequireOk(bbt_co_await resource->CoReload(
                   fw::MongoDbResource::Options{}.SetConfig(config).SetDatabase("qa").SetCollection("v2"),

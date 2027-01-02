@@ -167,6 +167,11 @@ bbt_co_async result<void> InfraHttpHost::_ServeRpc(const std::shared_ptr<Handler
                     reason = *state->close_reason;
                     break;
                 }
+                if (state->rpc_owner_fault_for_test) {
+                    reason = std::move(*state->rpc_owner_fault_for_test);
+                    state->rpc_owner_fault_for_test.reset();
+                    break;
+                }
                 seal_server = server && state->rpc_seal_server_requested && !state->rpc_server_sealed;
             }
             if (seal_server) {
@@ -188,6 +193,7 @@ bbt_co_async result<void> InfraHttpHost::_ServeRpc(const std::shared_ptr<Handler
                     {
                         std::lock_guard<std::mutex> lock(state->mtx);
                         ready = state->close_reason.has_value() ||
+                                state->rpc_owner_fault_for_test.has_value() ||
                                 (state->rpc_server_ready && state->rpc_seal_server_requested && !state->rpc_server_sealed);
                     }
                     if (ready)
@@ -201,6 +207,7 @@ bbt_co_async result<void> InfraHttpHost::_ServeRpc(const std::shared_ptr<Handler
     } catch (...) {
         reason = MakeError(ErrorCode::InternalError, "RPC owner failed");
     }
+    std::optional<Error> broadcast_reason;
     {
         std::lock_guard<std::mutex> lock(state->mtx);
         state->open = false;
@@ -209,9 +216,12 @@ bbt_co_async result<void> InfraHttpHost::_ServeRpc(const std::shared_ptr<Handler
             reason = state->close_reason;
         else if (state->rpc_start)
             state->close_reason = reason;
+        if (state->close_reason)
+            broadcast_reason = state->close_reason;
     }
-    state->rpc_work.Notify();
-    state->drain_waiter.Notify();
+    if (broadcast_reason)
+        _CloseIngresses(state, *broadcast_reason);
+    _NotifyAllOwners(state);
 
     if (server)
         (void)server->Close(*reason);

@@ -8,7 +8,7 @@
 
 **在 bbtools-infra 之上，构建以 `App + Service + Component` 为轻量核心、以统一类型目录/角色依赖/解耦生命周期/受管任务与 Co 原生运行时为基础的 C++ 分布式服务端框架。**
 
-当前已落地装配与生命周期模型：上层可通过强类型或已注册类型键/类型 ID 创建同型多实例，以角色名与目标实例名分离的方式装配共享/私有组件，按实例独立执行安装、启动、协作暂停、恢复与停止（运行中热装不自动激活），并由 Service 和 Component 各自持有受管任务与协作停止信号（`SpawnTask` + `ObjectStopToken`），不强制使用 RPC 或配置未启用能力。
+当前已落地装配与生命周期模型：严格遵循 `App -> Service -> Component` 三层归属树与 Share-Nothing 服务隔离（合进程等价于拆进程）。上层通过 move-only 的 `ServiceSpec<S>` 或动态 `DynamicServiceSpec` 先拼装 Service 及其私有组件（含服务内依赖 DAG）再原子安装到 `CoApp`；控制面按服务句柄与角色访问私有组件，按服务独立启停卸载（直接操作 Component 句柄返回 `InvalidArgument`），并由 Service 和 Component 各自持有受管任务与协作停止信号（`SpawnTask` + `ObjectStopToken`），不强制使用 RPC 或配置未启用能力。核心通过协议无关的 `IProtocolIngress` 契约挂载可选入站扩展（如 `bbt::framework_http`），单 `Engine` 支持无网络、HTTP-only、HTTP Gateway、RPC 监听与纯 RPC 出站五种模式。
 
 框架应给业务提供“可运行、可扩容、可诊断、可安全退出”的服务模型，而不是要求业务自己拼接网络库；但不把共识数据库、消息系统、集群调度器和工作流引擎全部重做一遍。
 

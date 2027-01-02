@@ -84,6 +84,7 @@ set(BBT_FRAMEWORK_PUBLIC_HEADERS
     Diagnostics.hpp
     Component.hpp
     CoService.hpp
+    ServiceSpec.hpp
     CoApp.hpp
     ServiceCaller.hpp
     HostRuntime.hpp
@@ -95,6 +96,7 @@ set(BBT_FRAMEWORK_PUBLIC_HEADERS
     RpcPolicy.hpp
     CoRpc.hpp
     DynamicRouteTable.hpp
+    ProtocolIngress.hpp
     Framework.hpp)
 # Fold each adapter into the original static archive. Only callers that use the
 # adapter link its existing infra backend, including installed consumers.
@@ -166,6 +168,19 @@ add_library(bbt_framework_diag_ext_header_selfcheck STATIC EXCLUDE_FROM_ALL "${_
 target_link_libraries(bbt_framework_diag_ext_header_selfcheck PRIVATE bbt::framework_diag_ext)
 target_compile_options(bbt_framework_diag_ext_header_selfcheck PRIVATE -Wall -Wextra)
 set_target_properties(bbt_framework_diag_ext_header_selfcheck PROPERTIES LINKER_LANGUAGE CXX)
+
+set(_ext_targets "")
+if(TARGET bbt::framework_http)
+    set(_http_ext_selfcheck_tu "${_selfcheck_dir}/HttpIngress.cc")
+    file(WRITE "${_http_ext_selfcheck_tu}" "#include <bbt/framework/ext/HttpIngress.hpp>\n")
+    add_library(bbt_framework_http_header_selfcheck STATIC "${_http_ext_selfcheck_tu}")
+    target_link_libraries(bbt_framework_http_header_selfcheck PRIVATE bbt::framework_http)
+    target_compile_options(bbt_framework_http_header_selfcheck PRIVATE -Wall -Wextra)
+    set_target_properties(bbt_framework_http_header_selfcheck PROPERTIES LINKER_LANGUAGE CXX)
+    list(APPEND _ext_targets "HttpIngress")
+endif()
+string(REPLACE ";" "\n" _ext_targets "${_ext_targets}")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/framework-ext-targets.txt" "${_ext_targets}\n")
 
 # Issue #5：显式开启 dual_service 的 fail-closed 门禁（只增判定，不改默认路径）。
 # 示例挂在 examples 入口（NEED_TEST=ON 且 bbt::infra_rpc_net 可用）之下，svc_a 又

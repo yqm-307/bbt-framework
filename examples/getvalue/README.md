@@ -171,7 +171,7 @@ journal 断言：`budget1/schema/route` 被拒请求**未进 handler**；
 ### 非法静态路由：公开入口，启动任何组件前拒绝
 
 `getvalue_caller` 增加一个公开验收子命令，构造三类**非法**静态路由后经公开
-`CoApp::Create`/`CoInstallComponent`/`CoInstallService`/`CoStart` 装配
+`CoApp::Create`/`ServiceSpec`/`CoInstallService`/`CoStart` 装配
 （不使用任何测试缝）：
 
 ```

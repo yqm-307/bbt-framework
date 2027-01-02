@@ -7,6 +7,7 @@
 #include <vector>
 #include <boost/scope/scope_exit.hpp>
 #include <bbt/coroutine/coroutine.hpp>
+#include <bbt/infra/net/Error.hpp>
 #include <bbt/infra/net/TcpClient.hpp>
 #include <bbt/infra/net/TcpServer.hpp>
 
@@ -19,17 +20,79 @@ Error EngineError(std::error_code ec, const char* what) {
     return MakeError(ErrorCode::RuntimeUnavailable,
                      std::string(what) + ": " + (ec ? ec.message() : "invalid engine phase"));
 }
+
+/**
+ * 借用出站源包装：宿主封口后拒绝新拨号，不暴露关闭 Engine 的能力。
+ */
+class SealedOutboundSource final : public net::ISource {
+public:
+    SealedOutboundSource(std::shared_ptr<net::TcpClient> dialer,
+                         std::function<bool()> is_closed)
+        : m_dialer(std::move(dialer)), m_is_closed(std::move(is_closed)) {}
+
+    net::ConnectionResult Connect(const net::Address& address,
+                                  const bbt::co::WaitOptions& options = {}) override {
+        if (m_is_closed())
+            return {net::make_error_code(net::NetErrc::Closed), nullptr};
+        return m_dialer->Connect(address, options);
+    }
+
+    bool IsRunning() const noexcept override {
+        return !m_is_closed() && m_dialer->IsRunning();
+    }
+
+    bool IsStopped() const noexcept override {
+        return m_is_closed() || m_dialer->IsStopped();
+    }
+
+    net::RoleDomain GetDomain() const noexcept override {
+        return m_dialer->GetDomain();
+    }
+
+private:
+    std::shared_ptr<net::TcpClient> m_dialer;
+    std::function<bool()> m_is_closed;
+};
 }
 
 InfraHttpHost::InfraHttpHost(bbt::infra::NetworkLimits limits, bbt::infra::ListenAddress listen,
                              std::string local_identity, detail::HostGate::OnRunFailure on_failure,
-                             std::shared_ptr<net::Engine> engine, std::shared_ptr<detail::HostGate> host_gate)
-    : m_limits(std::move(limits)), m_listen(std::move(listen)), m_local_identity(std::move(local_identity)), m_state(std::make_shared<HandlerState>()), m_on_run_failure(std::move(on_failure)), m_host_gate(std::move(host_gate)), m_borrows_engine(static_cast<bool>(engine)), m_engine(std::move(engine)) {
+                             std::shared_ptr<net::Engine> engine, std::shared_ptr<detail::HostGate> host_gate,
+                             std::vector<std::shared_ptr<IProtocolIngress>> ingresses, bool enable_rpc_client)
+    : m_limits(std::move(limits)), m_listen(std::move(listen)), m_enable_rpc_client(enable_rpc_client), m_local_identity(std::move(local_identity)), m_state(std::make_shared<HandlerState>(std::move(ingresses))), m_on_run_failure(std::move(on_failure)), m_host_gate(std::move(host_gate)), m_borrows_engine(static_cast<bool>(engine)), m_engine(std::move(engine)) {
     m_state->max_inflight = m_limits.max_inflight;
 }
 
 void InfraHttpHost::InstallRpcHandler(RpcDispatch handler) {
     m_state->rpc = std::move(handler);
+}
+
+void InfraHttpHost::SetIngressRuntime(IngressRuntime runtime) {
+    std::lock_guard<std::mutex> lock(m_state->mtx);
+    m_ingress_runtime = std::move(runtime);
+}
+
+void InfraHttpHost::RetainOwnedIngresses(
+    const std::vector<std::shared_ptr<IProtocolIngress>>& owned) {
+    std::shared_ptr<const std::vector<std::shared_ptr<IProtocolIngress>>> dropped;
+    {
+        std::lock_guard<std::mutex> lock(m_state->mtx);
+        if (m_started || m_dialer || m_state->close_reason || !m_state->ingresses)
+            return;
+        std::vector<std::shared_ptr<IProtocolIngress>> kept;
+        kept.reserve(m_state->ingresses->size());
+        for (const auto& ingress : *m_state->ingresses) {
+            const bool is_owned =
+                ingress &&
+                std::any_of(owned.begin(), owned.end(),
+                            [&](const auto& item) { return item.get() == ingress.get(); });
+            if (is_owned)
+                kept.push_back(ingress);
+        }
+        dropped = std::exchange(
+            m_state->ingresses,
+            std::make_shared<const std::vector<std::shared_ptr<IProtocolIngress>>>(std::move(kept)));
+    }
 }
 
 result<void> InfraHttpHost::Create() {
@@ -42,12 +105,38 @@ result<void> InfraHttpHost::Create() {
     if (m_dialer)
         return result<void>::ok();
 
-    const bool protocol_enabled = !m_listen.host.empty() || !m_local_identity.empty();
-    std::optional<rpc::ClientOptions> client_options;
-    if (protocol_enabled) {
+    const bool has_rpc_listen = !m_listen.host.empty();
+    std::shared_ptr<IProtocolIngress> listening_ingress;
+    std::optional<bbt::infra::ListenAddress> ingress_listen;
+    std::size_t listen_count = has_rpc_listen ? 1 : 0;
+    const auto ingresses = m_state->ingresses;
+    for (const auto& ingress : *ingresses) {
+        if (!ingress)
+            return result<void>::err(MakeError(ErrorCode::InvalidArgument, "network host ingress must not be null"));
+        if (auto addr = ingress->ListenAddress()) {
+            if (addr->host.empty())
+                return result<void>::err(MakeError(ErrorCode::InvalidArgument, "ingress listen host is empty"));
+            ++listen_count;
+            listening_ingress = ingress;
+            ingress_listen = std::move(addr);
+        }
+    }
+    if (listen_count > 1)
+        return result<void>::err(MakeError(ErrorCode::InvalidArgument, "cannot configure multiple listeners on a single Engine"));
+
+    const bool has_ingresses = !ingresses->empty();
+    const bool rpc_protocol_enabled = m_enable_rpc_client || has_rpc_listen || !m_local_identity.empty();
+    if (rpc_protocol_enabled || has_ingresses) {
         if (auto valid = bbt::infra::ValidateNetworkLimits(m_limits); !valid)
             return valid;
+    }
+    for (const auto& ingress : *ingresses) {
+        if (auto valid = ingress->ValidateConfig(m_limits); !valid)
+            return valid;
+    }
 
+    std::optional<rpc::ClientOptions> client_options;
+    if (rpc_protocol_enabled) {
         rpc::ClientOptions opts;
         opts.SetLocalIdentity(m_local_identity)
             .SetTrustedNetworkPlaintext(true)
@@ -61,15 +150,14 @@ result<void> InfraHttpHost::Create() {
     net::EngineConfig config;
     config.runtime_progress = net::RuntimeProgress::Independent;
     config.options.num_event_loop = 1;
-    if (!m_listen.host.empty() && m_state->rpc) {
+    std::optional<rpc::ServerOptions> server_options;
+    std::string ingress_listen_host;
+    if (has_rpc_listen && m_state->rpc) {
         std::error_code ec;
         auto address = net::Address::Ip(m_listen.host, m_listen.port, ec);
         if (ec)
             return result<void>::err(MakeError(ErrorCode::InvalidArgument, "invalid listen address: " + ec.message()));
         config.listen_addresses.push_back(std::move(address));
-    }
-    std::optional<rpc::ServerOptions> server_options;
-    if (m_state->rpc && !config.listen_addresses.empty()) {
         server_options.emplace()
             .SetListenAddress(config.listen_addresses.front())
             .SetMaxFrameBytes(m_limits.max_body_bytes)
@@ -79,6 +167,13 @@ result<void> InfraHttpHost::Create() {
             .SetIncomingTimeout(m_limits.incoming_timeout);
         if (auto valid = server_options->Validate(); !valid)
             return valid;
+    } else if (listening_ingress && ingress_listen) {
+        std::error_code ec;
+        auto address = net::Address::Ip(ingress_listen->host, ingress_listen->port, ec);
+        if (ec)
+            return result<void>::err(MakeError(ErrorCode::InvalidArgument, "invalid ingress listen address: " + ec.message()));
+        config.listen_addresses.push_back(std::move(address));
+        ingress_listen_host = ingress_listen->host;
     }
 
     auto engine = m_borrows_engine ? m_engine : net::Engine::Create(std::shared_ptr<net::RawHandler>{});
@@ -98,6 +193,8 @@ result<void> InfraHttpHost::Create() {
     m_config = std::move(config);
     m_rpc_client_options = std::move(client_options);
     m_rpc_server_options = std::move(server_options);
+    m_listening_ingress = std::move(listening_ingress);
+    m_ingress_listen_host = std::move(ingress_listen_host);
     return result<void>::ok();
 }
 
@@ -367,11 +464,16 @@ bbt_co_async result<void> InfraHttpHost::_Start(bbt::co::Deadline deadline) {
         return running;
 
     std::vector<net::Address> addresses;
+    bbt::infra::ListenAddress bound_addr{};
+    std::string bound_endpoint;
     if (m_acceptor) {
         if (auto error = engine->LocalAddresses(addresses); error || addresses.empty()) {
             const auto run_error = engine->LastError();
             return result<void>::err(EngineError(run_error ? run_error : error, "LocalAddresses failed"));
         }
+        const auto& host = !m_listen.host.empty() ? m_listen.host : m_ingress_listen_host;
+        bound_addr = {host, addresses.front().Port()};
+        bound_endpoint = bound_addr.host + ":" + std::to_string(bound_addr.port);
     }
     if (m_rpc_client_options) {
         {
@@ -390,24 +492,91 @@ bbt_co_async result<void> InfraHttpHost::_Start(bbt::co::Deadline deadline) {
         if (!*m_state->rpc_start)
             return *m_state->rpc_start;
     }
+
+    /* 先确保 RPC 出站就绪，再按序启动所有协议入站扩展。 */
+    IngressRuntime ingress_runtime;
+    std::shared_ptr<const std::vector<std::shared_ptr<IProtocolIngress>>> ingresses;
+    {
+        std::lock_guard<std::mutex> lock(m_state->mtx);
+        if (m_state->close_reason)
+            return result<void>::err(*m_state->close_reason);
+        ingress_runtime = m_ingress_runtime;
+        ingresses = m_state->ingresses;
+    }
+    for (const auto& ingress : *ingresses) {
+        if (!ingress)
+            continue;
+        {
+            std::lock_guard<std::mutex> lock(m_state->mtx);
+            if (m_state->close_reason)
+                return result<void>::err(*m_state->close_reason);
+        }
+        const bool owns_listener = (ingress == m_listening_ingress);
+        IngressTransport transport{
+            owns_listener ? m_acceptor : nullptr,
+            m_limits,
+            owns_listener ? bound_endpoint : std::string{},
+            ingress_runtime};
+        result<void> started = result<void>::ok();
+        try {
+            started = bbt_co_await ingress->Start(transport, deadline);
+        } catch (const std::exception& ex) {
+            started = result<void>::err(MakeError(
+                ErrorCode::InternalError, std::string("ingress Start threw: ") + ex.what()));
+        } catch (...) {
+            started = result<void>::err(MakeError(
+                ErrorCode::InternalError, "ingress Start threw non-standard exception"));
+        }
+        if (!started)
+            return started;
+    }
     std::lock_guard<std::mutex> lock(m_state->mtx);
     if (m_state->close_reason)
         return result<void>::err(*m_state->close_reason);
     if (engine->Phase() != net::EnginePhase::Running)
         return result<void>::err(EngineError(engine->LastError(), "Engine exited during protocol startup"));
     if (m_acceptor && !addresses.empty()) {
-        m_bound = {m_listen.host, addresses.front().Port()};
+        m_bound = std::move(bound_addr);
         m_bound_ready = true;
     }
     return result<void>::ok();
 }
 
 void InfraHttpHost::StopAccepting() noexcept {
+    std::shared_ptr<const std::vector<std::shared_ptr<IProtocolIngress>>> ingresses;
     {
         std::lock_guard<std::mutex> lock(m_state->mtx);
         m_state->open = false;
+        ingresses = m_state->ingresses;
     }
     m_state->rpc_work.Notify();
+    for (const auto& ingress : *ingresses) {
+        if (ingress)
+            ingress->StopAccepting();
+    }
+}
+
+bbt_co_async result<void> InfraHttpHost::WaitIngressHandlersDone(bbt::co::Deadline deadline) {
+    if (!bbt::co::IsInCoroutineContext())
+        return result<void>::err(MakeError(ErrorCode::InvalidContext, "ingress handler drain requires a coroutine"));
+    std::shared_ptr<const std::vector<std::shared_ptr<IProtocolIngress>>> ingresses;
+    {
+        std::lock_guard<std::mutex> lock(m_state->mtx);
+        if (m_state->close_reason)
+            return result<void>::err(*m_state->close_reason);
+        ingresses = m_state->ingresses;
+    }
+    for (const auto& ingress : *ingresses) {
+        if (!ingress)
+            continue;
+        auto drained = bbt_co_await ingress->CoDrain(deadline);
+        if (!drained)
+            return drained;
+        std::lock_guard<std::mutex> lock(m_state->mtx);
+        if (m_state->close_reason)
+            return result<void>::err(*m_state->close_reason);
+    }
+    return result<void>::ok();
 }
 
 bbt_co_async result<void> InfraHttpHost::WaitHandlersDone(bbt::co::Deadline deadline) {
@@ -441,35 +610,79 @@ bbt_co_async result<void> InfraHttpHost::WaitHandlersDone(bbt::co::Deadline dead
     return m_state->rpc_done ? *m_state->rpc_done : result<void>::ok();
 }
 
+void InfraHttpHost::_NotifyAllOwners(const std::shared_ptr<HandlerState>& state) noexcept {
+    state->drain_waiter.Notify();
+    state->rpc_work.Notify();
+    state->rpc_stop.Notify();
+}
+
+void InfraHttpHost::_CloseIngresses(const std::shared_ptr<HandlerState>& state,
+                                    const Error& reason) noexcept {
+    std::shared_ptr<const std::vector<std::shared_ptr<IProtocolIngress>>> ingresses;
+    {
+        std::lock_guard<std::mutex> lock(state->mtx);
+        ingresses = state->ingresses;
+    }
+    for (const auto& ingress : *ingresses) {
+        if (ingress)
+            ingress->Close(reason);
+    }
+}
+
+void InfraHttpHost::InjectRpcOwnerFaultForTest(bbt::infra::Error error) {
+    {
+        std::lock_guard<std::mutex> lock(m_state->mtx);
+        m_state->rpc_owner_fault_for_test = std::move(error);
+    }
+    m_state->rpc_stop.Notify();
+}
+
 void InfraHttpHost::Close(bbt::infra::Error reason) noexcept {
+    Error effective_reason;
     {
         std::lock_guard<std::mutex> lock(m_state->mtx);
         m_state->open = false;
         m_bound_ready = false;
         if (!m_state->close_reason)
             m_state->close_reason = std::move(reason);
+        effective_reason = *m_state->close_reason;
 #ifdef BBT_FRAMEWORK_ENABLE_DIAGNOSTICS
         for (auto& queued : m_state->queue)
             queued.EndHandoff(diagnostics::RelationPhase::Cancelled);
 #endif
         _CloseRpcEgressSlot(m_state->rpc_egress);
     }
-    m_state->drain_waiter.Notify();
-    m_state->rpc_work.Notify();
-    m_state->rpc_stop.Notify();
+    _CloseIngresses(m_state, effective_reason);
+    _NotifyAllOwners(m_state);
 }
 
 bbt_co_async result<void> InfraHttpHost::CoWaitOwnersReleased(bbt::co::Deadline deadline) {
     if (!bbt::co::IsInCoroutineContext() || !CloseReason())
         return result<void>::err(MakeError(ErrorCode::InvalidContext, "owner release wait requires a closing host and an independent coroutine"));
-    auto settled = bbt_co_await _WaitFor(deadline, [this] { return !m_state->rpc_owner_pending && m_state->inflight == 0; }, "protocol owners or inbound handlers have not settled");
+    auto settled = bbt_co_await _WaitFor(
+        deadline,
+        [this] { return !m_state->rpc_owner_pending && m_state->inflight == 0; },
+        "protocol owners or inbound handlers have not settled");
     if (!settled)
         return settled;
+    std::shared_ptr<const std::vector<std::shared_ptr<IProtocolIngress>>> ingresses;
+    {
+        std::lock_guard<std::mutex> lock(m_state->mtx);
+        ingresses = m_state->ingresses;
+    }
+    for (const auto& ingress : *ingresses) {
+        if (!ingress)
+            continue;
+        auto released = bbt_co_await ingress->CoWaitReleased(deadline);
+        if (!released)
+            return released;
+    }
 
     /**
      * 只释放协议宿主侧引用；共享 Engine 的 Run 与物理回收仍归原生宿主。
      */
     std::lock_guard<std::mutex> lock(m_state->mtx);
+    m_listening_ingress.reset();
     m_acceptor.reset();
     m_dialer.reset();
     m_engine.reset();
@@ -494,20 +707,32 @@ std::string InfraHttpHost::bound_endpoint() const {
 }
 result<std::shared_ptr<bbt::infra::net::ISource>> InfraHttpHost::BorrowNetworkSource(bool app_starting) {
     using Source = result<std::shared_ptr<bbt::infra::net::ISource>>;
+    auto wrap_dialer = [this](std::shared_ptr<net::TcpClient> dialer) -> std::shared_ptr<net::ISource> {
+        return std::make_shared<SealedOutboundSource>(
+            std::move(dialer), [state = m_state] {
+                std::lock_guard<std::mutex> lock(state->mtx);
+                return !state->open || state->close_reason.has_value();
+            });
+    };
     if (app_starting) {
         if (auto created = Create(); !created)
             return Source::err(std::move(created.error()));
         if (auto dialer = Dialer())
-            return Source::ok(std::move(dialer));
+            return Source::ok(wrap_dialer(std::move(dialer)));
         return Source::err(MakeError(ErrorCode::Closed, "shared dialer is closed"));
     }
-    if (auto closed = CloseReason())
-        return Source::err(std::move(*closed));
+    {
+        std::lock_guard<std::mutex> lock(m_state->mtx);
+        if (m_state->close_reason)
+            return Source::err(*m_state->close_reason);
+        if (!m_state->open)
+            return Source::err(MakeError(ErrorCode::Closed, "network host is stopping"));
+    }
     auto engine = SharedEngine();
     if (!engine || engine->Phase() != net::EnginePhase::Running)
         return Source::err(MakeError(ErrorCode::RuntimeUnavailable, "shared engine is not running"));
     if (auto dialer = Dialer())
-        return Source::ok(std::move(dialer));
+        return Source::ok(wrap_dialer(std::move(dialer)));
     return Source::err(MakeError(ErrorCode::Closed, "shared dialer is closed"));
 }
 std::shared_ptr<net::Engine> InfraHttpHost::SharedEngine() const {

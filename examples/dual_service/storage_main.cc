@@ -2,9 +2,9 @@
  * examples/dual_service/storage_main.cc — svc_a：存储服务进程。
  *
  * 业务形态：单进程托管一个 Concurrent 服务 "storage"，真实后端经
- * CoApp::CoInstallComponent 装配为 RedisNetResource（"cache"）和
+ * ServiceSpec 装配为该服务私有的 RedisNetResource（"cache"）和
  * MongoDbResource（"docs"），handler 经 GetComponent + Client/DefaultCollection 取用。
- * Redis 与 RPC 共用 App 宿主网络；网络就绪后显式启动服务，Redis Connect
+ * Redis 与 RPC 共用 App 宿主网络；网络就绪后显式安装并启动服务，Redis Connect
  * 失败时不发布服务。Redis 只接受数值 IPv4/IPv6，两端地址均由 CLI 传入。
  *
  * 方法表：
@@ -481,21 +481,6 @@ int bbtco_main(int argc, char* argv[]) {
         return 4;
     }
     const int rc = [&]() bbt_co_async {
-        auto cache = bbt_co_await app->CoInstallComponent<fw::RedisNetResource>(
-            "cache", fw::RedisNetResource::Options{}.SetAddress(redis_address));
-        if (!cache) {
-            std::fprintf(stderr, "[svc_a] CoInstallComponent(cache) failed: %s\n", cache.error().message.c_str());
-            return 2;
-        }
-        auto docs = bbt_co_await app->CoInstallComponent<fw::MongoDbResource>(
-            "docs", fw::MongoDbResource::Options{}
-                        .SetConfig(mcfg)
-                        .SetDatabase("bbt_dual_service")
-                        .SetCollection("kv"));
-        if (!docs) {
-            std::fprintf(stderr, "[svc_a] CoInstallComponent(docs) failed: %s\n", docs.error().message.c_str());
-            return 2;
-        }
         const auto startup = fw::LifecycleOptions{}.SetDeadline(
             std::chrono::steady_clock::now() + std::chrono::seconds{30});
         auto started = bbt_co_await app->CoStart(startup);
@@ -504,23 +489,21 @@ int bbtco_main(int argc, char* argv[]) {
             return 2;
         }
 
-        /**
-         * Redis 的拨号源在 CoStart 完成后才可用；服务 OnStart 仍须建连成功才发布。
+        /*
+         * Redis 的拨号源在 CoStart 完成后才可用；经 ServiceSpec 装配私有后端并在服务 OnStart 建连。
          */
-        auto installed = bbt_co_await app->CoInstallService<StorageSvc>(
-            fw::ServiceOptions{}.SetExecution(fw::ExecutionPolicy::Concurrent).SetMaxInflight(64));
+        fw::ServiceSpec<StorageSvc> spec;
+        spec.SetOptions(fw::ServiceOptions{}.SetExecution(fw::ExecutionPolicy::Concurrent).SetMaxInflight(64))
+            .AddComponent<fw::RedisNetResource>(
+                "cache", fw::RedisNetResource::Options{}.SetAddress(redis_address))
+            .AddComponent<fw::MongoDbResource>(
+                "docs", fw::MongoDbResource::Options{}
+                            .SetConfig(mcfg)
+                            .SetDatabase("bbt_dual_service")
+                            .SetCollection("kv"));
+        auto installed = bbt_co_await app->CoInstallService(std::move(spec));
         if (!installed) {
             std::fprintf(stderr, "[svc_a] CoInstallService failed: %s\n", installed.error().message.c_str());
-            return 2;
-        }
-        auto bind_cache = app->CoBindRole(installed.value(), "cache", cache.value());
-        if (!bind_cache) {
-            std::fprintf(stderr, "[svc_a] CoBindRole(cache) failed: %s\n", bind_cache.error().message.c_str());
-            return 2;
-        }
-        auto bind_docs = app->CoBindRole(installed.value(), "docs", docs.value());
-        if (!bind_docs) {
-            std::fprintf(stderr, "[svc_a] CoBindRole(docs) failed: %s\n", bind_docs.error().message.c_str());
             return 2;
         }
         auto activated = bbt_co_await app->CoStartObject(installed.value(), startup);

@@ -144,13 +144,17 @@ bbt_co_async int RunHotServices(const std::shared_ptr<fw::CoApp>& app) {
     if (!good_type || !bad_type || !dep_type)
         return Fail("register hot types");
     const auto options = fw::ServiceOptions{}.SetMaxInflight(4);
-    auto good = bbt_co_await app->CoCreateService(good_type.value(), "probe.hot", options);
+    fw::DynamicServiceSpec good_spec(good_type.value(), "probe.hot");
+    good_spec.SetOptions(options).AddComponent("cache", dep_type.value(), HotDependency::Options{});
+    auto good = bbt_co_await app->CoCreateService(std::move(good_spec));
     if (!good)
         return Fail(good.error().message.c_str());
-    auto bad = bbt_co_await app->CoCreateService(bad_type.value(), "probe.failed", options);
+    fw::DynamicServiceSpec bad_spec(bad_type.value(), "probe.failed");
+    bad_spec.SetOptions(options).AddComponent("cache", dep_type.value(), HotDependency::Options{});
+    auto bad = bbt_co_await app->CoCreateService(std::move(bad_spec));
     if (!bad)
         return Fail(bad.error().message.c_str());
-    auto dep = bbt_co_await app->CoCreateComponent(dep_type.value(), "probe.cache", HotDependency::Options{});
+    auto dep = app->FindServiceComponent(good.value(), "cache");
     if (!dep)
         return Fail(dep.error().message.c_str());
     const auto state_is = [](const fw::result<fw::ObjectHandle>& object, fw::ObjectState state) {
@@ -177,10 +181,6 @@ bbt_co_async int RunHotServices(const std::shared_ptr<fw::CoApp>& app) {
     std::puts("hot-installed");
     if (!(bbt_co_await ReadCommand('a')))
         return Fail("missing hot activation command");
-    if (!(app->CoBindRole(good.value(), "cache", dep.value())) ||
-        !(app->CoBindRole(bad.value(), "cache", dep.value())) ||
-        !(bbt_co_await app->CoStartObject(dep.value())))
-        return Fail("wire or start hot dependency");
     auto failed = bbt_co_await app->CoStartObject(bad.value());
     if (failed || failed.error().message.find("injected hot service start failure") == std::string::npos ||
         !state_is(bad, fw::ObjectState::Failed))

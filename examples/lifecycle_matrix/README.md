@@ -4,9 +4,8 @@
 容量、并发上下文与关闭生命周期行为：
 
 - fixture：公开 `bbt::framework` 唯一 API（`CoApp::Create` + `AppOptions` 链式装配，
-  `local_identity` 显式）+ 真实 loopback V2 会话宿主，经 `CoInstallService` 注册
-  公开 `CoService<>`（`lifecycle::LifecycleGateService`），经 `CoInstallComponent`
-  注册关闭序列观测组件（`CloseJournal`）；业务 schema / typed codec **完整复用
+  `local_identity` 显式）+ 真实 loopback V2 会话宿主，经 `ServiceSpec` 装配
+  公开 `CoService<>`（`lifecycle::LifecycleGateService`）及私有支撑组件（`CloseJournal`）；业务 schema / typed codec **完整复用
   getvalue**（`getvalue_proto` + `ProtoCodec` 特化），本示例不另造第二套
   schema/协议/codec；
 - 驱动器：复用唯一 V2 codec（`tests/rpc_wire.py`）走真实 `SessionFrame` 会话
@@ -33,7 +32,7 @@ driver ──V2 会话──▶ fixture(自有进程, 动态 loopback)
 `io_thread`（关闭由公开 `RequestShutdown()` 触发，主协程亲自 `CoStop` 收口）。
 
 装配序列与 getvalue/two_service 同口径：由标准宿主入口 `BBT_FRAMEWORK_MAIN_WITH_SETUP_AND_ARGS()`
-进入 `bbtco_main`，按 `CoApp::Create` → `CoInstallService` / `CoInstallComponent` →
+进入 `bbtco_main`，按 `CoApp::Create` → `CoInstallService(ServiceSpec)` →
 `CoStart` → `BoundEndpoint` → `CoWaitShutdownRequest` → `CoStop` 顺序推进，共享单宿主网络引擎。
 
 验收控制面（**仅验收用**，不是生产注入）：fixture 的 stdin 逐行命令

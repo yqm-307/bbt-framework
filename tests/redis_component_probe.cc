@@ -106,6 +106,7 @@ protected:
                     Check(Value(bbt_co_await client->HSet("hash", "field", "from-writer", call), "HSet"), "HSet must add field");
                     Check(Value(bbt_co_await client->Get("counter", call), "writer Get") == "41", "writer must read back its value");
                 } else {
+                    Value(bbt_co_await client->Connect(call), "Connect");
                     Check(Value(bbt_co_await client->Get("counter", call), "Get") == "41", "reader must see writer value");
                     Check(Value(bbt_co_await client->HGet("hash", "field", call), "HGet") == "from-writer", "reader must see writer field");
                     Check(Value(bbt_co_await client->Incr("counter", call), "Incr") == 42, "Incr value");
@@ -148,8 +149,10 @@ bbt_co_async void ExpectCommand(char expected) {
 bbt_co_async void Exercise(fw::CoApp& app, fw::ObjectHandle writer, fw::ObjectHandle reader,
                            const std::shared_ptr<WorkState>& writer_state,
                            const std::shared_ptr<WorkState>& reader_state) {
-    auto owner = Value(app.GetComponent<fw::RedisNetResource>("cache"), "get Redis owner");
-    Check(owner != nullptr, "owner must be non-null");
+    auto writer_owner = Value(app.GetServiceComponent<fw::RedisNetResource>(writer, "cache"), "get writer Redis owner");
+    auto reader_owner = Value(app.GetServiceComponent<fw::RedisNetResource>(reader, "cache"), "get reader Redis owner");
+    Check(writer_owner != nullptr && reader_owner != nullptr, "owners must be non-null");
+    Check(writer_owner.get() != reader_owner.get(), "services must own isolated Redis components");
 
     std::printf("ready=%s\n", app.BoundEndpoint().c_str());
     std::fflush(stdout);
@@ -163,26 +166,29 @@ bbt_co_async void Exercise(fw::CoApp& app, fw::ObjectHandle writer, fw::ObjectHa
     Check(reader_state->done.Wait(5s), "reader task timed out");
     Check(reader_state->error.empty(), reader_state->error.c_str());
 
-    Check(writer_state->comp_addr == reinterpret_cast<std::uintptr_t>(owner.get()), "writer component mismatch");
-    Check(reader_state->comp_addr == writer_state->comp_addr, "both services must share one Redis component");
-    Check(reader_state->cli_addr == writer_state->cli_addr, "both services must share one Redis client");
+    Check(writer_state->comp_addr == reinterpret_cast<std::uintptr_t>(writer_owner.get()), "writer component mismatch");
+    Check(reader_state->comp_addr == reinterpret_cast<std::uintptr_t>(reader_owner.get()), "reader component mismatch");
+    Check(reader_state->cli_addr != writer_state->cli_addr, "isolated services must not share a Redis client");
 
-    auto client = Value(owner->Client(), "get Redis client for stats");
-    const auto stats = client->Stats();
-    Check(stats.connected && stats.connects_total == 1 && stats.commands_total == 10 && stats.commands_failed_total == 0,
-          "shared client must show both callers' commands and only one connection");
-    std::printf("redis commands=%llu connections=%llu shared-client=yes\n",
-                static_cast<unsigned long long>(stats.commands_total), static_cast<unsigned long long>(stats.connects_total));
+    const auto w_stats = Value(writer_owner->Client(), "get writer client")->Stats();
+    const auto r_stats = Value(reader_owner->Client(), "get reader client")->Stats();
+    Check(w_stats.connected && w_stats.connects_total == 1 && w_stats.commands_total == 3 && w_stats.commands_failed_total == 0,
+          "writer client stats mismatch");
+    Check(r_stats.connected && r_stats.connects_total == 1 && r_stats.commands_total == 7 && r_stats.commands_failed_total == 0,
+          "reader client stats mismatch");
+    std::printf("redis commands=%llu connections=%llu isolated-clients=yes\n",
+                static_cast<unsigned long long>(w_stats.commands_total + r_stats.commands_total),
+                static_cast<unsigned long long>(w_stats.connects_total + r_stats.connects_total));
 
     Value(bbt_co_await app.CoStopObject(writer, fw::LifecycleOptions{}.SetDeadline(Clock::now() + 2s)), "stop writer");
+    Value(bbt_co_await app.CoUninstall(writer), "uninstall writer");
+    Check(writer_owner->IsClosed(), "writer Redis must be closed after uninstall");
+    const auto late = writer_owner->Client();
+    Check(!late && late.error().code == fw::ErrorCode::Closed, "old writer owner must return Closed");
+    Check(!reader_owner->IsClosed(), "reader Redis must remain open after writer uninstall");
     Value(bbt_co_await app.CoStopObject(reader, fw::LifecycleOptions{}.SetDeadline(Clock::now() + 2s)), "stop reader");
-    auto cache_h = Value(app.FindComponent<fw::RedisNetResource>("cache"), "find Redis");
-    Value(app.CoUnbindRole(writer, "cache"), "unbind writer");
-    Value(app.CoUnbindRole(reader, "cache"), "unbind reader");
-    Value(bbt_co_await app.CoUninstall(cache_h), "uninstall Redis");
-    Check(owner->IsClosed(), "Redis must be closed after uninstall");
-    const auto late = owner->Client();
-    Check(!late && late.error().code == fw::ErrorCode::Closed, "old owner must return Closed");
+    Value(bbt_co_await app.CoUninstall(reader), "uninstall reader");
+    Check(reader_owner->IsClosed(), "reader Redis must be closed after uninstall");
 
     std::puts("redis-uninstalled=Closed");
     std::fflush(stdout);
@@ -211,8 +217,6 @@ bbt_co_async int bbtco_main(int argc, char** argv) {
         std::error_code error;
         const auto address = inf::net::Address::Ip("127.0.0.1", static_cast<std::uint16_t>(std::stoi(argv[1])), error);
         Check(!error, "invalid Redis address");
-        auto cache_h = Value(bbt_co_await app->CoInstallComponent<fw::RedisNetResource>("cache", fw::RedisNetResource::Options{}.SetAddress(address)),
-              "install Redis");
         auto writer_state = std::make_shared<WorkState>();
         auto reader_state = std::make_shared<WorkState>();
         const auto service = fw::ServiceOptions{}.SetExecution(fw::ExecutionPolicy::Concurrent).SetMaxInflight(8);
@@ -220,11 +224,15 @@ bbt_co_async int bbtco_main(int argc, char** argv) {
         writer_opts.SetConfig(RedisConsumer<1>::Options{writer_state});
         auto reader_opts = service;
         reader_opts.SetConfig(RedisConsumer<2>::Options{reader_state});
-        auto writer = Value(bbt_co_await app->CoInstallService<RedisConsumer<1>>(writer_opts), "install Redis writer");
-        auto reader = Value(bbt_co_await app->CoInstallService<RedisConsumer<2>>(reader_opts), "install Redis reader");
+        fw::ServiceSpec<RedisConsumer<1>> writer_spec;
+        writer_spec.SetOptions(std::move(writer_opts))
+            .AddComponent<fw::RedisNetResource>("cache", fw::RedisNetResource::Options{}.SetAddress(address));
+        fw::ServiceSpec<RedisConsumer<2>> reader_spec;
+        reader_spec.SetOptions(std::move(reader_opts))
+            .AddComponent<fw::RedisNetResource>("cache", fw::RedisNetResource::Options{}.SetAddress(address));
+        auto writer = Value(bbt_co_await app->CoInstallService(std::move(writer_spec)), "install Redis writer");
+        auto reader = Value(bbt_co_await app->CoInstallService(std::move(reader_spec)), "install Redis reader");
         Value(bbt_co_await app->CoInstallService<PingService>(service), "install RPC service");
-        Value(app->CoBindRole(writer, "cache", cache_h), "bind writer");
-        Value(app->CoBindRole(reader, "cache", cache_h), "bind reader");
         Value(bbt_co_await app->CoStart(), "start app");
         bbt_co_await Exercise(*app, writer, reader, writer_state, reader_state);
         Value(bbt_co_await app->CoStop(), "stop app");
