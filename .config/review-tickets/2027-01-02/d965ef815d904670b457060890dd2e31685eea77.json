@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "date": "2027-01-02",
+  "commit": "d965ef815d904670b457060890dd2e31685eea77",
+  "base": "1828344720454bcc2598c6baf2526df3008a9ce9",
+  "result": "pass",
+  "reviewer": "acpx reviewer (Astar)",
+  "summary": "独立只读审查覆盖 1828344..d965ef8（App->Service->Component 三层 Share-Nothing 装配重构与方向 B 极简协议无关核心 + bbt::framework_http 扩展）：Phase 1（1828344..ba5148a）经 Astar Round 1-5 终审 APPROVED（P0=0, P1=0, P2=0）；方向 B（ba5148a..2f23638）经 Astar Round 1-3 清零全部 P0/P1（P0=0, P1=0, P2=1，无新增回归）；末次提交 d965ef8 仅做 4 个文件的 clang-format 空白与缩进对齐，无语义变更。本地 35/35 ctest（含 17/17 smoke）、examples/http_test 实测、check_co_safety.sh --verify-negatives（tus=21/21 findings=0 基线 gaps=2）、check_docs.py 与 133 项离线 CI 单测全部通过。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "acpx reviewer (Astar) 完成 Phase 1 R1-R5 APPROVED 与方向 B R1-R3 审查（P0=0, P1=0, P2=1，无新增回归）；d965ef8 为 4 文件纯格式提交。",
+      "evidence": {
+        "reviewer": "acpx reviewer (Astar)",
+        "scope": "1828344..2f23638 (Phase 1 R1-R5 APPROVED + Option B R1-R3 P0=0/P1=0/P2=1) + format-only diff 2f23638..d965ef8"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": [
+      {
+        "rule_id": "R-104",
+        "priority": "P2",
+        "path": "bbt/framework/ext/HttpIngress.cc",
+        "line": 394,
+        "summary": "SubmitHttpOwner 提交失败路径在进入 noexcept lambda publish_released 前构造 MakeError，极端 OOM 下可能绕过三标志位清理，留作后续加固。"
+      }
+    ]
+  }
+}
